@@ -1,8 +1,37 @@
 //! The Checkout Session object, read leniently: every field this client uses is optional,
 //! and an unrecognised status is "other", never mistaken for paid.
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
+
+/// The payment behind a checkout, as far as this client reads it. The client asks for it
+/// expanded (`expand[]=payment_intent`); an answer that still carries only the bare id has an
+/// unknown status, which is read as "nothing to conclude", never as a failure.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PaymentIntentRef {
+    pub status: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for PaymentIntentRef {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        /// The processor returns the object when expanded and its id string when not.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            Object {
+                #[serde(default)]
+                status: Option<String>,
+            },
+            /// A bare id: the object was not expanded, so it carries no status here. The id
+            /// itself is not used.
+            Id(#[allow(dead_code)] String),
+        }
+        Ok(match Repr::deserialize(deserializer)? {
+            Repr::Id(_) => PaymentIntentRef { status: None },
+            Repr::Object { status } => PaymentIntentRef { status },
+        })
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CheckoutSession {
@@ -14,6 +43,9 @@ pub struct CheckoutSession {
     pub status: Option<String>,
     #[serde(default)]
     pub payment_status: Option<String>,
+    /// The payment, when the response expanded it. Absent otherwise.
+    #[serde(default)]
+    pub payment_intent: Option<PaymentIntentRef>,
     #[serde(default)]
     pub client_reference_id: Option<String>,
     #[serde(default)]
@@ -95,5 +127,23 @@ mod tests {
         let s: CheckoutSession = serde_json::from_str(r#"{"id":"cs_x","object":"checkout.session","livemode":false}"#).unwrap();
         assert_eq!(s.payment(), PaymentStatus::Other);
         assert!(s.metadata.is_empty());
+    }
+
+    // The payment behind a checkout is read leniently: expanded it carries a status; a bare
+    // id (the object was not expanded) is an unknown status, never a parse error.
+    #[test]
+    fn the_payment_behind_a_session_is_read_leniently() {
+        let expanded: CheckoutSession =
+            serde_json::from_str(r#"{"id":"cs_1","payment_intent":{"id":"pi_1","object":"payment_intent","status":"processing"}}"#).unwrap();
+        assert_eq!(expanded.payment_intent, Some(PaymentIntentRef { status: Some("processing".into()) }));
+
+        let bare: CheckoutSession = serde_json::from_str(r#"{"id":"cs_1","payment_intent":"pi_1"}"#).unwrap();
+        assert_eq!(bare.payment_intent, Some(PaymentIntentRef { status: None }), "a bare id has no status here");
+
+        let statusless: CheckoutSession = serde_json::from_str(r#"{"id":"cs_1","payment_intent":{"id":"pi_1"}}"#).unwrap();
+        assert_eq!(statusless.payment_intent, Some(PaymentIntentRef { status: None }));
+
+        let absent: CheckoutSession = serde_json::from_str(r#"{"id":"cs_1"}"#).unwrap();
+        assert_eq!(absent.payment_intent, None);
     }
 }

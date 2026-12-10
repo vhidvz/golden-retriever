@@ -179,6 +179,19 @@ async fn unsigned_or_mismatched_lines_send_nothing() {
     assert!(stub.requests().is_empty(), "nothing reached the gateway");
 }
 
+// The payment must be expanded on every read: without it a failed delayed payment (complete
+// + unpaid) is indistinguishable from one still settling (SC-06).
+#[tokio::test]
+async fn retrieval_sends_the_expand_parameter() {
+    let stub = Stub::start(vec![Reply::json(200, OPEN)]).await;
+    gateway(&stub, Some("tok")).retrieve_checkout_session("cs_test_1").await.unwrap();
+    let req = &stub.requests()[0];
+    let (path, _) = req.path.split_once('?').expect("a query string");
+    assert_eq!((req.method.as_str(), path), ("GET", "/v1/checkout/sessions/cs_test_1"));
+    let pairs: Vec<(String, String)> = query(&req.path);
+    assert_eq!(pairs, vec![("expand[]".to_owned(), "payment_intent".to_owned())], "the payment is expanded and nothing else is sent");
+}
+
 #[tokio::test]
 async fn retrieval_validates_the_id_and_maps_errors() {
     let paid = OPEN.replace(r#""status":"open","payment_status":"unpaid""#, r#""status":"complete","payment_status":"paid""#);
@@ -195,7 +208,7 @@ async fn retrieval_validates_the_id_and_maps_errors() {
     let gw = gateway(&stub, Some("tok"));
     let session = gw.retrieve_checkout_session("cs_test_1").await.unwrap();
     assert!(session.is_settled());
-    assert_eq!(stub.requests()[0].path, "/v1/checkout/sessions/cs_test_1");
+    assert_eq!(stub.requests()[0].path.split_once('?').unwrap().0, "/v1/checkout/sessions/cs_test_1");
     assert_eq!(gw.retrieve_checkout_session("cs_test_1").await.unwrap_err().kind, PaymentErrorKind::IdempotencyConflict);
     assert_eq!(gw.retrieve_checkout_session("cs_missing").await.unwrap_err().kind, PaymentErrorKind::NotFound);
     let limited = gw.retrieve_checkout_session("cs_x").await.unwrap_err();

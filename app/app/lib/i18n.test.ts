@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { requestStates, settlements } from "./api";
+import { attemptStates, requestStates, settlements } from "./api";
 import { dictionaries, fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
 
 // Brand names the interface must never show (requirements NFR-BRAND-1). The same list is
@@ -36,6 +36,18 @@ describe("locales", () => {
       const names = (s: string) => [...s.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort();
       expect(names(text), key).toEqual(names(en.get(key) ?? ""));
     }
+  });
+
+  // Every purchase attempt state a row can show is worded in both languages. `failed` is a
+  // delayed payment that did not go through (SC-06, T2.6).
+  it("every attempt state has words in both languages", () => {
+    for (const lang of ["en", "fa"] as const) {
+      for (const state of attemptStates) {
+        expect(dictionaries[lang].account.attempt[state], `${lang}: ${state}`).toBeTruthy();
+      }
+    }
+    expect(dictionaries.en.account.attempt.failed).toBe("The payment did not go through.");
+    expect(dictionaries.fa.account.attempt.failed).toBe("پرداخت انجام نشد.");
   });
 
   // Every request state and every settlement the usage store can hold is shown to a person,

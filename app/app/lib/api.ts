@@ -204,11 +204,14 @@ export type Plan =
   | { key: string; months: number; state: "not_offered"; reason: NotOffered };
 
 export type Purchase = { kind: "time_pass"; plan: string } | { kind: "top_up"; amount_cents: number };
+/** Every attempt state a purchase row can show; the dictionary words each one (T2.6). */
+export const attemptStates = ["creating", "awaiting_payment", "confirmed", "expired", "failed", "refused"] as const;
 export type AttemptState =
   | { state: "creating" }
   | { state: "awaiting_payment"; session_id: string; checkout_url: string; expires_at: number | null }
   | { state: "confirmed"; session_id: string }
   | { state: "expired"; session_id: string }
+  | { state: "failed"; session_id: string }
   | { state: "refused"; reason: string };
 export type Attempt = { id: string; purchase: Purchase; created_at: number } & AttemptState;
 

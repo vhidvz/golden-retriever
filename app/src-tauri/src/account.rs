@@ -13,22 +13,16 @@ use crate::paths::write_atomically;
 use crate::settings::{Connections, Setup};
 use buddy_account::{CLOUD_PASS_PLANS, CreditState, Entitlements, MicroUsd, PassAllowance, PlanKey, TimePassState};
 use gateway_models::{ActivityEntry, ActivityKind, ActivityPage, Allowance};
-use gateway_payments::{
-    AttemptState, Catalogue, CheckoutLine, Offer, PaymentError, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY,
-    offer_for_plan, safe_checkout_url, top_up_product,
-};
+use gateway_payments::{AttemptState, Catalogue, Offer, PlanPricing, Purchase, PurchaseAttempt};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
-use tauri_plugin_opener::OpenerExt;
 
 /// Attempts kept on disk. Closed ones beyond this are forgotten oldest first; open ones never.
 const KEEP_ATTEMPTS: usize = 50;
-/// Transient failures retried once each, with the same idempotency key, before giving up.
-const CREATE_TRIES: usize = 3;
 /// Rows per activity read. The contract allows 1..=100; a short first page keeps "load more"
 /// meaningful.
 const ACTIVITY_PAGE: u8 = 20;
@@ -281,7 +275,13 @@ impl Account {
         *self.entitlements.lock().unwrap_or_else(|p| p.into_inner())
     }
 
-    fn save(&self, attempts: &mut Vec<PurchaseAttempt>) -> Result<(), String> {
+    /// The attempts store, held across a network call so two operations on one attempt cannot
+    /// interleave (the second Buy of a purchase waits for the first, then sees its attempt).
+    pub(crate) async fn lock_attempts(&self) -> tokio::sync::MutexGuard<'_, Vec<PurchaseAttempt>> {
+        self.attempts.lock().await
+    }
+
+    pub(crate) fn save(&self, attempts: &mut Vec<PurchaseAttempt>) -> Result<(), String> {
         if !self.writable.load(Ordering::Relaxed) {
             return Err("the purchase record could not be read safely and is kept untouched".into());
         }
@@ -433,37 +433,30 @@ pub async fn account_activity(state: State<'_, Arc<AppState>>, cursor: Option<St
 #[tauri::command]
 pub async fn purchase_plan(app: AppHandle, state: State<'_, Arc<AppState>>, plan: String) -> Result<AttemptView, CmdError> {
     let key = PlanKey::parse(&plan).ok_or(CmdError::new("internal"))?;
-    start(&app, &state, Purchase::TimePass { plan: key.as_str().to_owned() }).await
+    let opener = crate::ports::AppOpener::new(app);
+    crate::purchase::start_purchase(&state, &opener, Purchase::TimePass { plan: key.as_str().to_owned() }).await
 }
 
 #[tauri::command]
 pub async fn purchase_top_up(app: AppHandle, state: State<'_, Arc<AppState>>, amount: String) -> Result<AttemptView, CmdError> {
-    ready(&state)?;
+    crate::purchase::ready(&state)?;
     let cents = state.connections().top_up.read(&amount)?;
-    start(&app, &state, Purchase::TopUp { amount_cents: cents.0 }).await
+    let opener = crate::ports::AppOpener::new(app);
+    crate::purchase::start_purchase(&state, &opener, Purchase::TopUp { amount_cents: cents.0 }).await
 }
 
 /// Checks an attempt with the payment gateway and records what it says.
 #[tauri::command]
 pub async fn purchase_poll(app: AppHandle, state: State<'_, Arc<AppState>>, attempt_id: String) -> Result<AttemptView, CmdError> {
-    advance(&app, &state, &attempt_id, false).await
+    let opener = crate::ports::AppOpener::new(app);
+    crate::purchase::advance_purchase(&state, &opener, &attempt_id, false).await
 }
 
 /// Opens the payment page of an open attempt again (creating it first if that never finished).
 #[tauri::command]
 pub async fn purchase_resume(app: AppHandle, state: State<'_, Arc<AppState>>, attempt_id: String) -> Result<AttemptView, CmdError> {
-    advance(&app, &state, &attempt_id, true).await
-}
-
-fn ready(state: &AppState) -> Result<(String, Arc<PaymentGateway>), CmdError> {
-    let session = state.session.as_ref().ok_or(CmdError::new("not_signed_in"))?;
-    let gateway = state.connections().payment_gateway.clone().ok_or(CmdError::new("payments_not_configured"))?;
-    Ok((session.account_id.clone(), gateway))
-}
-
-/// The gateway lookup keys of everything the app sells: every plan's key and the top-up.
-fn lookup_keys() -> Vec<&'static str> {
-    CLOUD_PASS_PLANS.iter().map(|plan| plan.key.as_str()).chain(std::iter::once(TOP_UP_LOOKUP_KEY)).collect()
+    let opener = crate::ports::AppOpener::new(app);
+    crate::purchase::advance_purchase(&state, &opener, &attempt_id, true).await
 }
 
 /// The catalogue as last read. A failed reading offers nothing: "not offered yet" is the
@@ -472,149 +465,13 @@ async fn read_prices(connections: &Connections) -> Catalogue {
     let Some(gateway) = connections.payment_gateway.as_deref() else {
         return Catalogue::unreadable();
     };
-    let keys = lookup_keys();
+    let keys = crate::purchase::lookup_keys();
     match gateway.prices(&keys).await {
         Ok(prices) => Catalogue::read(prices),
         Err(e) => {
             info!("prices unknown: {:?} {}", e.kind, e.detail);
             Catalogue::unreadable()
         }
-    }
-}
-
-/// Why a checkout line could not be built. The two cases retry differently: an unoffered
-/// purchase cannot be resumed into a checkout, a catalogue that could not be read can.
-enum CheckoutLineError {
-    NotOffered,
-    Gateway(PaymentError),
-}
-
-/// Reads the catalogue and turns the purchase into the line its checkout uses: a plan's
-/// returned price id, or the top-up's returned product and the chosen amount.
-async fn checkout_line(gateway: &PaymentGateway, purchase: &Purchase) -> Result<CheckoutLine, CheckoutLineError> {
-    let keys = lookup_keys();
-    let prices = gateway.prices(&keys).await.map_err(CheckoutLineError::Gateway)?;
-    let currency = gateway.config().currency.as_str();
-    match purchase {
-        Purchase::TimePass { plan } => {
-            let owner_amount_cents = PlanKey::parse(plan).map(|key| key.plan().price.0).ok_or(CheckoutLineError::NotOffered)?;
-            match offer_for_plan(PlanPricing { lookup_key: plan, owner_amount_cents }, &prices, currency) {
-                Offer::Offered { price_id, .. } => Ok(CheckoutLine::Price { id: price_id }),
-                Offer::NotOffered(_) => Err(CheckoutLineError::NotOffered),
-            }
-        }
-        Purchase::TopUp { amount_cents } => {
-            let product = top_up_product(&prices, currency).ok_or(CheckoutLineError::NotOffered)?;
-            Ok(CheckoutLine::Amount { product, amount_cents: *amount_cents })
-        }
-    }
-}
-
-async fn start(app: &AppHandle, state: &AppState, purchase: Purchase) -> Result<AttemptView, CmdError> {
-    let (account_id, gateway) = ready(state)?;
-    // Re-read before every Buy: the line carries the gateway's own identifiers.
-    let line = match checkout_line(&gateway, &purchase).await {
-        Ok(line) => line,
-        Err(CheckoutLineError::NotOffered) => return Err(CmdError::new("not_offered")),
-        Err(CheckoutLineError::Gateway(e)) => return Err(failure(&e)),
-    };
-    let mut attempt = PurchaseAttempt::new(purchase, account_id, crate::life::now() as i64);
-    let mut attempts = state.account.attempts.lock().await;
-    // Recorded before anything is sent: if the app dies mid-request, the same key is reused.
-    // If it cannot be recorded, nothing is sent: an in-memory key the app cannot recover is
-    // not a durable idempotency key.
-    attempts.push(attempt.clone());
-    if let Err(e) = state.account.save(&mut attempts) {
-        warning!("{e}");
-        attempts.retain(|a| a.id != attempt.id);
-        return Err(CmdError::new("purchase_not_saved"));
-    }
-    let result = create(&gateway, &line, &mut attempt).await;
-    if let Some(stored) = attempts.iter_mut().find(|a| a.id == attempt.id) {
-        *stored = attempt.clone();
-    }
-    if let Err(e) = state.account.save(&mut attempts) {
-        warning!("{e}");
-    }
-    drop(attempts);
-    result?;
-    open_checkout(app, &attempt);
-    Ok((&attempt).into())
-}
-
-async fn advance(app: &AppHandle, state: &AppState, attempt_id: &str, reopen: bool) -> Result<AttemptView, CmdError> {
-    let (account_id, gateway) = ready(state)?;
-    let mut attempts = state.account.attempts.lock().await;
-    let stored = attempts.iter_mut().find(|a| a.id == attempt_id && a.account_id == account_id).ok_or(CmdError::new("unknown_attempt"))?;
-    let result = match stored.state.clone() {
-        AttemptState::Creating => match checkout_line(&gateway, &stored.purchase).await {
-            Ok(line) => create(&gateway, &line, stored).await,
-            Err(CheckoutLineError::NotOffered) => {
-                let refused = CmdError::new("not_offered");
-                stored.refuse(refused.code);
-                Err(refused)
-            }
-            // A catalogue that could not be read leaves the attempt resumable, exactly as a
-            // transient creation failure does: the person can try again later.
-            Err(CheckoutLineError::Gateway(e)) => Err(failure(&e)),
-        },
-        AttemptState::AwaitingPayment { session_id, .. } => match gateway.retrieve_checkout_session(&session_id).await {
-            Ok(session) => stored.observe(&session).map_err(|e| failure(&e)),
-            Err(e) => Err(failure(&e)),
-        },
-        AttemptState::Confirmed { .. } | AttemptState::Expired { .. } | AttemptState::Refused { .. } => Ok(()),
-    };
-    let attempt = stored.clone();
-    if let Err(e) = state.account.save(&mut attempts) {
-        warning!("{e}");
-    }
-    drop(attempts);
-    result?;
-    match &attempt.state {
-        AttemptState::AwaitingPayment { .. } if reopen => open_checkout(app, &attempt),
-        // Paid: the server fulfils on its signed event; fetch what it now says.
-        AttemptState::Confirmed { .. } => state.account.refresh_entitlements(state).await,
-        _ => {}
-    }
-    Ok((&attempt).into())
-}
-
-/// Creates the checkout for an attempt in `Creating`, retrying transient failures with the
-/// attempt's own idempotency key. A failure retrying cannot fix closes the attempt.
-async fn create(gateway: &PaymentGateway, line: &CheckoutLine, attempt: &mut PurchaseAttempt) -> Result<(), CmdError> {
-    let mut last = None;
-    for _ in 0..CREATE_TRIES {
-        match gateway.create_checkout_session(attempt, line).await {
-            Ok(session) => return attempt.created(&session).map_err(|e| failure(&e)),
-            Err(e) if e.is_transient() => {
-                info!("checkout creation will be retried: {:?} {}", e.kind, e.detail);
-                last = Some(e);
-            }
-            Err(e) => {
-                let code = failure(&e);
-                attempt.refuse(code.code);
-                return Err(code);
-            }
-        }
-    }
-    // Still `Creating`: the person can retry later and get the same checkout.
-    Err(last.as_ref().map_or(CmdError::new("unavailable"), failure))
-}
-
-fn failure(e: &PaymentError) -> CmdError {
-    warning!("payment gateway: {:?} {}", e.kind, e.detail);
-    CmdError::from(e)
-}
-
-fn open_checkout(app: &AppHandle, attempt: &PurchaseAttempt) {
-    let AttemptState::AwaitingPayment { checkout_url, .. } = &attempt.state else { return };
-    match safe_checkout_url(checkout_url) {
-        Ok(url) => {
-            if let Err(e) = app.opener().open_url(url.as_str(), None::<&str>) {
-                warning!("could not open the payment page: {e}");
-            }
-        }
-        Err(e) => warning!("refused to open a payment page: {}", e.detail),
     }
 }
 

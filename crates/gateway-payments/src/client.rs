@@ -124,18 +124,18 @@ impl PaymentGateway {
         self.exchange(req).await
     }
 
-    /// `GET /v1/checkout/sessions/{id}`.
+    /// `GET /v1/checkout/sessions/{id}`, with the payment expanded: a failed delayed payment
+    /// reads `complete` + `unpaid` just like one still settling, and only the payment's own
+    /// status tells them apart (SC-06).
     pub async fn retrieve_checkout_session(&self, id: &str) -> Result<CheckoutSession, PaymentError> {
         let token = self.token()?;
         // Session ids are opaque but plain; anything else could steer the request path.
         if id.is_empty() || id.len() > 255 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
             return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "not a checkout id"));
         }
-        let req = self
-            .http
-            .get(self.cfg.endpoint(&format!("v1/checkout/sessions/{id}")))
-            .header(AUTHORIZATION, format!("Bearer {token}"))
-            .header("Stripe-Version", &self.cfg.api_version);
+        let mut url = self.cfg.endpoint(&format!("v1/checkout/sessions/{id}"));
+        url.set_query(Some(&form::encode(&[("expand[]".to_owned(), "payment_intent".to_owned())])));
+        let req = self.http.get(url).header(AUTHORIZATION, format!("Bearer {token}")).header("Stripe-Version", &self.cfg.api_version);
         self.exchange(req).await
     }
 

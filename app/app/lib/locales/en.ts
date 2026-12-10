@@ -149,6 +149,8 @@ export const en = {
       awaiting_payment: "Waiting for payment in your browser",
       confirmed: "Payment received. Your access updates in a moment.",
       expired: "The payment page expired without payment.",
+      // SC-06: the delayed payment failed (a payment returning to requires_payment_method).
+      failed: "The payment did not go through.",
       refused: "This purchase could not be started.",
     } as Record<string, string>,
     reopen: "Open payment page again",

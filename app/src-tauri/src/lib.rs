@@ -13,6 +13,8 @@ mod log;
 mod models;
 mod overlay;
 mod paths;
+mod ports;
+mod purchase;
 mod reconcile;
 mod settings;
 mod tools;

@@ -129,6 +129,20 @@ const CONFIRMED = {
   ],
 };
 
+/** A delayed payment that failed: complete + unpaid on the gateway, failed for the person. */
+const FAILED = {
+  ...SIGNED_IN,
+  attempts: [
+    {
+      id: "att-3",
+      purchase: { kind: "top_up", amount_cents: 1200 },
+      created_at: 1_799_000_000,
+      state: "failed",
+      session_id: "sess-43",
+    },
+  ],
+};
+
 /** A signed-in account whose top-up is no longer offered and whose credit is unknown. */
 const NO_TOP_UP = {
   ...SIGNED_IN,
@@ -481,6 +495,22 @@ describe("Account", () => {
     await reopen!.trigger("click");
     await flushPromises();
     expect(apiMock.resumePurchase).toHaveBeenCalledWith("att-1");
+
+    wrapper.unmount();
+  });
+
+  // SC-06: a failed delayed payment reads as failed, keeps its reference, and offers no
+  // "open the payment page again" — a new purchase is the next step.
+  it("shows a failed delayed payment with its reference and no reopen", async () => {
+    apiMock.accountOverview.mockImplementation(respond(FAILED));
+    apiMock.accountRefresh.mockImplementation(respond(FAILED));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("The payment did not go through.");
+    expect(wrapper.text()).toContain("Reference sess-43");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Open payment page again")).toBe(false);
 
     wrapper.unmount();
   });

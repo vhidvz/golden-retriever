@@ -33,4 +33,4 @@ pub use client::PaymentGateway;
 pub use config::{ConfigError, PaymentGatewayConfig, PaymentSettings, TESTED_API_VERSION};
 pub use error::{PaymentError, PaymentErrorKind};
 pub use prices::{Catalogue, CheckoutLine, NotOffered, Offer, PlanPricing, Price, TOP_UP_LOOKUP_KEY, offer_for_plan, top_up_product};
-pub use session::{CheckoutSession, PaymentStatus, SessionStatus};
+pub use session::{CheckoutSession, PaymentIntentRef, PaymentStatus, SessionStatus};

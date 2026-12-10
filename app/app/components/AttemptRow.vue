@@ -14,7 +14,7 @@ const what = computed(() =>
     : `${t.value.account.credit} ${formatCents(lang.value, props.attempt.purchase.amount_cents)}`,
 );
 
-// Awaiting, confirmed and expired attempts carry the payment session's reference; a
+// Awaiting, confirmed, expired and failed attempts carry the payment session's reference; a
 // creating or refused attempt has none, so the attempt's own id is the reference.
 const reference = computed(() => ("session_id" in props.attempt ? props.attempt.session_id : props.attempt.id));
 

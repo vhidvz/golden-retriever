@@ -4,10 +4,12 @@
 //! key is fixed at birth, so whatever happens to the network or the app between the request
 //! and its answer, retrying the creation returns the same checkout instead of a second one.
 //! States only move forward, and a settled payment wins over every other observation: a
-//! late "paid" after an "expired" reading is still paid.
+//! late "paid" after an "expired" reading is still paid. A delayed payment that failed reads
+//! `complete` + `unpaid` like one still settling; the expanded payment's status tells them
+//! apart and closes the attempt as [`AttemptState::Failed`].
 
 use crate::error::{PaymentError, PaymentErrorKind};
-use crate::session::{CheckoutSession, SessionStatus};
+use crate::session::{CheckoutSession, PaymentStatus, SessionStatus};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
@@ -32,6 +34,9 @@ pub enum AttemptState {
     Confirmed { session_id: String },
     /// The checkout lapsed or was abandoned without payment.
     Expired { session_id: String },
+    /// A delayed payment failed: after the checkout completed, the payment returned to
+    /// `requires_payment_method` or was canceled. Closed; another attempt may be started.
+    Failed { session_id: String },
     /// Creation was refused for a reason retrying will not fix.
     Refused { reason: String },
 }
@@ -67,9 +72,10 @@ impl PurchaseAttempt {
 
     pub fn session_id(&self) -> Option<&str> {
         match &self.state {
-            AttemptState::AwaitingPayment { session_id, .. } | AttemptState::Confirmed { session_id } | AttemptState::Expired { session_id } => {
-                Some(session_id)
-            }
+            AttemptState::AwaitingPayment { session_id, .. }
+            | AttemptState::Confirmed { session_id }
+            | AttemptState::Expired { session_id }
+            | AttemptState::Failed { session_id } => Some(session_id),
             AttemptState::Creating | AttemptState::Refused { .. } => None,
         }
     }
@@ -81,11 +87,23 @@ impl PurchaseAttempt {
             return self.observe(session);
         }
         self.check_owner(session)?;
-        if session.is_settled() {
+        if is_paid(session) {
             self.state = AttemptState::Confirmed { session_id: session.id.clone() };
             return Ok(());
         }
-        let url = session.url.as_deref().ok_or_else(|| PaymentError::new(PaymentErrorKind::Protocol, "the checkout has no page URL"))?;
+        let Some(url) = session.url.as_deref() else {
+            // A replay can find the session already past its hosted page, with no page URL:
+            // apply the reading's own rules instead of a protocol error that would trap every
+            // later Buy for this purchase. Only an `open` session without a page is malformed.
+            return match session.session_status() {
+                SessionStatus::Complete => self.observe(session),
+                SessionStatus::Expired => {
+                    self.state = AttemptState::Expired { session_id: session.id.clone() };
+                    Ok(())
+                }
+                _ => Err(PaymentError::new(PaymentErrorKind::Protocol, "the checkout has no page URL")),
+            };
+        };
         safe_checkout_url(url)?;
         self.state = AttemptState::AwaitingPayment { session_id: session.id.clone(), checkout_url: url.to_owned(), expires_at: session.expires_at };
         Ok(())
@@ -98,13 +116,33 @@ impl PurchaseAttempt {
         }
         self.check_owner(session)?;
         let id = session.id.clone();
-        if session.is_settled() {
+        // Settled wins from any state, including a closed one: a paid session, or an expanded
+        // payment reporting the funds available, cannot be undone by an earlier reading.
+        if is_paid(session) {
             self.state = AttemptState::Confirmed { session_id: id };
             return Ok(());
         }
-        // Otherwise `open`, or `complete` with a delayed payment still settling: keep waiting.
-        if matches!(self.state, AttemptState::AwaitingPayment { .. }) && session.session_status() == SessionStatus::Expired {
-            self.state = AttemptState::Expired { session_id: id };
+        // Otherwise a closed attempt is final. `Creating` may still be waiting on its first
+        // answer (a replayed creation), so it can close too.
+        if !matches!(self.state, AttemptState::Creating | AttemptState::AwaitingPayment { .. }) {
+            return Ok(());
+        }
+        match session.session_status() {
+            SessionStatus::Expired => self.state = AttemptState::Expired { session_id: id },
+            // A `complete` session can still be `unpaid` while a delayed payment settles. The
+            // payment's own status tells a settle from a failure; only after completion,
+            // since an open checkout may sit at `requires_payment_method` before the customer
+            // pays (SC-06, payment contract → Planned changes item 3).
+            SessionStatus::Complete if session.payment() == PaymentStatus::Unpaid => {
+                // `succeeded` is settled (above); `processing`, `requires_action`,
+                // `requires_confirmation`, `requires_capture`, or an unknown/missing status
+                // keep waiting.
+                if let Some("requires_payment_method" | "canceled") = intent_status(session) {
+                    self.state = AttemptState::Failed { session_id: id };
+                }
+            }
+            // `open`: the customer has not finished. `other`: nothing settled, nothing failed.
+            _ => {}
         }
         Ok(())
     }
@@ -123,6 +161,17 @@ impl PurchaseAttempt {
             _ => Ok(()),
         }
     }
+}
+
+/// The expanded payment's status, when the response carried one.
+fn intent_status(session: &CheckoutSession) -> Option<&str> {
+    session.payment_intent.as_ref().and_then(|intent| intent.status.as_deref())
+}
+
+/// The reading that means "the funds are available": the session's own settled status, or an
+/// expanded payment that succeeded. Either wins over any earlier reading, from any state.
+fn is_paid(session: &CheckoutSession) -> bool {
+    session.is_settled() || intent_status(session) == Some("succeeded")
 }
 
 /// The app opens this URL in the person's browser, so it must be a real web page: https,
@@ -224,6 +273,124 @@ mod tests {
         let mut different = open();
         different.id = "cs_other".into();
         assert_eq!(a.observe(&different).unwrap_err().kind, PaymentErrorKind::Protocol);
+    }
+
+    /// A session still waiting on its payment, with the expanded payment's status when given.
+    fn delayed(intent: Option<&str>) -> CheckoutSession {
+        let mut value = serde_json::json!({"id":"cs_1","status":"complete","payment_status":"unpaid","client_reference_id":"acct_1"});
+        if let Some(status) = intent {
+            value["payment_intent"] = serde_json::json!({"id":"pi_1","status":status});
+        }
+        session(value)
+    }
+
+    // SC-06: after a failed asynchronous payment the session still reads complete + unpaid,
+    // exactly like one still settling; the payment's own status tells them apart.
+    #[test]
+    fn a_failed_delayed_payment_fails_the_attempt() {
+        for failed in ["requires_payment_method", "canceled"] {
+            let mut a = attempt();
+            a.created(&open()).unwrap();
+            a.observe(&delayed(Some(failed))).unwrap();
+            assert_eq!(a.state, AttemptState::Failed { session_id: "cs_1".into() }, "{failed}");
+            assert!(!a.is_open(), "{failed}: a failed attempt is closed, so Buy can start another");
+            assert_eq!(a.session_id(), Some("cs_1"), "{failed}: the reference is kept");
+        }
+    }
+
+    // Paid stays the last word: the failed-looking reading may arrive first, and a later
+    // paid one still confirms. A failed reading after it cannot undo it.
+    #[test]
+    fn paid_still_wins_over_failed() {
+        let mut a = attempt();
+        a.created(&open()).unwrap();
+        a.observe(&delayed(Some("canceled"))).unwrap();
+        assert!(matches!(a.state, AttemptState::Failed { .. }));
+        let mut paid = open();
+        paid.status = Some("complete".into());
+        paid.payment_status = Some("paid".into());
+        a.observe(&paid).unwrap();
+        assert_eq!(a.state, AttemptState::Confirmed { session_id: "cs_1".into() }, "a settled payment wins over the failed reading");
+        a.observe(&delayed(Some("canceled"))).unwrap();
+        assert_eq!(a.state, AttemptState::Confirmed { session_id: "cs_1".into() }, "a failed reading cannot undo a paid one");
+
+        // The contract's reading: a succeeded payment intent means the funds are available.
+        let mut b = attempt();
+        b.created(&open()).unwrap();
+        b.observe(&delayed(Some("succeeded"))).unwrap();
+        assert_eq!(b.state, AttemptState::Confirmed { session_id: "cs_1".into() });
+
+        // And it wins from a failed attempt too: the funds are available whatever an earlier
+        // reading said.
+        let mut c = attempt();
+        c.created(&open()).unwrap();
+        c.observe(&delayed(Some("canceled"))).unwrap();
+        assert!(matches!(c.state, AttemptState::Failed { .. }));
+        c.observe(&delayed(Some("succeeded"))).unwrap();
+        assert_eq!(c.state, AttemptState::Confirmed { session_id: "cs_1".into() }, "a succeeded intent wins from Failed");
+    }
+
+    // A creation replayed after a crash may find a session already past its hosted page: with
+    // no page URL the reading's own rules apply, instead of a protocol error that would trap
+    // every later Buy for the purchase.
+    #[test]
+    fn a_replayed_creation_applies_the_reading_rules() {
+        let mut failed = attempt();
+        failed.created(&delayed(Some("requires_payment_method"))).unwrap();
+        assert_eq!(failed.state, AttemptState::Failed { session_id: "cs_1".into() });
+        assert!(!failed.is_open());
+
+        let mut processing = attempt();
+        processing.created(&delayed(Some("processing"))).unwrap();
+        assert_eq!(processing.state, AttemptState::Creating, "a settling payment leaves the attempt resumable");
+        assert!(processing.is_open());
+
+        let mut succeeded = attempt();
+        succeeded.created(&delayed(Some("succeeded"))).unwrap();
+        assert_eq!(succeeded.state, AttemptState::Confirmed { session_id: "cs_1".into() });
+
+        let mut expired = attempt();
+        let mut lapsed = delayed(None);
+        lapsed.status = Some("expired".into());
+        expired.created(&lapsed).unwrap();
+        assert_eq!(expired.state, AttemptState::Expired { session_id: "cs_1".into() });
+
+        // An `open` session with no page URL is still a malformed answer: nothing to open and
+        // nothing settled.
+        let mut waiting = attempt();
+        let mut no_page = delayed(None);
+        no_page.status = Some("open".into());
+        assert_eq!(waiting.created(&no_page).unwrap_err().kind, PaymentErrorKind::Protocol);
+        assert_eq!(waiting.state, AttemptState::Creating);
+    }
+
+    #[test]
+    fn processing_keeps_waiting() {
+        for waiting in ["processing", "requires_action", "requires_confirmation", "requires_capture"] {
+            let mut a = attempt();
+            a.created(&open()).unwrap();
+            a.observe(&delayed(Some(waiting))).unwrap();
+            assert!(matches!(a.state, AttemptState::AwaitingPayment { .. }), "{waiting}: still settling, not failed");
+            assert!(a.is_open(), "{waiting}");
+        }
+        // A missing payment, or one without a status, says nothing about failure.
+        for session in [delayed(None), {
+            let mut value = serde_json::json!({"id":"cs_1","status":"complete","payment_status":"unpaid","client_reference_id":"acct_1"});
+            value["payment_intent"] = serde_json::json!({"id":"pi_1"});
+            session(value)
+        }] {
+            let mut a = attempt();
+            a.created(&open()).unwrap();
+            a.observe(&session).unwrap();
+            assert!(a.is_open(), "an unknown payment status keeps waiting");
+        }
+        // Only after the session is complete: while it is open the customer has not finished.
+        let mut a = attempt();
+        a.created(&open()).unwrap();
+        let mut still_open = delayed(Some("requires_payment_method"));
+        still_open.status = Some("open".into());
+        a.observe(&still_open).unwrap();
+        assert!(matches!(a.state, AttemptState::AwaitingPayment { .. }), "an open checkout at requires_payment_method may still be paid");
     }
 
     #[test]
