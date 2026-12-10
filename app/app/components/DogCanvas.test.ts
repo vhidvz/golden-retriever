@@ -191,15 +191,63 @@ describe("DogCanvas", () => {
     const wrapper = mount(DogCanvas);
     await flushPromises();
 
-    nextFrame()(performance.now());
+    // The clock is frozen so the clip stays on the same frame index across draws, which is
+    // what the retry policy is about; a moving index would be a new URL each time.
+    const now = performance.now();
+    nextFrame()(now);
     await flushPromises();
-    nextFrame()(performance.now() + 16);
+    nextFrame()(now);
+    await flushPromises();
+    nextFrame()(now);
     await flushPromises();
 
     expect(context.drawImage).not.toHaveBeenCalled();
     expect(context.ellipse).toHaveBeenCalled();
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(String(warnSpy.mock.calls[0]![0])).toContain("cannot load");
+    // The failed frame is requested once per clip, not once per drawn frame.
+    const frameCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/g09/stand_idle/000.webp"),
+    );
+    expect(frameCalls).toHaveLength(1);
+
+    wrapper.unmount();
+  });
+
+  it("crossfades the outgoing clip inside one set at the engine's fade", async () => {
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    const alphas: number[] = [];
+    context.drawImage.mockImplementation(() => {
+      alphas.push(context.globalAlpha);
+    });
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+
+    const start = performance.now();
+    nextFrame()(start);
+    await flushPromises();
+    nextFrame()(start + 16);
+    expect(context.drawImage).toHaveBeenCalledTimes(1);
+
+    // The idle→walk change stays inside the g09 set (growth 0.9), so only the engine's fade
+    // can carry the outgoing idle frame; without it the switch would be a hard cut.
+    listener("buddy-state")({ payload: state({ activity: "walk", speed_px: 120 }) });
+    nextFrame()(start + 32);
+    await flushPromises();
+    context.drawImage.mockClear();
+    alphas.length = 0;
+    nextFrame()(start + 48);
+
+    // The incoming walk frame first, then the outgoing idle frame at the fade weight
+    // (the change advance plus one more: 1 − 2 × 0.016/0.25).
+    expect(context.drawImage).toHaveBeenCalledTimes(2);
+    expect(alphas[0]).toBe(1);
+    expect(alphas[1]!).toBeGreaterThan(0);
+    expect(alphas[1]!).toBeLessThan(1);
+    expect(alphas[1]!).toBeCloseTo(0.872, 5);
 
     wrapper.unmount();
   });

@@ -47,12 +47,14 @@ let manifest: Manifest | null = null;
 let set: AssetSet | null = null;
 let previousSet: AssetSet | null = null;
 let previousShot: Shot | null = null;
-/** The shot of the last drawn frame, so a change of set can fade from it. */
-let lastShot: Shot | null = null;
 /** The picture last actually drawn, kept across a frame that is missing. */
 let lastDrawn: { image: ImageBitmap; frame: DrawFrame } | null = null;
 /** One warning per missing URL, never one per frame. */
 const warned = new Set<string>();
+/** URLs that failed since the current set and clip began; a change retries them once. */
+const failed = new Set<string>();
+/** The set/clip the failure memory belongs to; a different one clears it. */
+let requestKey = "";
 
 let shownX = -1;
 let lastTick = 0;
@@ -111,11 +113,17 @@ function drawSprite(image: ImageBitmap, drawFrame: DrawFrame): void {
   ctx.restore();
 }
 
-/** Ask the cache for a frame once; a success redraws, a failure warns once per URL. */
+/**
+ * Ask the cache for a frame. A URL that failed is not requested again until the clip or set
+ * changes, so a permanently missing picture never becomes a fetch per frame. A success
+ * redraws; a failure warns once per URL.
+ */
 function request(url: string): void {
+  if (failed.has(url)) return;
   void cache.get(url).then(
     () => schedule(),
     (error: unknown) => {
+      failed.add(url);
       if (warned.has(url)) return;
       warned.add(url);
       console.warn(`dog: cannot load ${url}; keeping the last frame`, error);
@@ -125,13 +133,20 @@ function request(url: string): void {
 
 /**
  * The frames of one drawn shot. The new set's frame is requested first; while it is missing
- * the last drawn picture (or the vector body) stands in, and the previous set's frame fades
- * out over it when a change of set coincides with a clip crossfade.
+ * the last drawn picture (or the vector body) stands in. The outgoing picture is drawn over
+ * the incoming one at the engine's fade weight, so a clip or set change is a crossfade.
  */
 function drawShot(s: StateMsg, shot: Shot, now: number): void {
   if (!ctx) return;
   const width = window.innerWidth;
   const height = window.innerHeight;
+
+  // A new clip or set is a fresh chance for pictures that failed under the old one.
+  const key = `${set?.id ?? ""}/${shot.clip}`;
+  if (key !== requestKey) {
+    requestKey = key;
+    failed.clear();
+  }
 
   let plan: DrawFrame[] = [];
   if (manifest !== null && set !== null) {
@@ -145,11 +160,6 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
       height,
       shownX,
     });
-  }
-  lastShot = shot;
-  if (shot.fade === 0) {
-    previousSet = null;
-    previousShot = null;
   }
 
   if (plan.length === 0) {
@@ -205,19 +215,30 @@ function draw(now: number): void {
   const target = targetX(s, width);
   shownX = shownX < 0 ? target : easeX(shownX, target, dt);
 
+  const oldSet = set;
+  let setChanged = false;
   if (manifest !== null) {
     const next = setFor(manifest, s.growth, set);
     if (set === null) {
       set = next;
     } else if (next !== set) {
-      previousSet = set;
-      previousShot = lastShot;
+      setChanged = true;
       set = next;
     }
   }
 
   const shot = engine.advance(dt, s, events);
   events = [];
+  // The engine names the clip fading out and how far it got; draw that picture at the fade
+  // weight. A change of set fades the old set's picture; a change of clip inside one set
+  // fades the old clip's picture too (idle→walk, looks, posture idles). No fade is a cut.
+  if (shot.fade > 0 && shot.fadeFrom !== null) {
+    previousSet = setChanged ? oldSet : set;
+    previousShot = { ...shot, clip: shot.fadeFrom, clipElapsed: shot.fadeFromElapsed };
+  } else {
+    previousSet = null;
+    previousShot = null;
+  }
   clear();
   drawShot(s, shot, now);
 }
