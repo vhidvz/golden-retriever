@@ -11,6 +11,7 @@ import { planDraw, setFor } from "~/lib/dog/plan";
 import type { DrawFrame } from "~/lib/dog/plan";
 import type { AssetSet, DogEvent, Manifest, Shot } from "~/lib/dog/types";
 import { drawVectorDog } from "~/lib/dog/vector";
+import { createSoundLoader, DogVoice } from "~/lib/dog/voice";
 import { easeX, targetX } from "~/lib/frame";
 
 // The overlay renderer: a transparent, click-through strip along the bottom of the screen.
@@ -62,6 +63,65 @@ let lastDraw = 0;
 let frame = 0;
 let disposed = false;
 let stops: Array<() => void> = [];
+
+/** The sound player, created on the first vocalize; null while a browser has no audio. */
+let voice: DogVoice | null = null;
+/** The context the voice plays through, kept so a suspended context can be woken again. */
+let audio: AudioContext | null = null;
+/** A refused or absent context is warned about once, then he is simply silent. */
+let audioUnavailable = false;
+
+/**
+ * The audio context is created on the first sound, never at mount: a browser may refuse to
+ * start one without a user gesture, and this overlay never takes focus. A suspended context
+ * is asked to resume before each sound; the drawing never waits for audio.
+ */
+function ensureVoice(): DogVoice | null {
+  if (voice !== null || audioUnavailable) return voice;
+  try {
+    const Ctor = (globalThis as { AudioContext?: typeof AudioContext }).AudioContext;
+    if (Ctor === undefined) throw new Error("this browser has no AudioContext");
+    audio = new Ctor();
+    voice = new DogVoice(createSoundLoader(audio), audio);
+  } catch (error) {
+    audioUnavailable = true;
+    console.warn("dog: audio is not available; he will be silent", error);
+  }
+  return voice;
+}
+
+/** Ask a suspended context to play; a refusal is silence until the next sound tries again. */
+function wakeAudio(): void {
+  const context = audio;
+  if (context === null || context.state !== "suspended") return;
+  try {
+    void context.resume().catch(() => {
+      // Waiting for a user gesture; the next vocalize retries.
+    });
+  } catch {
+    // Some engines throw instead of rejecting; the result is the same: silence.
+  }
+}
+
+/**
+ * Play one `vocalize` event's recording. The event is dropped, not queued, while he is
+ * quiet, hidden or ducked; a kind with no recording is silent inside the player.
+ */
+function playVocalize(event: BuddyEvent): void {
+  if (event.name !== "vocalize") return;
+  const s = state;
+  if (s === null || s.quiet || s.hidden || s.ducked) return;
+  const kind = event.args.kind;
+  if (typeof kind !== "string" || kind === "") return;
+  const raw = event.args.intensity;
+  const intensity = typeof raw === "number" && Number.isFinite(raw)
+    ? Math.min(1, Math.max(0, raw))
+    : 0.5;
+  const player = ensureVoice();
+  if (player === null) return;
+  wakeAudio();
+  player.say(kind, intensity, s.growth);
+}
 
 function resize(): void {
   const canvas = stage.value;
@@ -295,6 +355,13 @@ async function initialize(): Promise<void> {
   try {
     stopState = await listen<StateMsg>("buddy-state", (event) => {
       state = event.payload;
+      // Quiet is sound only; hidden and ducked stop the drawing too. Both silence what is
+      // already sounding, and a sounding event arriving in this state is dropped above.
+      if (state.quiet || state.hidden || state.ducked) {
+        voice?.silence();
+      } else {
+        voice?.resume();
+      }
       if (state.hidden || state.ducked) {
         stopLoop();
         clear();
@@ -314,6 +381,8 @@ async function initialize(): Promise<void> {
   try {
     stopEvent = await listen<BuddyEvent>("buddy-event", (event) => {
       events.push(event.payload);
+      // The engine ignores `vocalize`; its recording is consumed here, without waiting.
+      playVocalize(event.payload);
     });
   } catch {
     stopState();
@@ -343,6 +412,14 @@ onMounted(() => {
 onUnmounted(() => {
   disposed = true;
   stopLoop();
+  voice?.silence();
+  voice = null;
+  try {
+    void audio?.close().catch(() => {});
+  } catch {
+    // The context may already be closed with the window.
+  }
+  audio = null;
   for (const stop of stops) stop();
   stops = [];
   window.removeEventListener("resize", resize);

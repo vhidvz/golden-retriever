@@ -17,6 +17,40 @@ vi.mock("@tauri-apps/api/core", () => ({
 }));
 vi.mock("@tauri-apps/api/event", () => ({ listen: tauri.listen }));
 
+// The voice player is faked here: the component's contract is when it asks for a sound and
+// when it silences him, not how the recording sounds (voice.test.ts owns that).
+const voice = vi.hoisted(() => ({
+  construct: vi.fn(),
+  say: vi.fn(),
+  silence: vi.fn(),
+  resume: vi.fn(),
+}));
+vi.mock("~/lib/dog/voice", () => ({
+  DogVoice: class {
+    constructor(...args: unknown[]) {
+      voice.construct(...args);
+    }
+    say(...args: unknown[]) {
+      voice.say(...args);
+    }
+    silence() {
+      voice.silence();
+    }
+    resume() {
+      voice.resume();
+    }
+  },
+  createSoundLoader: vi.fn(() => vi.fn()),
+}));
+
+/** The browser's sound context, absent from happy-dom; the component may create it lazily. */
+class FakeAudioContext {
+  state: AudioContextState = "running";
+  destination = {};
+  resume = vi.fn(async () => {});
+  close = vi.fn(async () => {});
+}
+
 const STATUS: LifeStatus = {
   state: state(),
   needs: { fatigue: 0.1, hunger: 0.2, thirst: 0.3, boredom: 0.4, social: 0.5, itch: 0.6, stiffness: 0.7 },
@@ -81,6 +115,7 @@ let warnSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   vi.resetAllMocks();
+  vi.stubGlobal("AudioContext", FakeAudioContext);
   tauri.invoke.mockImplementation((command: string) => {
     if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
     if (command === "dog_assets_base") return Promise.resolve("/dog");
@@ -328,6 +363,34 @@ describe("DogCanvas", () => {
       onEvent({ payload: { name: "vocalize", args: { kind: "bark", intensity: 0.8 } } }),
     ).not.toThrow();
     expect(() => nextFrame()(performance.now())).not.toThrow();
+
+    wrapper.unmount();
+  });
+
+  it("plays a vocalize event through the voice and silences him when quiet or hidden", async () => {
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+
+    // A vocalize event names the kind; the component adds the growth the voice player needs.
+    listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "bark", intensity: 0.8 } } });
+    expect(voice.say).toHaveBeenCalledWith("bark", 0.8, 0.9);
+
+    // Quiet silences what is sounding and drops a vocalize that arrives while it holds.
+    listener("buddy-state")({ payload: state({ quiet: true }) });
+    expect(voice.silence).toHaveBeenCalledTimes(1);
+    voice.say.mockClear();
+    listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "bark", intensity: 0.8 } } });
+    expect(voice.say).not.toHaveBeenCalled();
+
+    // Hidden and ducked are silent too; a visible state lets him speak again.
+    listener("buddy-state")({ payload: state({ hidden: true }) });
+    expect(voice.silence).toHaveBeenCalledTimes(2);
+    listener("buddy-state")({ payload: state({ ducked: true }) });
+    expect(voice.silence).toHaveBeenCalledTimes(3);
+    listener("buddy-state")({ payload: state({ hidden: false, ducked: false }) });
+    expect(voice.resume).toHaveBeenCalledTimes(1);
+    listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "whine", intensity: 0.4 } } });
+    expect(voice.say).toHaveBeenCalledWith("whine", 0.4, 0.9);
 
     wrapper.unmount();
   });

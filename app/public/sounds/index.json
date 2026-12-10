@@ -1,0 +1,54 @@
+{
+  "bark": [
+    "bark_1.ogg",
+    "bark_2.ogg",
+    "bark_3.ogg",
+    "bark_4.ogg"
+  ],
+  "dream": [
+    "dream_1.ogg"
+  ],
+  "drink": [
+    "drink_1.ogg",
+    "drink_2.ogg",
+    "drink_3.ogg"
+  ],
+  "drink_pup": [
+    "drink_pup_1.ogg"
+  ],
+  "eat": [
+    "eat_1.ogg",
+    "eat_2.ogg",
+    "eat_3.ogg"
+  ],
+  "eat_pup": [
+    "eat_pup_1.ogg"
+  ],
+  "shake": [
+    "shake_1.ogg",
+    "shake_2.ogg"
+  ],
+  "sigh": [
+    "sigh_1.ogg"
+  ],
+  "sniff": [
+    "sniff_1.ogg",
+    "sniff_2.ogg"
+  ],
+  "whine": [
+    "whine_1.ogg",
+    "whine_2.ogg",
+    "whine_3.ogg"
+  ],
+  "whine_pup": [
+    "whine_pup_1.ogg",
+    "whine_pup_2.ogg",
+    "whine_pup_3.ogg",
+    "whine_pup_4.ogg"
+  ],
+  "yawn": [
+    "yawn_1.ogg",
+    "yawn_2.ogg",
+    "yawn_3.ogg"
+  ]
+}
