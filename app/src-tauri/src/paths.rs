@@ -32,9 +32,9 @@ impl Paths {
         Ok(Paths { data_dir, config_dir, settings: None })
     }
 
-    /// A `Paths` whose settings file is fixed. Tests use it so no test can read
+    /// A `Paths` whose settings file is fixed. Tests and scenarios use it so no test can read
     /// `BUDDY_GATEWAYS_FILE` or another person's real gateways file.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "scenarios"))]
     pub(crate) fn with_settings_file(data_dir: PathBuf, config_dir: PathBuf, settings: PathBuf) -> Paths {
         Paths { data_dir, config_dir, settings: Some(settings) }
     }

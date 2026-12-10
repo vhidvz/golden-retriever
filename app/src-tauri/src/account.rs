@@ -314,7 +314,7 @@ impl Account {
         };
         let (pass, credits) = tokio::join!(gateway.time_pass(), gateway.credits());
         let received_at = state.mono();
-        let mut server_time = crate::life::now() as i64;
+        let mut server_time = state.now_unix();
         let (time_pass, allowance) = match pass {
             Ok(p) => {
                 server_time = p.server_time;

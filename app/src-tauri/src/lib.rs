@@ -26,10 +26,10 @@ use error::CmdError;
 use life::{Life, LifeStatus};
 use log::{info, warning};
 use paths::Paths;
+use ports::{Clock, SystemClock};
 use serde::Serialize;
 use settings::{Connections, Setup};
 use std::sync::{Arc, RwLock};
-use std::time::Instant;
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 
 /// Everything the commands share. Built once in `setup`.
@@ -44,19 +44,20 @@ pub struct AppState {
     /// Where every request round is recorded (D-017). `None` when the file could not be
     /// opened; a chat then runs unrecorded instead of failing.
     pub usage: Option<UsageStore>,
-    started: Instant,
+    clock: Arc<dyn Clock>,
 }
 
 impl AppState {
     /// Builds the shared state without a Tauri handle, so everything below it can be driven
     /// by tests (D-020).
     pub fn new(paths: Paths, session: Option<AccountSession>) -> anyhow::Result<AppState> {
-        Self::with_ai(paths, session, models::Ai::new())
+        Self::with_ai(paths, session, models::Ai::new(), Arc::new(SystemClock::new()))
     }
 
-    /// The same state with an explicit model-access client. `new` passes the app's client; a
-    /// test can point the local runtime at a stub without a process-wide environment variable.
-    pub(crate) fn with_ai(paths: Paths, session: Option<AccountSession>, ai: models::Ai) -> anyhow::Result<AppState> {
+    /// The same state with an explicit model-access client and clock. `new` passes the app's
+    /// client and the system clock; a test can point the local runtime at a stub and move the
+    /// clock by hand, without a process-wide environment variable.
+    pub(crate) fn with_ai(paths: Paths, session: Option<AccountSession>, ai: models::Ai, clock: Arc<dyn Clock>) -> anyhow::Result<AppState> {
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
         let account = account::Account::open(paths.purchases());
@@ -68,12 +69,17 @@ impl AppState {
                 None
             }
         };
-        Ok(AppState { paths, life, session, connections: RwLock::new(Arc::new(connections)), ai, account, usage, started: Instant::now() })
+        Ok(AppState { paths, life, session, connections: RwLock::new(Arc::new(connections)), ai, account, usage, clock })
     }
 
     /// Seconds on a clock that never jumps, for anything measured against the server's time.
     pub fn mono(&self) -> f64 {
-        self.started.elapsed().as_secs_f64()
+        self.clock.mono()
+    }
+
+    /// Unix seconds, for the timestamps the server records. A scenario's clock decides them.
+    pub fn now_unix(&self) -> i64 {
+        self.clock.now_unix()
     }
 
     pub fn connections(&self) -> Arc<Connections> {
@@ -173,7 +179,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let state = Arc::new(AppState::new(paths, session)?);
     // A previous run may have left usage records open (D-017); close them, then forget the
     // settled ones past their keep.
-    state.startup_maintenance(life::now() as i64);
+    state.startup_maintenance(state.now_unix());
     state.life.spawn(handle.clone());
     // Once a minute, settle the cost of finished answers from the gateway's own record
     // (D-017). A failed tick is logged by the reconciler and never stops the loop; `Delay`
@@ -185,7 +191,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         every_minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             every_minute.tick().await;
-            let settled = reconcile::reconcile_due(&reconciler_state, life::now() as i64).await;
+            let settled = reconcile::reconcile_due(&reconciler_state, reconciler_state.now_unix()).await;
             if settled > 0 {
                 info!("settled {settled} usage record(s)");
             }
@@ -249,4 +255,51 @@ pub fn run() {
         }
         _ => {}
     });
+}
+
+#[cfg(feature = "scenarios")]
+pub mod testing {
+    //! The seam the scenario suite drives (P3): the app's own entry points, with the shell's
+    //! ports replaceable and no Tauri handle anywhere. Compiled only under
+    //! `--features scenarios`. A scenario builds a state in a temp directory, points it at the
+    //! simulated gateways and a stub local runtime, and moves its clock by hand.
+
+    pub use crate::AppState;
+    pub use crate::chat::{ChatTurn, run_turn};
+    pub use crate::models::Ai;
+    pub use crate::paths::Paths;
+    pub use crate::ports::{Clock, FakeClock, Opener, SystemClock};
+    pub use crate::purchase::{advance_purchase, start_purchase};
+    pub use crate::reconcile::reconcile_due;
+    // The functions above take these types; re-exporting them keeps a scenario free of extra
+    // crates of its own.
+    pub use buddy_account::AccountSession;
+    pub use buddy_ai::{ModelEvent, Route};
+    pub use gateway_models::ChatMessage;
+    pub use gateway_payments::Purchase;
+
+    use std::path::Path;
+    use std::sync::Arc;
+
+    /// `Paths` under `root`, with an explicit settings file so a scenario never reads the
+    /// machine's own gateways file.
+    pub fn paths_in(root: &Path) -> std::io::Result<Paths> {
+        let data_dir = root.join("data");
+        let config_dir = root.join("config");
+        std::fs::create_dir_all(&data_dir)?;
+        std::fs::create_dir_all(&config_dir)?;
+        let settings = config_dir.join("gateways.json");
+        Ok(Paths::with_settings_file(data_dir, config_dir, settings))
+    }
+
+    /// An `Ai` whose local runtime is the stub at `url`.
+    pub fn ai_at(url: &str) -> Ai {
+        Ai::with_local_url(url)
+    }
+
+    /// The state a scenario drives: the app's own constructor with the clock and the local
+    /// runtime chosen by the test.
+    pub fn state_with(paths: Paths, session: Option<AccountSession>, ai: Ai, clock: Arc<dyn Clock>) -> anyhow::Result<AppState> {
+        AppState::with_ai(paths, session, ai, clock)
+    }
 }

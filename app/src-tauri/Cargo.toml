@@ -33,5 +33,15 @@ uuid.workspace = true
 [target.'cfg(any(target_os = "macos", windows, target_os = "linux"))'.dependencies]
 tauri-plugin-single-instance = "2.5.5"
 
+[features]
+# The scenario seam (P3): `testing` and the scenarios test target. Off in every shipped build.
+scenarios = []
+
+[[test]]
+name = "scenarios"
+path = "tests/scenarios/main.rs"
+required-features = ["scenarios"]
+
 [dev-dependencies]
 http-stub.workspace = true
+tokio.workspace = true

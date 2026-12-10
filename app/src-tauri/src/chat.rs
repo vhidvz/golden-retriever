@@ -241,7 +241,7 @@ impl<'a> Recorder<'a> {
             round,
             route: self.route,
             requested_model: self.requested_model.clone(),
-            started_at: crate::life::now() as i64,
+            started_at: self.state.now_unix(),
         };
         match usage.begin(record) {
             Ok(id) => *self.open() = Some(id),
@@ -281,7 +281,7 @@ impl<'a> Recorder<'a> {
     fn finish(&self, state: RequestState, finish_reason: Option<&str>) {
         let Some(usage) = self.state.usage.as_ref() else { return };
         let Some(id) = self.open().take() else { return };
-        if let Err(e) = usage.close(&id, state, finish_reason, crate::life::now() as i64) {
+        if let Err(e) = usage.close(&id, state, finish_reason, self.state.now_unix()) {
             warning!("could not close a usage record: {e}");
         }
     }
@@ -476,7 +476,8 @@ mod tests {
         ];
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks)]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-1", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -529,7 +530,8 @@ mod tests {
         ];
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &first), Reply::stream("text/event-stream", &second)]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
         let mut tool_turn = turn("req-tools", Route::Metered, "asked-model");
         tool_turn.tools = true;
@@ -576,7 +578,8 @@ mod tests {
         let reply = Reply::stream("text/event-stream", &chunks).header("X-Generation-Id", "gen-stop").paused(Duration::from_millis(60));
         let stub = Stub::start(vec![reply]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
         let cancel = Arc::new(Notify::new());
         let notify = Arc::clone(&cancel);
@@ -615,7 +618,8 @@ mod tests {
         ];
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks).truncated()]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-3", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -643,7 +647,8 @@ mod tests {
         // (SRV-8; only a refusal before processing is not applicable).
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &[]).truncated()]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-no-id", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -666,7 +671,8 @@ mod tests {
         // content arrived: no delta, but the id is still known and must be recorded.
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &[]).header("X-Generation-Id", "gen-failed").truncated()]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-failed", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -691,7 +697,8 @@ mod tests {
             r#"{"error":{"code":402,"message":"Insufficient credits","metadata":{"reason":"insufficient_credits","required_micro_usd":12340001}}}"#;
         let stub = Stub::start(vec![Reply::json(402, body)]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-4", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -729,7 +736,8 @@ mod tests {
         let after = r#"{"data":[{"id":"still-offered","name":"Still Offered","access":"metered"}]}"#;
         let stub = Stub::start(vec![Reply::json(200, before), Reply::json(404, not_found), Reply::json(200, after)]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         // Seed the cache through the app's own refresh, so the model is in the list first.
         crate::models::refresh(&state).await;
         assert!(state.ai.cached_remote_models().iter().any(|model| model.id == "vanished-model"), "the seed list holds the model the chat will lose");
@@ -770,7 +778,8 @@ mod tests {
         gateway_settings(&paths, &stub.base);
         let asked = Arc::new(Mutex::new(Vec::new()));
         let local = local_runtime(Arc::clone(&asked)).await;
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(&local)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(&local), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         // Seed both lists through the app's own refresh.
         crate::models::refresh(&state).await;
         let local_reads = asked.lock().unwrap_or_else(|p| p.into_inner()).len();
@@ -810,7 +819,8 @@ mod tests {
         let hanging = Reply::stream("application/json", &["{\"data\":[", "{\"id\":\"never\"}]}"]).paused(Duration::from_secs(30));
         let stub = Stub::start(vec![Reply::json(200, listed), Reply::json(404, not_found), hanging]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         crate::models::refresh(&state).await;
         let seeded = stub.requests().len();
         let events = Events::default();
@@ -839,7 +849,8 @@ mod tests {
         let body = r#"{"error":{"code":402,"message":"allowance used up","metadata":{"reason":"time_pass_allowance_exhausted","required_micro_usd":999999}}}"#;
         let stub = Stub::start(vec![Reply::json(402, body)]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-pass", Route::TimePass, "cloud-model"), &events, Arc::new(Notify::new())).await;
@@ -858,7 +869,8 @@ mod tests {
         let cancel = Arc::new(Notify::new());
         let base = silent_gateway(Arc::clone(&cancel)).await;
         gateway_settings(&paths, &base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-5", Route::Metered, "asked-model"), &events, cancel).await;
@@ -886,7 +898,8 @@ mod tests {
         let held = Reply::stream("application/json", &["{\"data\":", "{\"active\":false}}"]).paused(Duration::from_millis(300));
         let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks), held]).await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
         let cancel = Arc::new(Notify::new());
         let stop = Arc::clone(&cancel);
@@ -920,7 +933,7 @@ mod tests {
             "{\"message\":{\"role\":\"assistant\",\"content\":\"woof\"},\"done\":false}\n{\"message\":{\"role\":\"assistant\",\"content\":\"!\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":3}\n",
         ];
         let stub = Stub::start(vec![Reply::stream("application/x-ndjson", &lines)]).await;
-        let state = AppState::with_ai(paths, None, Ai::with_local_url(&stub.base)).unwrap();
+        let state = AppState::with_ai(paths, None, Ai::with_local_url(&stub.base), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-6", Route::Local, "gemma4:e4b"), &events, Arc::new(Notify::new())).await;
@@ -961,7 +974,8 @@ mod tests {
         )])
         .await;
         gateway_settings(&paths, &remote.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(&local.base)).unwrap();
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(&local.base), std::sync::Arc::new(crate::ports::SystemClock::new()))
+            .unwrap();
         assert!(state.usage.is_none(), "a store that cannot open is absent, not fatal");
 
         let local_events = Events::default();
@@ -987,7 +1001,8 @@ mod tests {
         )])
         .await;
         gateway_settings(&paths, &stub.base);
-        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let events = Events::default();
 
         drive(&state, turn("req-8", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
@@ -1004,7 +1019,7 @@ mod tests {
     async fn startup_maintenance_abandons_open_and_prunes_old_settled_records() {
         let dir = TempDir::new();
         let paths = dir.paths();
-        let state = AppState::with_ai(paths, None, Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state = AppState::with_ai(paths, None, Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let now = 2_000_000_000_i64;
         let day = 86_400_i64;
         let store = state.usage.as_ref().expect("a usage store");

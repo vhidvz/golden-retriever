@@ -20,6 +20,7 @@ const TICK_MOVING: Duration = Duration::from_millis(50);
 const TICK_RESTING: Duration = Duration::from_millis(250);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
 
+/// The simulation's wall clock, for the life loop that runs without an `AppState` clock.
 pub fn now() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
 }

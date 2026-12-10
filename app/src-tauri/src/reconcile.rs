@@ -177,7 +177,7 @@ mod tests {
     }
 
     fn state_with(paths: Paths, session: Option<AccountSession>) -> AppState {
-        AppState::with_ai(paths, session, Ai::with_local_url(DEAD_LOCAL)).unwrap()
+        AppState::with_ai(paths, session, Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap()
     }
 
     /// A loopback gateway that accepts every connection and closes it unanswered: a transport

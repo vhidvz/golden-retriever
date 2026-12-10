@@ -68,3 +68,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --workspace --locked
+      # The scenario suite drives the app without a Tauri handle (P3); it is feature-gated so
+      # no shipped build carries it.
+      - name: Scenarios
+        run: cargo test -p golden-retriever --features scenarios --test scenarios --locked
+      # The seam compiles only under the feature, so the Lint step above never sees it.
+      - name: Lint scenarios
+        run: cargo clippy -p golden-retriever --features scenarios --all-targets --locked -- -D warnings

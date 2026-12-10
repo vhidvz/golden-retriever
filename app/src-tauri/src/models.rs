@@ -159,6 +159,12 @@ impl Ai {
     }
 }
 
+impl Default for Ai {
+    fn default() -> Ai {
+        Ai::new()
+    }
+}
+
 /// Reads the local runtime and the remote catalogue into the cache.
 pub(crate) async fn refresh(state: &AppState) {
     let ai = &state.ai;
@@ -489,7 +495,8 @@ mod tests {
     #[tokio::test]
     async fn usage_recent_lists_newest_first_without_text() {
         let dir = TempDir::new();
-        let state = AppState::with_ai(dir.paths(), None, Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let state =
+            AppState::with_ai(dir.paths(), None, Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
         let store = state.usage.as_ref().expect("a usage store");
         for (request, started) in [("old-request", 100_i64), ("new-request", 200_i64)] {
             let id = store

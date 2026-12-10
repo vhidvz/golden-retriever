@@ -56,7 +56,7 @@ pub async fn start_purchase(state: &AppState, opener: &dyn Opener, purchase: Pur
         Err(CheckoutLineError::NotOffered) => return Err(CmdError::new("not_offered")),
         Err(CheckoutLineError::Gateway(e)) => return Err(failure(&e)),
     };
-    let mut attempt = PurchaseAttempt::new(purchase, account_id, crate::life::now() as i64);
+    let mut attempt = PurchaseAttempt::new(purchase, account_id, state.now_unix());
     attempts.push(attempt.clone());
     // If it cannot be recorded, nothing is sent: an in-memory key the app cannot recover is
     // not a durable idempotency key.
@@ -258,7 +258,7 @@ mod tests {
     }
 
     fn state_with(paths: Paths) -> AppState {
-        AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap()
+        AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap()
     }
 
     const PRICES: &str = r#"{"object":"list","data":[
