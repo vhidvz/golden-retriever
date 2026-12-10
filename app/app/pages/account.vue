@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { api, errorCode, type AccountOverview } from "~/lib/api";
-import { fill, formatCents, formatDuration, formatMicroUsd, formatNumber } from "~/lib/i18n";
+import { fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -83,6 +83,15 @@ const passLine = computed(() => {
   return entitlements.time_pass.state === "unknown" ? t.value.account.passUnknown : t.value.account.passInactive;
 });
 
+// OQ-10: the share used and the reset date, in the reader's calendar; never the dollars.
+const allowanceLine = computed(() => {
+  const allowance = view.value?.entitlements.allowance;
+  if (!allowance) return null;
+  const used = fill(t.value.account.allowanceUsed, { percent: formatPercent(lang.value, allowance.share_used_percent / 100) });
+  const resets = fill(t.value.account.allowanceResets, { date: formatDate(lang.value, allowance.resets_at) });
+  return `${used} · ${resets}`;
+});
+
 const balanceLine = computed(() => {
   const credits = view.value?.entitlements.credits;
   return credits?.state === "balance"
@@ -134,6 +143,7 @@ function runPurchase(run: () => Promise<unknown>): void {
         {{ passLine }}
         <span v-if="age" class="muted small"> · {{ fill(t.common.asOf, { age }) }}</span>
       </p>
+      <p v-if="allowanceLine" class="muted small">{{ allowanceLine }}</p>
       <h3>{{ t.account.plans }}</h3>
       <div class="plans">
         <div v-for="p in view.plans" :key="p.key" class="plan">

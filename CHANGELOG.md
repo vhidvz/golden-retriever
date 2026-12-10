@@ -49,6 +49,9 @@ The foundation of the Tauri app, the successor to the Linux-only Golden Retrieve
 - Plan prices now come from the payment gateway by lookup key; a plan is offered only at the
   owner's price. A settings file that still has `plan_prices` or `top_up_product` is invalid,
   with the reason shown in the interface in both languages.
+- The cloud pass shows the share of its allowance used and the reset date; a refused request
+  says why, and a credit refusal says the minimum amount the model needs, in both languages
+  with the person's calendar and digits.
 
 ### Verification
 
@@ -58,3 +61,6 @@ The foundation of the Tauri app, the successor to the Linux-only Golden Retrieve
 - T2.1 (2026-12-10, Linux): 250 Rust tests passed (1 ignored) and 43 Nuxt tests in 7 files; the
   lookup-key prices, the owner-price offer states and the old-settings reason in en/fa are
   covered. No dependency was added; Windows and CI have not run.
+- T2.2 (2026-12-10, Linux): 261 Rust tests passed (1 ignored) and 47 Nuxt tests in 7 files; the
+  allowance parsing/share/exhaustion, the refusal codes and the required credit amount in en/fa
+  are covered. No dependency was added; Windows and CI have not run.

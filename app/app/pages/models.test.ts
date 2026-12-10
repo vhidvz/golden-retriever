@@ -159,7 +159,7 @@ describe("Models", () => {
 
   it("has the try-it controls and maps a failed answer to its message", async () => {
     apiMock.aiChat.mockImplementation((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
-      onEvent({ type: "failed", code: "gateway_unreachable" });
+      onEvent({ type: "failed", code: "gateway_unreachable", required_micro_usd: null });
       return Promise.resolve("request-1");
     });
 
@@ -186,6 +186,44 @@ describe("Models", () => {
 
     expect(apiMock.aiChat).toHaveBeenCalledWith({ route: "local", model: "llama3:8b" }, "hello", expect.any(Function));
     expect(wrapper.find("[role='alert']").text()).toBe("The connection service cannot be reached.");
+
+    wrapper.unmount();
+  });
+
+  it("shows the amount a credit refusal needs, and the allowance refusal in words", async () => {
+    apiMock.aiChat.mockImplementationOnce((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "credits_required", required_micro_usd: 12_340_001 });
+      return Promise.resolve("request-1");
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/models" });
+    await flushPromises();
+
+    await wrapper.find("select").setValue("remote:metered-x");
+    await wrapper.find("textarea").setValue("hi");
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+
+    // SC-22: the required micro-dollars rounded up to the next cent.
+    expect(wrapper.find("[role='alert']").text()).toBe("This model needs at least $12.35 available");
+
+    // Without an amount the generic words are used, never a made-up figure.
+    apiMock.aiChat.mockImplementationOnce((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "credits_required", required_micro_usd: null });
+      return Promise.resolve("request-2");
+    });
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toBe("Not enough credit for this model.");
+
+    // A pass allowance refusal has its own words.
+    apiMock.aiChat.mockImplementationOnce((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "allowance_exhausted", required_micro_usd: null });
+      return Promise.resolve("request-3");
+    });
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toBe("The cloud pass's usage allowance is used up until it resets.");
 
     wrapper.unmount();
   });

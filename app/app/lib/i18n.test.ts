@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { requestStates, settlements } from "./api";
-import { dictionaries, fill, formatCents, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
+import { dictionaries, fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
 
 // Brand names the interface must never show (requirements NFR-BRAND-1). The same list is
 // enforced over the source tree by scripts/check-ui-brands.mjs.
@@ -65,6 +65,17 @@ describe("formatting", () => {
   it("writes percentages with each language's digits and sign", () => {
     expect(formatPercent("en", 0.456)).toBe("46%");
     expect(formatPercent("fa", 0.456)).toMatch(/^[۰-۹]+٪$/u);
+  });
+
+  // The pass allowance's reset is a date: the reader's calendar and digits (D-016, OQ-10).
+  it("writes the reset date in the Persian calendar and digits", () => {
+    const unix = 1_800_000_000;
+    const persian = formatDate("fa", unix);
+    expect(persian).toMatch(/[۰-۹]/);
+    expect(persian).not.toMatch(/\d/);
+    expect(persian).toContain("۱۴۰۵");
+    expect(persian).not.toBe(formatDate("en", unix));
+    expect(formatDate("en", unix)).toContain("2027");
   });
 
   it("keeps sub-cent usage costs visible", () => {

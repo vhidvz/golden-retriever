@@ -22,6 +22,6 @@ pub use client::{ChatEvent, FinishReason, ModelGateway, StreamOutcome};
 pub use config::{ConfigError, ModelGatewayConfig, SUPPORTED_CONTRACTS};
 pub use error::{ErrorKind, GatewayError};
 pub use wire::{
-    AccessClass, ChatMessage, ChatRequest, Credits, FunctionCall, FunctionDefinition, Generation, ModelRecord, Pricing, TimePass, ToolCall,
-    ToolChoice, ToolDefinition, Usage,
+    AccessClass, Allowance, ChatMessage, ChatRequest, Credits, FunctionCall, FunctionDefinition, Generation, ModelRecord, Pricing, TimePass,
+    ToolCall, ToolChoice, ToolDefinition, Usage,
 };

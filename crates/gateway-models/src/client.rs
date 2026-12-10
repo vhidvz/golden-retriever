@@ -219,8 +219,9 @@ impl ModelGateway {
         let text = resp.text().await.unwrap_or_default();
         let envelope: Option<ErrorEnvelope> = serde_json::from_str(&text).ok();
         let reason = envelope.as_ref().and_then(|e| metadata_reason(&e.error));
+        let required_micro_usd = envelope.as_ref().and_then(|e| metadata_required_micro_usd(&e.error));
         let detail = envelope.and_then(|e| e.error.message).unwrap_or_else(|| truncate(&text, 300));
-        Err(GatewayError::from_status(status, reason.as_deref(), retry_after, detail))
+        Err(GatewayError::from_status(status, reason.as_deref(), required_micro_usd, retry_after, detail))
     }
 }
 
@@ -252,7 +253,8 @@ fn handle_chunk(
         // HTTP status is already 200 here; the code inside the frame says what happened.
         let status = error_code(&error).unwrap_or(502);
         let reason = metadata_reason(&error);
-        let mut err = GatewayError::from_status(status, reason.as_deref(), None, error.message.unwrap_or_default());
+        let required_micro_usd = metadata_required_micro_usd(&error);
+        let mut err = GatewayError::from_status(status, reason.as_deref(), required_micro_usd, None, error.message.unwrap_or_default());
         if err.kind == ErrorKind::Protocol {
             err.kind = ErrorKind::Unavailable;
         }
@@ -297,6 +299,11 @@ fn metadata_reason(error: &ErrorObject) -> Option<String> {
     error.metadata.as_ref()?.get("reason")?.as_str().map(str::to_owned)
 }
 
+/// A 402 credit refusal's `metadata.required_micro_usd`: the reservation that did not fit.
+fn metadata_required_micro_usd(error: &ErrorObject) -> Option<i64> {
+    error.metadata.as_ref()?.get("required_micro_usd")?.as_i64()
+}
+
 fn retry_after(headers: &HeaderMap) -> Option<Duration> {
     let secs: u64 = headers.get(RETRY_AFTER)?.to_str().ok()?.trim().parse().ok()?;
     Some(Duration::from_secs(secs.min(3600)))
@@ -308,7 +315,8 @@ async fn json_body<T: serde::de::DeserializeOwned>(resp: reqwest::Response) -> R
     if let Ok(env) = serde_json::from_str::<ErrorEnvelope>(&text) {
         let status = error_code(&env.error).unwrap_or(502);
         let reason = metadata_reason(&env.error);
-        return Err(GatewayError::from_status(status, reason.as_deref(), None, env.error.message.unwrap_or_default()));
+        let required_micro_usd = metadata_required_micro_usd(&env.error);
+        return Err(GatewayError::from_status(status, reason.as_deref(), required_micro_usd, None, env.error.message.unwrap_or_default()));
     }
     serde_json::from_str(&text).map_err(|e| GatewayError::new(ErrorKind::Protocol, format!("unexpected response: {e}")))
 }

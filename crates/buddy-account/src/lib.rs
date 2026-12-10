@@ -18,7 +18,7 @@ pub mod plans;
 pub mod session;
 pub mod topup;
 
-pub use entitlements::{CreditState, Entitlements, TimePassState};
+pub use entitlements::{CreditState, Entitlements, PassAllowance, TimePassState};
 pub use money::{Cents, MicroUsd};
 pub use plans::{CLOUD_PASS_PLANS, CloudPassPlan, PlanKey};
 pub use session::{AccountSession, SecretToken};

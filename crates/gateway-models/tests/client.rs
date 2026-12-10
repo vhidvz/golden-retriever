@@ -1,7 +1,7 @@
 //! The client against a scripted gateway on a loopback socket.
 
 use gateway_models::{
-    AccessClass, ChatEvent, ChatMessage, ChatRequest, ErrorKind, FinishReason, FunctionCall, ModelGateway, ModelGatewayConfig, ToolCall,
+    AccessClass, Allowance, ChatEvent, ChatMessage, ChatRequest, ErrorKind, FinishReason, FunctionCall, ModelGateway, ModelGatewayConfig, ToolCall,
 };
 use http_stub::{Reply, Stub};
 use std::time::Duration;
@@ -135,6 +135,43 @@ async fn refusals_before_the_stream_map_to_actionable_kinds() {
 }
 
 #[tokio::test]
+async fn the_allowance_refusal_maps_to_its_own_code() {
+    // Both pass refusals carry a stray required amount here: it must never survive, because
+    // only a credit refusal may name an amount (Minor 1).
+    let stub = Stub::start(vec![
+        Reply::json(
+            402,
+            r#"{"error":{"code":402,"message":"time pass allowance used up","metadata":{"reason":"time_pass_allowance_exhausted","required_micro_usd":999999}}}"#,
+        ),
+        Reply::json(
+            402,
+            r#"{"error":{"code":402,"message":"needs a pass","metadata":{"reason":"time_pass_inactive","required_micro_usd":999999}}}"#,
+        ),
+    ])
+    .await;
+    let gw = gateway(&stub, Some("tok"));
+    let allowance = gw.chat_stream(&hello(), |_| {}).await.unwrap_err();
+    assert_eq!(allowance.kind, ErrorKind::AllowanceExhausted);
+    assert_eq!(allowance.required_micro_usd, None, "a pass allowance refusal never carries a credit amount");
+    let inactive = gw.chat_stream(&hello(), |_| {}).await.unwrap_err();
+    assert_eq!(inactive.kind, ErrorKind::TimePassInactive);
+    assert_eq!(inactive.required_micro_usd, None, "a stray amount on a pass refusal is ignored");
+}
+
+#[tokio::test]
+async fn insufficient_credits_carries_the_required_amount() {
+    // SC-22: the refusal carries the reservation that did not fit, in integer micro-dollars.
+    let stub = Stub::start(vec![Reply::json(
+        402,
+        r#"{"error":{"code":402,"message":"Insufficient credits","metadata":{"reason":"insufficient_credits","required_micro_usd":12340001}}}"#,
+    )])
+    .await;
+    let err = gateway(&stub, Some("tok")).chat_stream(&hello(), |_| {}).await.unwrap_err();
+    assert_eq!(err.kind, ErrorKind::InsufficientCredits);
+    assert_eq!(err.required_micro_usd, Some(12_340_001));
+}
+
+#[tokio::test]
 async fn without_a_credential_nothing_is_sent() {
     let stub = Stub::start(vec![]).await;
     let gw = gateway(&stub, None);
@@ -148,7 +185,11 @@ async fn without_a_credential_nothing_is_sent() {
 async fn credits_time_pass_and_an_error_hidden_in_a_200() {
     let stub = Stub::start(vec![
         Reply::json(200, r#"{"data":{"total_credits":20.0,"total_usage":3.25}}"#),
-        Reply::json(200, r#"{"data":{"active":true,"expires_at":1800000000,"server_time":1790000000}}"#),
+        Reply::json(
+            200,
+            r#"{"data":{"active":true,"expires_at":1800000000,"server_time":1790000000,
+                "allowance":{"limit_micro_usd":2000000,"used_micro_usd":500000,"resets_at":1802592000}}}"#,
+        ),
         Reply::json(200, r#"{"error":{"code":401,"message":"expired"}}"#),
     ])
     .await;
@@ -158,6 +199,7 @@ async fn credits_time_pass_and_an_error_hidden_in_a_200() {
     let pass = gw.time_pass().await.unwrap();
     assert!(pass.active);
     assert_eq!(pass.expires_at, Some(1_800_000_000));
+    assert_eq!(pass.allowance, Some(Allowance { limit_micro_usd: 2_000_000, used_micro_usd: 500_000, resets_at: 1_802_592_000 }));
     assert_eq!(gw.credits().await.unwrap_err().kind, ErrorKind::Unauthorized);
     assert_eq!(stub.requests()[1].path, "/api/v1/access/time-pass");
 }

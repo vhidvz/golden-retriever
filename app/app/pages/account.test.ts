@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
+import { formatDate, formatPercent } from "~/lib/i18n";
 import App from "~/app.vue";
 
 // The pages reach the Tauri commands only through `~/lib/api`; this mock stands in for the
@@ -58,6 +59,7 @@ const SIGNED_OUT = {
     time_pass: { state: "unknown" },
     pass_seconds_left: null,
     credits: { state: "unknown" },
+    allowance: null,
     age_secs: null,
   },
   attempts: [],
@@ -76,6 +78,7 @@ const SIGNED_IN = {
     time_pass: { state: "active", expires_at: 1_800_000_000 },
     pass_seconds_left: 259_200,
     credits: { state: "balance", remaining: 5_000_000 },
+    allowance: null,
     age_secs: 30,
   },
   attempts: [],
@@ -128,6 +131,15 @@ const NO_TOP_UP = {
 };
 
 const INVALID_PAYMENTS = { ...SIGNED_IN, payments: { state: "invalid", reason: "prices_moved_to_gateway" } };
+
+/** A pass with an allowance: the interface sees the share used and the reset, never dollars. */
+const WITH_ALLOWANCE = {
+  ...SIGNED_IN,
+  entitlements: {
+    ...SIGNED_IN.entitlements,
+    allowance: { share_used_percent: 45, resets_at: 1_800_000_000 },
+  },
+};
 
 /** Replaces the window timers with a capturing stub and returns their bookkeeping. */
 function installTimers() {
@@ -222,6 +234,62 @@ describe("Account", () => {
     expect(buy[1]!.text()).toBe("Not offered yet");
 
     wrapper.unmount();
+  });
+
+  it("shows the allowance as a share and its reset date, never the dollar figures", async () => {
+    apiMock.accountOverview.mockImplementation(respond(WITH_ALLOWANCE));
+    apiMock.accountRefresh.mockImplementation(respond(WITH_ALLOWANCE));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    const line = wrapper
+      .findAll("p")
+      .map((p) => p.text())
+      .find((text) => text.includes("of the allowance used"));
+    expect(line).toBeDefined();
+    expect(line).toContain("45% of the allowance used");
+    expect(line).toContain(formatDate("en", 1_800_000_000));
+    expect(line).not.toContain("$");
+
+    wrapper.unmount();
+  });
+
+  it("shows the reset date in the Persian calendar and digits", async () => {
+    // The language is shared state; switch it through the Settings page, as a person would.
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    apiMock.accountOverview.mockImplementation(respond(WITH_ALLOWANCE));
+    apiMock.accountRefresh.mockImplementation(respond(WITH_ALLOWANCE));
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    const line = wrapper
+      .findAll("p")
+      .map((p) => p.text())
+      .find((text) => text.includes("از سهم"));
+    expect(line).toBeDefined();
+    expect(line).toContain(formatPercent("fa", 0.45));
+    expect(line).toContain(formatDate("fa", 1_800_000_000));
+    expect(line).toMatch(/[۰-۹]/);
+    expect(line).not.toMatch(/\d/);
+    expect(line).not.toContain("2027");
+    wrapper.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
   });
 
   it("renders an awaiting attempt with its reference and reopens it", async () => {

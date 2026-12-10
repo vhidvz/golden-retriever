@@ -34,6 +34,9 @@ pub enum ModelEvent {
     },
     Failed {
         code: FailureCode,
+        /// For `CreditsRequired`: the reservation that did not fit, in integer micro-dollars
+        /// (SC-22). `None` for every other failure, and when the gateway did not report it.
+        required_micro_usd: Option<i64>,
     },
 }
 
@@ -47,6 +50,8 @@ pub enum FailureCode {
     NotSignedIn,
     Unauthorized,
     TimePassRequired,
+    /// The pass's usage allowance is used up until it resets (D-016).
+    AllowanceExhausted,
     CreditsRequired,
     Refused,
     RateLimited,
@@ -67,6 +72,7 @@ impl From<&GatewayError> for FailureCode {
             ErrorKind::Unauthorized => FailureCode::Unauthorized,
             ErrorKind::InsufficientCredits => FailureCode::CreditsRequired,
             ErrorKind::TimePassInactive => FailureCode::TimePassRequired,
+            ErrorKind::AllowanceExhausted => FailureCode::AllowanceExhausted,
             ErrorKind::Forbidden => FailureCode::Refused,
             ErrorKind::RateLimited => FailureCode::RateLimited,
             ErrorKind::Unavailable => FailureCode::Unavailable,
@@ -85,5 +91,22 @@ impl From<&LocalError> for FailureCode {
             LocalError::Interrupted(_) => FailureCode::Interrupted,
             LocalError::Runtime(_) | LocalError::Protocol(_) => FailureCode::Internal,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_allowance_refusal_maps_to_its_own_failure_code() {
+        let error = GatewayError {
+            kind: ErrorKind::AllowanceExhausted,
+            status: Some(402),
+            retry_after: None,
+            required_micro_usd: None,
+            detail: String::new(),
+        };
+        assert_eq!(FailureCode::from(&error), FailureCode::AllowanceExhausted);
     }
 }

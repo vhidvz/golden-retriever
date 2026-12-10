@@ -38,6 +38,11 @@ export function formatMicroUsd(lang: Language, micro: number): string {
   return new Intl.NumberFormat(locales[lang], { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: digits }).format(micro / 1_000_000);
 }
 
+/** A Unix time in seconds as a long date in the reader's calendar and digits. */
+export function formatDate(lang: Language, unixSeconds: number): string {
+  return new Intl.DateTimeFormat(locales[lang], { dateStyle: "long" }).format(new Date(unixSeconds * 1000));
+}
+
 /** A duration in the largest sensible unit: "3 days", "5 h", "12 min". */
 export function formatDuration(lang: Language, seconds: number): string {
   const unit = (value: number, u: "day" | "hour" | "minute") =>

@@ -75,6 +75,15 @@ impl RoundError {
             RoundError::Local(error) => FailureCode::from(error),
         }
     }
+
+    /// For a credit refusal: the reservation the balance did not cover, in integer
+    /// micro-dollars. `None` for every other failure.
+    pub fn required_micro_usd(&self) -> Option<i64> {
+        match self {
+            RoundError::Gateway(error) => error.required_micro_usd,
+            RoundError::Local(_) => None,
+        }
+    }
 }
 
 impl From<GatewayError> for RoundError {

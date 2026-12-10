@@ -55,7 +55,7 @@ export type Setup = { state: "not_configured" } | { state: "invalid"; reason: st
 export type GatewayState = "not_configured" | "invalid" | "configured" | "reachable" | "unreachable";
 export type Blocker =
   | "local_runtime_not_running" | "gateway_not_configured" | "gateway_invalid" | "gateway_unreachable"
-  | "not_signed_in" | "time_pass_required" | "credits_required";
+  | "not_signed_in" | "time_pass_required" | "allowance_exhausted" | "credits_required";
 export type Availability = { state: "ready" } | { state: "blocked"; blocker: Blocker };
 export type Route = "local" | "time_pass" | "metered";
 
@@ -88,7 +88,7 @@ export interface AiOverview {
 
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
-  | "not_signed_in" | "unauthorized" | "time_pass_required" | "credits_required" | "refused" | "rate_limited"
+  | "not_signed_in" | "unauthorized" | "time_pass_required" | "allowance_exhausted" | "credits_required" | "refused" | "rate_limited"
   | "unavailable" | "timeout" | "interrupted" | "cancelled" | "internal";
 
 export type ModelEvent =
@@ -97,7 +97,8 @@ export type ModelEvent =
   | { type: "usage"; prompt_tokens: number; completion_tokens: number; cost_micro_usd: number | null; round: number }
   | { type: "tool_used"; name: string }
   | { type: "finished"; reason: string }
-  | { type: "failed"; code: FailureCode };
+  /** `required_micro_usd` is set on a credit refusal (SC-22): what the model needed. */
+  | { type: "failed"; code: FailureCode; required_micro_usd: number | null };
 
 /** The request states of a usage record, in the Rust enum's spelling (D-017). */
 export const requestStates = ["open", "completed", "stopped", "interrupted", "failed", "abandoned"] as const;
@@ -134,10 +135,20 @@ export type TimePassView =
   | { state: "active"; expires_at: number };
 export type CreditView = { state: "unknown" } | { state: "balance"; remaining: number };
 
+/** The pass allowance as the interface may show it: the share used and the reset, no dollars. */
+export interface AllowanceView {
+  /** Whole percent of the allowance used, rounded down (0..100). */
+  share_used_percent: number;
+  /** Unix seconds on the server clock when it resets. */
+  resets_at: number;
+}
+
 export interface EntitlementsView {
   time_pass: TimePassView;
   pass_seconds_left: number | null;
   credits: CreditView;
+  /** The allowance, when the server reported one; null means unknown, never exhausted. */
+  allowance: AllowanceView | null;
   /** Seconds since the server reported these values; null if never. */
   age_secs: number | null;
 }

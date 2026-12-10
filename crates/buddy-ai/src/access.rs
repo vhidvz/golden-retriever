@@ -55,6 +55,8 @@ pub enum Blocker {
     GatewayUnreachable,
     NotSignedIn,
     TimePassRequired,
+    /// The pass's usage allowance is used up until it resets on the server's clock (D-016).
+    AllowanceExhausted,
     CreditsRequired,
 }
 
@@ -84,12 +86,22 @@ pub fn availability(route: Route, i: &AccessInputs<'_>) -> Availability {
                 return Blocked(Blocker::NotSignedIn);
             }
             if route == Route::TimePass {
+                // The pass state first: an inactive or run-out pass has its own, more
+                // actionable reason than the allowance behind it.
                 match i.entitlements.time_pass {
-                    TimePassState::Unknown => Ready,
-                    TimePassState::Inactive { .. } => Blocked(Blocker::TimePassRequired),
-                    TimePassState::Active { .. } if i.entitlements.pass_seconds_left(i.monotonic_now).is_some() => Ready,
-                    TimePassState::Active { .. } => Blocked(Blocker::TimePassRequired),
+                    TimePassState::Inactive { .. } => return Blocked(Blocker::TimePassRequired),
+                    TimePassState::Active { .. } if i.entitlements.pass_seconds_left(i.monotonic_now).is_none() => {
+                        return Blocked(Blocker::TimePassRequired);
+                    }
+                    TimePassState::Unknown | TimePassState::Active { .. } => {}
                 }
+                // Then the allowance, when the snapshot has one, judged on the server's clock
+                // so a snapshot taken before the reset stops blocking at the reset. A missing
+                // allowance never blocks.
+                if i.entitlements.pass_allowance_exhausted(i.monotonic_now) {
+                    return Blocked(Blocker::AllowanceExhausted);
+                }
+                Ready
             } else {
                 match i.entitlements.credits {
                     CreditState::Unknown => Ready,
@@ -104,14 +116,14 @@ pub fn availability(route: Route, i: &AccessInputs<'_>) -> Availability {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buddy_account::MicroUsd;
+    use buddy_account::{MicroUsd, PassAllowance};
 
     fn inputs(e: &Entitlements, gateway: GatewayState, signed_in: bool, local: LocalState) -> AccessInputs<'_> {
         AccessInputs { local, gateway, signed_in, entitlements: e, monotonic_now: 100.0 }
     }
 
     fn entitlements(pass: TimePassState, credits: CreditState) -> Entitlements {
-        Entitlements { time_pass: pass, credits, server_time: 1_000, received_at: 100.0 }
+        Entitlements { time_pass: pass, credits, allowance: None, server_time: 1_000, received_at: 100.0 }
     }
 
     #[test]
@@ -156,6 +168,39 @@ mod tests {
         assert_eq!(a(Route::Metered, &pass_only), Availability::Blocked(Blocker::CreditsRequired), "a pass buys no credit");
         assert_eq!(a(Route::Metered, &credit_only), Availability::Ready);
         assert_eq!(a(Route::TimePass, &credit_only), Availability::Blocked(Blocker::TimePassRequired), "credit buys no pass");
+    }
+
+    #[test]
+    fn an_exhausted_allowance_blocks_the_pass_route_until_reset_on_the_server_clock() {
+        let mut e = entitlements(TimePassState::Active { expires_at: 2_000_000 }, CreditState::Unknown);
+        e.allowance = Some(PassAllowance { limit: MicroUsd(2_000_000), used: MicroUsd(2_000_000), resets_at: 1_050 });
+        let a = |i: &AccessInputs<'_>| availability(Route::TimePass, i);
+        let mut i = inputs(&e, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(a(&i), Availability::Blocked(Blocker::AllowanceExhausted));
+        assert_eq!(availability(Route::Metered, &i), Availability::Ready, "an exhausted allowance never spends credit");
+
+        // The snapshot says server_time 1_000 at monotonic 100; the reset is at 1_050.
+        i.monotonic_now = 149.0;
+        assert_eq!(a(&i), Availability::Blocked(Blocker::AllowanceExhausted), "still before the reset on the server clock");
+        i.monotonic_now = 150.0;
+        assert_eq!(a(&i), Availability::Ready, "at the reset instant the allowance is no longer exhausted");
+        i.monotonic_now = 600.0;
+        assert_eq!(a(&i), Availability::Ready, "and it stays ready after the reset");
+
+        let partly = Entitlements { allowance: Some(PassAllowance { limit: MicroUsd(2_000_000), used: MicroUsd(1_999_999), resets_at: 1_050 }), ..e };
+        let i = inputs(&partly, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(a(&i), Availability::Ready, "a partly used allowance never blocks");
+
+        // An Active snapshot that has run out keeps its own reason even while the allowance
+        // is also exhausted (Minor 3).
+        let expired = Entitlements { time_pass: TimePassState::Active { expires_at: 1_000 }, ..e };
+        let i = inputs(&expired, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(a(&i), Availability::Blocked(Blocker::TimePassRequired), "an expired pass outranks the allowance");
+
+        // An unknown pass state still goes on to a known exhausted allowance.
+        let unknown = Entitlements { time_pass: TimePassState::Unknown, ..e };
+        let i = inputs(&unknown, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(a(&i), Availability::Blocked(Blocker::AllowanceExhausted), "a known exhausted allowance still blocks");
     }
 
     #[test]

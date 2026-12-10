@@ -11,7 +11,8 @@ use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::paths::write_atomically;
 use crate::settings::{Connections, Setup};
-use buddy_account::{CLOUD_PASS_PLANS, CreditState, Entitlements, MicroUsd, PlanKey, TimePassState};
+use buddy_account::{CLOUD_PASS_PLANS, CreditState, Entitlements, MicroUsd, PassAllowance, PlanKey, TimePassState};
+use gateway_models::Allowance;
 use gateway_payments::{
     AttemptState, Catalogue, CheckoutLine, Offer, PaymentError, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY,
     offer_for_plan, safe_checkout_url, top_up_product,
@@ -69,12 +70,39 @@ pub struct TopUpView {
     offered: bool,
 }
 
+/// The pass allowance as the interface sees it: the share used and the reset instant only.
+/// The dollar figures stay in the shell (OQ-10).
+#[derive(Serialize)]
+pub struct AllowanceView {
+    share_used_percent: u8,
+    resets_at: i64,
+}
+
 #[derive(Serialize)]
 pub struct EntitlementsView {
     time_pass: TimePassState,
     pass_seconds_left: Option<i64>,
     credits: CreditState,
+    allowance: Option<AllowanceView>,
     age_secs: Option<f64>,
+}
+
+impl EntitlementsView {
+    fn from_entitlements(e: &Entitlements, monotonic_now: f64) -> EntitlementsView {
+        let fetched = e.server_time != 0;
+        EntitlementsView {
+            time_pass: e.time_pass,
+            pass_seconds_left: e.pass_seconds_left(monotonic_now),
+            credits: e.credits,
+            allowance: e.allowance.map(|a| AllowanceView { share_used_percent: a.share_used_percent(), resets_at: a.resets_at }),
+            age_secs: fetched.then(|| e.age_secs(monotonic_now)),
+        }
+    }
+}
+
+/// The server's allowance in the app's own money type; the values are never rounded here.
+fn pass_allowance(allowance: Option<Allowance>) -> Option<PassAllowance> {
+    allowance.map(|a| PassAllowance { limit: MicroUsd(a.limit_micro_usd), used: MicroUsd(a.used_micro_usd), resets_at: a.resets_at })
 }
 
 /// An attempt as the interface sees it: no idempotency key, no account id.
@@ -183,21 +211,23 @@ impl Account {
         let (pass, credits) = tokio::join!(gateway.time_pass(), gateway.credits());
         let received_at = state.mono();
         let mut server_time = crate::life::now() as i64;
-        let time_pass = match pass {
+        let (time_pass, allowance) = match pass {
             Ok(p) => {
                 server_time = p.server_time;
-                match (p.active, p.expires_at) {
+                let state = match (p.active, p.expires_at) {
                     (true, Some(expires_at)) => TimePassState::Active { expires_at },
                     (false, expired_at) => TimePassState::Inactive { expired_at },
                     (true, None) => {
                         warning!("time pass reported active without an end");
                         TimePassState::Unknown
                     }
-                }
+                };
+                (state, pass_allowance(p.allowance))
             }
             Err(e) => {
                 info!("time pass unknown: {:?} {}", e.kind, e.detail);
-                TimePassState::Unknown
+                // A failed fetch leaves the allowance unknown too: never "not exhausted".
+                (TimePassState::Unknown, None)
             }
         };
         let credits = match credits {
@@ -213,7 +243,7 @@ impl Account {
                 CreditState::Unknown
             }
         };
-        *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements { time_pass, credits, server_time, received_at };
+        *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements { time_pass, credits, allowance, server_time, received_at };
     }
 
     async fn overview(&self, state: &AppState) -> AccountOverview {
@@ -233,14 +263,7 @@ impl Account {
         let limits = connections.top_up;
         let top_up = TopUpView { min_cents: limits.min.0, max_cents: limits.max.0, offered: catalogue.top_up_product(&currency).is_some() };
         let e = self.entitlements();
-        let now = state.mono();
-        let fetched = e.server_time != 0;
-        let entitlements = EntitlementsView {
-            time_pass: e.time_pass,
-            pass_seconds_left: e.pass_seconds_left(now),
-            credits: e.credits,
-            age_secs: fetched.then(|| e.age_secs(now)),
-        };
+        let entitlements = EntitlementsView::from_entitlements(&e, state.mono());
         let account_id = state.session.as_ref().map(|s| s.account_id.clone());
         let attempts = self.attempts.lock().await;
         let mut attempts: Vec<AttemptView> = attempts.iter().filter(|a| Some(&a.account_id) == account_id.as_ref()).map(AttemptView::from).collect();
@@ -553,6 +576,31 @@ mod tests {
         assert!(account.save(&mut attempts).is_err(), "a locked file is never written over");
         assert!(file.is_dir(), "the unreadable path is left where it was");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_server_allowance_parses_into_the_entitlements() {
+        let parsed = pass_allowance(Some(Allowance { limit_micro_usd: 2_000_000, used_micro_usd: 450_000, resets_at: 1_802_592_000 }));
+        assert_eq!(parsed, Some(PassAllowance { limit: MicroUsd(2_000_000), used: MicroUsd(450_000), resets_at: 1_802_592_000 }));
+        assert_eq!(pass_allowance(None), None, "a gateway without an allowance leaves it unknown");
+    }
+
+    #[test]
+    fn the_allowance_view_carries_the_share_and_reset_but_not_the_amounts() {
+        let e = Entitlements {
+            time_pass: TimePassState::Active { expires_at: 2_000 },
+            credits: CreditState::Unknown,
+            allowance: Some(PassAllowance { limit: MicroUsd(2_000_000), used: MicroUsd(900_000), resets_at: 1_500 }),
+            server_time: 1_000,
+            received_at: 10.0,
+        };
+        let view = serde_json::to_value(EntitlementsView::from_entitlements(&e, 10.0)).unwrap();
+        assert_eq!(view["allowance"], serde_json::json!({"share_used_percent": 45, "resets_at": 1500}));
+        let text = view["allowance"].to_string();
+        assert!(
+            !text.contains("limit") && !text.contains("900000") && !text.contains("2000000"),
+            "OQ-10: no dollar figures cross into the interface: {text}"
+        );
     }
 
     #[test]

@@ -333,13 +333,26 @@ pub(crate) struct CreditsEnvelope {
     pub data: Credits,
 }
 
-/// `GET /access/time-pass` (contract extension): the pass and the server's clock.
+/// The pass's usage allowance (contract extension, D-016): integer micro-dollars metered by
+/// the gateway, reset on its clock. An older gateway omits it, which reads as unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Allowance {
+    pub limit_micro_usd: i64,
+    pub used_micro_usd: i64,
+    /// Unix seconds on the server clock when the allowance resets.
+    pub resets_at: i64,
+}
+
+/// `GET /access/time-pass` (contract extension): the pass, its allowance and the server's clock.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TimePass {
     pub active: bool,
     /// Unix seconds; present when a pass exists or recently expired.
     #[serde(default)]
     pub expires_at: Option<i64>,
+    /// The pass's usage allowance; absent on a gateway that does not meter one.
+    #[serde(default)]
+    pub allowance: Option<Allowance>,
     /// The server's Unix time when it answered.
     pub server_time: i64,
 }
@@ -470,6 +483,17 @@ mod tests {
         for (choice, expected) in cases {
             assert_eq!(serde_json::to_value(&choice).unwrap(), expected, "{choice:?}");
         }
+    }
+
+    #[test]
+    fn a_time_pass_allowance_parses_and_is_optional() {
+        let json = r#"{"data":{"active":true,"expires_at":1800000000,"server_time":1790000000,
+            "allowance":{"limit_micro_usd":2000000,"used_micro_usd":450000,"resets_at":1802592000}}}"#;
+        let env: TimePassEnvelope = serde_json::from_str(json).unwrap();
+        assert_eq!(env.data.allowance, Some(Allowance { limit_micro_usd: 2_000_000, used_micro_usd: 450_000, resets_at: 1_802_592_000 }));
+
+        let without: TimePassEnvelope = serde_json::from_str(r#"{"data":{"active":false,"server_time":1}}"#).unwrap();
+        assert_eq!(without.data.allowance, None, "an allowance the gateway did not send is unknown, never zero");
     }
 
     #[test]

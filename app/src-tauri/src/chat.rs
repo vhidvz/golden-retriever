@@ -43,7 +43,7 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
     let gateway = connections.model_gateway.clone();
     if turn.route != Route::Local {
         if gateway.is_none() {
-            send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured });
+            send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured, required_micro_usd: None });
             return;
         }
         // A remembered "unreachable" is stale by the time someone presses Send: try again.
@@ -56,7 +56,7 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
             monotonic_now: state.mono(),
         };
         if let Availability::Blocked(blocker) = availability(turn.route, &inputs) {
-            send(ModelEvent::Failed { code: blocked_code(blocker) });
+            send(ModelEvent::Failed { code: blocked_code(blocker), required_micro_usd: None });
             return;
         }
     }
@@ -71,7 +71,7 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
             Some(gateway) => Box::new(GatewayDriver::new(gateway, turn.model.clone(), MAX_TOKENS)),
             // The check above already refused this; kept so a changed order cannot panic.
             None => {
-                send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured });
+                send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured, required_micro_usd: None });
                 return;
             }
         }
@@ -97,7 +97,7 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
             let (generation_id, served_model) = driver.last_identification();
             recorder.observe(Observed { accepted: recorder.remote() && driver.last_accepted(), generation_id, served_model, ..Observed::default() });
             recorder.finish(RequestState::Stopped, None);
-            send(ModelEvent::Failed { code: FailureCode::Cancelled });
+            send(ModelEvent::Failed { code: FailureCode::Cancelled, required_micro_usd: None });
         }
         Some(Ok(outcome)) => {
             answered = true;
@@ -105,7 +105,9 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
         }
         Some(Err(error)) => {
             warning!("model turn failed: {error}");
-            send(ModelEvent::Failed { code: error.failure_code() });
+            // SC-22: a credit refusal carries the reservation it needed, so the interface can
+            // say how much the model needs rather than only that it is short.
+            send(ModelEvent::Failed { code: error.failure_code(), required_micro_usd: error.required_micro_usd() });
         }
     }
     // The balance changed on the server; show the new one. This runs after the last record
@@ -291,6 +293,7 @@ fn blocked_code(blocker: Blocker) -> FailureCode {
         Blocker::GatewayUnreachable => FailureCode::GatewayUnreachable,
         Blocker::NotSignedIn => FailureCode::NotSignedIn,
         Blocker::TimePassRequired => FailureCode::TimePassRequired,
+        Blocker::AllowanceExhausted => FailureCode::AllowanceExhausted,
         Blocker::CreditsRequired => FailureCode::CreditsRequired,
     }
 }
@@ -395,7 +398,7 @@ mod tests {
             self.all()
                 .into_iter()
                 .filter_map(|event| match event {
-                    ModelEvent::Failed { code } => Some(code),
+                    ModelEvent::Failed { code, .. } => Some(code),
                     _ => None,
                 })
                 .collect()
@@ -567,7 +570,7 @@ mod tests {
         assert!(record.ended_at.is_some());
         let deltas = events.deltas();
         assert!(deltas.len() >= 3 && deltas[..3] == ["one", "two", "three"], "{deltas:?}");
-        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Cancelled }));
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Cancelled, required_micro_usd: None }));
     }
 
     #[tokio::test]
@@ -596,7 +599,7 @@ mod tests {
         // Ruling R4: "keeps its text" is the caller's part; the usage record has no text.
         let stored = serde_json::to_string(record).unwrap();
         assert!(!stored.contains("Hello") && !stored.contains(" wor"), "no text in the usage record: {stored}");
-        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted, required_micro_usd: None }));
     }
 
     #[tokio::test]
@@ -620,7 +623,7 @@ mod tests {
         assert!(record.accepted, "a 2xx answer was accepted even without a generation id");
         assert_eq!(record.generation_id, None);
         assert_eq!(record.settlement, Settlement::Unavailable, "unknown cost, never claimed free");
-        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted, required_micro_usd: None }));
     }
 
     #[tokio::test]
@@ -645,14 +648,15 @@ mod tests {
         assert_eq!(record.settlement, Settlement::Pending, "an identified round with no figure is checked later");
         assert_eq!(record.reported_cost_micro, None);
         assert!(record.ended_at.is_some());
-        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted, required_micro_usd: None }));
     }
 
     #[tokio::test]
     async fn a_refused_request_is_recorded_as_failed_and_not_charged() {
         let dir = TempDir::new();
         let paths = dir.paths();
-        let body = r#"{"error":{"code":402,"message":"Insufficient credits","metadata":{"reason":"insufficient_credits"}}}"#;
+        let body =
+            r#"{"error":{"code":402,"message":"Insufficient credits","metadata":{"reason":"insufficient_credits","required_micro_usd":12340001}}}"#;
         let stub = Stub::start(vec![Reply::json(402, body)]).await;
         gateway_settings(&paths, &stub.base);
         let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
@@ -672,6 +676,31 @@ mod tests {
         assert_eq!(record.reported_cost_micro, None);
         assert!(events.deltas().is_empty());
         assert_eq!(events.failed_codes(), [FailureCode::CreditsRequired]);
+        assert_eq!(
+            events.all().last(),
+            Some(&ModelEvent::Failed { code: FailureCode::CreditsRequired, required_micro_usd: Some(12_340_001) }),
+            "SC-22: the refusal carries the reservation the balance did not cover"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pass_refusal_with_a_stray_amount_reaches_the_event_without_one() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        // A pass refusal must never carry a credit amount, even if the body sends one.
+        let body = r#"{"error":{"code":402,"message":"allowance used up","metadata":{"reason":"time_pass_allowance_exhausted","required_micro_usd":999999}}}"#;
+        let stub = Stub::start(vec![Reply::json(402, body)]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let events = Events::default();
+
+        drive(&state, turn("req-pass", Route::TimePass, "cloud-model"), &events, Arc::new(Notify::new())).await;
+
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::AllowanceExhausted, required_micro_usd: None }));
+        let records = records(&state);
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].request_state, RequestState::Failed);
+        assert_eq!(records[0].settlement, Settlement::NotApplicable, "a request refused before processing is never charged");
     }
 
     #[tokio::test]
@@ -692,7 +721,7 @@ mod tests {
         assert_eq!(record.request_state, RequestState::Stopped, "the stop is recorded even before an answer");
         assert!(!record.accepted);
         assert_eq!(record.settlement, Settlement::NotApplicable);
-        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Cancelled }));
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Cancelled, required_micro_usd: None }));
     }
 
     #[tokio::test]
@@ -853,5 +882,10 @@ mod tests {
         assert_eq!(kept.settlement, Settlement::NotApplicable);
         assert!(records.iter().all(|record| record.id != old), "a settled record older than 400 days is pruned");
         assert_eq!(records.len(), 1);
+    }
+
+    #[test]
+    fn the_allowance_blocker_keeps_its_own_failure_code() {
+        assert_eq!(blocked_code(Blocker::AllowanceExhausted), FailureCode::AllowanceExhausted);
     }
 }

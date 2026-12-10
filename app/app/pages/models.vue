@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { api, errorCode, type AiOverview, type UsageRecordView } from "~/lib/api";
-import { fill, formatMicroUsd, formatNumber } from "~/lib/i18n";
+import { fill, formatCents, formatMicroUsd, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Target = { route: "local" | "remote"; model: string };
@@ -15,6 +15,8 @@ const target = ref("");
 const prompt = ref("");
 const answer = ref("");
 const failure = ref<string | null>(null);
+// SC-22: a credit refusal carries the reservation it needed, in micro-dollars.
+const requiredMicroUsd = ref<number | null>(null);
 const running = ref(false);
 const toolLines = ref<string[]>([]);
 const recent = ref<UsageRecordView[]>([]);
@@ -114,6 +116,7 @@ function send(): void {
   toolLines.value = [];
   sentRoute.value = chosen.target.route;
   failure.value = null;
+  requiredMicroUsd.value = null;
   running.value = true;
   api
     .aiChat(chosen.target, prompt.value, (event) => {
@@ -137,6 +140,7 @@ function send(): void {
           break;
         case "failed":
           failure.value = event.code;
+          requiredMicroUsd.value = event.required_micro_usd ?? null;
           running.value = false;
           // A refused, cut or stopped round still leaves a row to show.
           loadRecent();
@@ -161,6 +165,19 @@ function send(): void {
 function stop(): void {
   if (requestId) api.aiCancel(requestId).catch(() => {});
 }
+
+/** The failure in the reader's words; a credit refusal with an amount says what it needs. */
+const failureMessage = computed(() => {
+  const code = failure.value;
+  if (!code) return null;
+  const required = requiredMicroUsd.value;
+  if (code === "credits_required" && required !== null) {
+    // Round the required micro-dollars up to the next cent: the person must be able to afford it.
+    const words = t.value.errors.credits_required_with_amount ?? t.value.errors.internal ?? "";
+    return fill(words, { amount: formatCents(lang.value, Math.ceil(required / 10_000)) });
+  }
+  return t.value.errors[code] ?? t.value.errors.internal;
+});
 
 /** The settlement in words; a local answer is free, a remote refusal was never charged. */
 function settlementWords(record: UsageRecordView): string {
@@ -237,7 +254,7 @@ function tokensLine(record: UsageRecordView): string {
       <p v-for="(line, index) in toolLines" :key="index" class="muted small tool-used">{{ line }}</p>
       <pre v-if="answer" class="answer" dir="auto">{{ answer }}</pre>
       <p v-if="usageLine" class="muted small">{{ usageLine }}</p>
-      <p v-if="failure" role="alert" class="warn">{{ t.errors[failure] ?? t.errors.internal }}</p>
+      <p v-if="failureMessage" role="alert" class="warn">{{ failureMessage }}</p>
     </section>
 
     <section class="card">

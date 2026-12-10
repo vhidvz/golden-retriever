@@ -31,10 +31,45 @@ pub enum CreditState {
     },
 }
 
+/// The pass's usage allowance, as last reported (D-016). Amounts are integer micro-dollars;
+/// the interface shows only the share used and the reset, never the amounts (OQ-10).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PassAllowance {
+    pub limit: MicroUsd,
+    pub used: MicroUsd,
+    /// Unix seconds on the server clock when the allowance resets.
+    pub resets_at: i64,
+}
+
+impl PassAllowance {
+    /// The share of the allowance used, as a whole percent rounded down, in 0..=100. A limit
+    /// of zero reads as 0% until anything is used, then 100%. Used beyond the limit clamps.
+    pub fn share_used_percent(&self) -> u8 {
+        if self.limit.0 > 0 {
+            let share = i128::from(self.used.0.max(0)) * 100 / i128::from(self.limit.0);
+            share.clamp(0, 100) as u8
+        } else if self.used.0 > 0 {
+            100
+        } else {
+            0
+        }
+    }
+
+    /// Whether the allowance is used up and has not yet reset. `server_now` is the server's
+    /// estimated time, never the local clock: at or after `resets_at` the reset has happened
+    /// as far as this snapshot knows, so it is no longer exhausted.
+    pub fn exhausted(&self, server_now: i64) -> bool {
+        self.used >= self.limit && server_now < self.resets_at
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Entitlements {
     pub time_pass: TimePassState,
     pub credits: CreditState,
+    /// The pass's usage allowance, when the server reported one. Missing means unknown, and
+    /// an unknown allowance never reads as exhausted.
+    pub allowance: Option<PassAllowance>,
     /// Server time (Unix seconds) the values above were true at.
     pub server_time: i64,
     /// Local monotonic seconds when they were received (any fixed origin, never wall time).
@@ -44,7 +79,13 @@ pub struct Entitlements {
 impl Entitlements {
     /// Nothing known yet.
     pub fn unknown() -> Self {
-        Entitlements { time_pass: TimePassState::Unknown, credits: CreditState::Unknown, server_time: 0, received_at: 0.0 }
+        Entitlements { time_pass: TimePassState::Unknown, credits: CreditState::Unknown, allowance: None, server_time: 0, received_at: 0.0 }
+    }
+
+    /// Whether the last known allowance is used up, judged on the server's clock. A missing
+    /// allowance never reads as exhausted.
+    pub fn pass_allowance_exhausted(&self, monotonic_now: f64) -> bool {
+        self.allowance.is_some_and(|allowance| allowance.exhausted(self.server_now(monotonic_now)))
     }
 
     /// The server's clock now, estimated from when the snapshot arrived.
@@ -79,7 +120,7 @@ mod tests {
     use super::*;
 
     fn snapshot(pass: TimePassState) -> Entitlements {
-        Entitlements { time_pass: pass, credits: CreditState::Unknown, server_time: 1_000_000, received_at: 50.0 }
+        Entitlements { time_pass: pass, credits: CreditState::Unknown, allowance: None, server_time: 1_000_000, received_at: 50.0 }
     }
 
     #[test]
@@ -115,6 +156,33 @@ mod tests {
         assert!(!e.has_spendable_credit());
         e.credits = CreditState::Balance { remaining: MicroUsd(1) };
         assert!(e.has_spendable_credit());
+    }
+
+    #[test]
+    fn allowance_parses_and_a_missing_one_is_not_exhausted() {
+        let parsed: PassAllowance = serde_json::from_str(r#"{"limit":2000000,"used":450000,"resets_at":2000000000}"#).unwrap();
+        assert_eq!(parsed.limit, MicroUsd(2_000_000));
+        assert_eq!(parsed.used, MicroUsd(450_000));
+        assert_eq!(parsed.resets_at, 2_000_000_000);
+
+        let mut e = snapshot(TimePassState::Active { expires_at: 3_000_000 });
+        assert!(!e.pass_allowance_exhausted(50.0), "a missing allowance never blocks the pass");
+        e.allowance = Some(PassAllowance { limit: MicroUsd(1_000), used: MicroUsd(1_000), resets_at: 2_000_000 });
+        assert!(e.pass_allowance_exhausted(50.0), "used up before the reset blocks");
+    }
+
+    #[test]
+    fn share_used_rounds_down_and_never_exceeds_100() {
+        let share = |limit: i64, used: i64| PassAllowance { limit: MicroUsd(limit), used: MicroUsd(used), resets_at: 0 }.share_used_percent();
+        assert_eq!(share(3, 1), 33, "a third, rounded down");
+        assert_eq!(share(3, 2), 66);
+        assert_eq!(share(2_000_000, 0), 0);
+        assert_eq!(share(2_000_000, 1_999_999), 99);
+        assert_eq!(share(2_000_000, 2_000_000), 100);
+        assert_eq!(share(2_000_000, 3_000_000), 100, "used beyond the limit clamps to 100");
+        assert_eq!(share(2_000_000, i64::MAX), 100, "no overflow at the extreme");
+        assert_eq!(share(0, 0), 0, "nothing used against no allowance");
+        assert_eq!(share(0, 1), 100, "any use against no allowance is full");
     }
 
     #[test]
