@@ -104,9 +104,9 @@ function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
 
 /**
  * The clip to show now, and the posture it is drawn in. Order: a one-shot clip is played to
- * its authored end; a drawn transition already under way is held to its end; a look wins
- * while its event lasts and he rests; a posture change plays its drawn transition first;
- * then the target.
+ * its authored end; a drawn transition already under way is held to its end; a posture
+ * change plays its drawn transition before a look; a look wins while its event lasts and he
+ * is settled in the target resting posture; then the target.
  */
 export function nextClip(input: NextClipInput): ClipChoice {
   const { state, now, previous, previousElapsed, lookUntil, lookGaze } = input;
@@ -127,11 +127,16 @@ export function nextClip(input: NextClipInput): ClipChoice {
     }
   }
 
-  // A look wins only while he rests: stand, sit and lie have look clips, and a moving or
-  // busy activity keeps its clip (5.3). The resting posture picks the look clip; a repeated
-  // look in the same direction returns the same name, so the engine keeps the clip's
-  // elapsed time instead of restarting the fade.
-  if (now < lookUntil && LOOK_ACTIVITIES.has(state.activity)) {
+  // A look wins only once he is settled in the target resting posture: stand, sit and lie
+  // have look clips, and a pending posture change or a moving/busy activity keeps its clip
+  // (5.3). The resting posture picks the look clip; a repeated look in the same direction
+  // returns the same name, so the engine keeps the clip's elapsed time instead of
+  // restarting the fade.
+  if (
+    now < lookUntil &&
+    LOOK_ACTIVITIES.has(state.activity) &&
+    previousPosture === target.posture
+  ) {
     return { clip: lookClip(lookGaze, target.posture), posture: target.posture };
   }
 

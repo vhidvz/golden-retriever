@@ -66,4 +66,12 @@ describe("nextClip", () => {
       previous: "walk", previousElapsed: 1, lookUntil: 12, lookGaze: "left" }).clip)
       .toBe("walk");
   });
+
+  it("plays a posture transition before taking a look", () => {
+    const input = { state: state({ activity: "sit" }), now: 5, previous: "stand_idle",
+      previousElapsed: 1, lookUntil: 12, lookGaze: "front" as const };
+    expect(nextClip(input).clip).toBe("stand_to_sit");
+    expect(nextClip({ ...input, previous: "stand_to_sit", previousElapsed: 1.6 }).clip)
+      .toBe("look_front_sit");
+  });
 });
