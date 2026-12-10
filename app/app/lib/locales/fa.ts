@@ -79,6 +79,28 @@ export const fa: Dictionary = {
     usage: "{prompt} + {completion} توکن",
     cost: "هزینه {amount}",
     costUnknown: "هزینه هنوز گزارش نشده است",
+    toolUsed: "بررسی کرد حالش چطور است",
+  },
+  usage: {
+    title: "استفادهٔ اخیر",
+    empty: "هنوز استفاده‌ای از مدل ثبت نشده است.",
+    requestStates: {
+      open: "در جریان",
+      completed: "کامل شد",
+      stopped: "متوقف شد",
+      interrupted: "قطع شد",
+      failed: "ناموفق",
+      abandoned: "ناتمام",
+    },
+    settlement: {
+      not_applicable: "هزینه‌ای گرفته نشد",
+      local: "رایگان (محلی)",
+      pending: "هزینه در انتظار",
+      reported: "هزینه تأیید شد",
+      reconciled: "هزینه تأیید شد",
+      unavailable: "هزینه نامعلوم",
+    },
+    tokensUnknown: "تعداد توکن گزارش نشده است",
   },
   routes: {
     ready: "آماده",

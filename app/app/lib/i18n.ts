@@ -1,7 +1,6 @@
 // Language, direction and number formatting. Persian is a first-class language: right to
 // left, Persian digits, and its own number formatting, never English with Persian words.
 
-import { createContext, useContext } from "react";
 import type { Language } from "./api";
 import { en, type Dictionary } from "./locales/en";
 import { fa } from "./locales/fa";
@@ -46,16 +45,4 @@ export function formatDuration(lang: Language, seconds: number): string {
   if (seconds >= 2 * 86_400) return unit(Math.floor(seconds / 86_400), "day");
   if (seconds >= 2 * 3_600) return unit(Math.floor(seconds / 3_600), "hour");
   return unit(Math.max(1, Math.floor(seconds / 60)), "minute");
-}
-
-export interface I18n {
-  lang: Language;
-  t: Dictionary;
-  setLanguage: (lang: Language) => void;
-}
-
-export const I18nContext = createContext<I18n>({ lang: "en", t: en, setLanguage: () => {} });
-
-export function useI18n(): I18n {
-  return useContext(I18nContext);
 }

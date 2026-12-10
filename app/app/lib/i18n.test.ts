@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { dictionaries, fill, formatCents, formatMicroUsd, formatPercent } from "./i18n";
+import { requestStates, settlements } from "./api";
+import { dictionaries, fill, formatCents, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
 
 // Brand names the interface must never show (requirements NFR-BRAND-1). The same list is
 // enforced over the source tree by scripts/check-ui-brands.mjs.
@@ -36,6 +37,19 @@ describe("locales", () => {
       expect(names(text), key).toEqual(names(en.get(key) ?? ""));
     }
   });
+
+  // Every request state and every settlement the usage store can hold is shown to a person,
+  // in both languages (D-017; T1.8).
+  it("every usage state has words in both languages", () => {
+    for (const lang of ["en", "fa"] as const) {
+      for (const state of requestStates) {
+        expect(dictionaries[lang].usage.requestStates[state], `${lang}: ${state}`).toBeTruthy();
+      }
+      for (const settlement of settlements) {
+        expect(dictionaries[lang].usage.settlement[settlement], `${lang}: ${settlement}`).toBeTruthy();
+      }
+    }
+  });
 });
 
 describe("formatting", () => {
@@ -56,5 +70,15 @@ describe("formatting", () => {
   it("keeps sub-cent usage costs visible", () => {
     expect(formatMicroUsd("en", 1234)).toBe("$0.001234");
     expect(formatMicroUsd("en", 2_500_000)).toBe("$2.50");
+  });
+
+  // The Models and Account pages put durations, amounts and counts in front of a Persian
+  // reader; those paths must render Persian digits and the Persian decimal mark.
+  it("uses Persian digits for Persian durations, usage costs and counts", () => {
+    expect(formatDuration("fa", 259_200)).toBe("۳ روز");
+    expect(formatMicroUsd("fa", 5_000_000)).toMatch(/[۰-۹]/);
+    expect(formatMicroUsd("fa", 5_000_000)).toContain("٫");
+    expect(formatMicroUsd("fa", 5_000_000)).not.toBe(formatMicroUsd("en", 5_000_000));
+    expect(formatNumber("fa", 30)).toBe("۳۰");
   });
 });

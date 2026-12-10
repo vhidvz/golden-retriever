@@ -11,6 +11,7 @@ use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::settings::Setup;
 use buddy_ai::{AccessInputs, Availability, GatewayState, LocalModel, LocalRuntime, LocalState, ModelEvent, Route, availability};
+use buddy_usage::{RequestState, Settlement, UsageRecord, UsageRoute};
 use gateway_models::{AccessClass, ChatMessage, ModelRecord};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -46,6 +47,8 @@ pub struct RemoteModel {
     pub context_length: Option<u64>,
     pub prompt_per_million: Option<f64>,
     pub completion_per_million: Option<f64>,
+    /// What the model's list entry says it accepts. Only `tools` is read here (D-018).
+    pub supported_parameters: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -99,7 +102,13 @@ impl RemoteModel {
             name,
             access: r.access,
             context_length: r.context_length,
+            supported_parameters: r.supported_parameters,
         })
+    }
+
+    /// A remote model may use tools only when its list entry says it accepts them (D-018).
+    fn supports_tools(&self) -> bool {
+        self.supported_parameters.iter().any(|parameter| parameter == "tools")
     }
 
     /// `None` for an access class this version does not know: listed, never used.
@@ -235,19 +244,22 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
         return Err(CmdError::new("invalid_request"));
     }
     let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None }];
-    let plan = match route.as_str() {
+    let (plan, tools) = match route.as_str() {
         "local" => {
             let cache = state.ai.cache();
             match cache.local_models.iter().find(|m| m.name == model) {
                 // A cloud model the local runtime lists is not free: it is not on this route.
-                Some(m) if !m.remote => Route::Local,
+                // The local driver asks the runtime whether the model supports tools and
+                // offers the registry only when it does (D-018).
+                Some(m) if !m.remote => (Route::Local, true),
                 _ => return Err(CmdError::new("unknown_model")),
             }
         }
         "remote" => {
             let cache = state.ai.cache();
             match cache.remote_models.iter().find(|m| m.id == model) {
-                Some(m) => m.route().ok_or(CmdError::new("refused"))?,
+                // A model whose list entry does not name `tools` chats with no registry.
+                Some(m) => (m.route().ok_or(CmdError::new("refused"))?, m.supports_tools()),
                 None => return Err(CmdError::new("unknown_model")),
             }
         }
@@ -258,7 +270,7 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
     let cancel = Arc::new(Notify::new());
     state.ai.running.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), Arc::clone(&cancel));
     let done_id = id.clone();
-    let turn = ChatTurn { request_id: id.clone(), route: plan, model, messages };
+    let turn = ChatTurn { request_id: id.clone(), route: plan, model, messages, tools };
     tauri::async_runtime::spawn(async move {
         let send = |event: ModelEvent| {
             let _ = on_event.send(event);
@@ -277,9 +289,107 @@ pub fn ai_cancel(state: State<'_, Arc<AppState>>, request_id: String) {
     }
 }
 
+/// One row of the usage list, with no prompt or answer text (D-017, NFR-PRIV-1).
+#[derive(Clone, Debug, Serialize)]
+pub struct UsageRecordView {
+    pub id: String,
+    pub request_id: String,
+    pub round: u32,
+    pub route: UsageRoute,
+    pub requested_model: String,
+    pub served_model: Option<String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub reported_cost_micro: Option<i64>,
+    pub server_cost_micro: Option<i64>,
+    pub request_state: RequestState,
+    pub settlement: Settlement,
+    pub started_at: i64,
+    pub ended_at: Option<i64>,
+    pub finish_reason: Option<String>,
+}
+
+impl From<UsageRecord> for UsageRecordView {
+    fn from(record: UsageRecord) -> Self {
+        UsageRecordView {
+            id: record.id,
+            request_id: record.request_id,
+            round: record.round,
+            route: record.route,
+            requested_model: record.requested_model,
+            served_model: record.served_model,
+            prompt_tokens: record.prompt_tokens,
+            completion_tokens: record.completion_tokens,
+            reported_cost_micro: record.reported_cost_micro,
+            server_cost_micro: record.server_cost_micro,
+            request_state: record.request_state,
+            settlement: record.settlement,
+            started_at: record.started_at,
+            ended_at: record.ended_at,
+            finish_reason: record.finish_reason,
+        }
+    }
+}
+
+/// The latest request rounds, newest first, as the panel's usage list shows them.
+#[tauri::command]
+pub fn usage_recent(
+    state: State<'_, Arc<AppState>>,
+    limit: usize,
+    before: Option<i64>,
+    before_id: Option<String>,
+) -> Result<Vec<UsageRecordView>, CmdError> {
+    recent_view(&state, limit, before, before_id.as_deref())
+}
+
+/// The command's body, apart from the Tauri handle so tests can drive it directly.
+fn recent_view(state: &AppState, limit: usize, before: Option<i64>, before_id: Option<&str>) -> Result<Vec<UsageRecordView>, CmdError> {
+    let Some(usage) = state.usage.as_ref() else {
+        return Ok(Vec::new());
+    };
+    // A list, not an export: bound what one call can return.
+    let limit = limit.clamp(1, 100);
+    usage.recent(limit, before, before_id).map(|records| records.into_iter().map(UsageRecordView::from).collect()).map_err(|e| {
+        warning!("could not list usage records: {e}");
+        CmdError::new("internal")
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::paths::Paths;
+    use buddy_usage::{NewRecord, Observed, RequestState, Settlement, UsageRoute};
+    use std::path::PathBuf;
+
+    /// A loopback address nothing listens on: none of these tests sends a model request.
+    const DEAD_LOCAL: &str = "http://127.0.0.1:9";
+
+    /// A unique directory under the system temp dir, removed when the test ends.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            let path = std::env::temp_dir().join(format!("gr-models-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn paths(&self) -> Paths {
+            let data_dir = self.0.join("data");
+            let config_dir = self.0.join("config");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let settings = config_dir.join("test-gateways.json");
+            Paths::with_settings_file(data_dir, config_dir, settings)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     #[test]
     fn vendor_names_are_caught_in_any_spelling() {
@@ -293,16 +403,109 @@ mod tests {
 
     #[test]
     fn unknown_access_is_never_used() {
-        let m = |access| RemoteModel {
+        let m = |access, parameters: Vec<String>| RemoteModel {
             id: "m".into(),
             name: "m".into(),
             access,
             context_length: None,
             prompt_per_million: None,
             completion_per_million: None,
+            supported_parameters: parameters,
         };
-        assert_eq!(m(AccessClass::TimePass).route(), Some(Route::TimePass));
-        assert_eq!(m(AccessClass::Metered).route(), Some(Route::Metered));
-        assert_eq!(m(AccessClass::Unknown).route(), None);
+        assert_eq!(m(AccessClass::TimePass, Vec::new()).route(), Some(Route::TimePass));
+        assert_eq!(m(AccessClass::Metered, Vec::new()).route(), Some(Route::Metered));
+        assert_eq!(m(AccessClass::Unknown, Vec::new()).route(), None);
+    }
+
+    /// D-018: only a model whose list entry names `tools` is offered the registry.
+    #[test]
+    fn tools_are_offered_only_when_the_list_entry_names_them() {
+        let m = |parameters: Vec<String>| RemoteModel {
+            id: "m".into(),
+            name: "m".into(),
+            access: AccessClass::Metered,
+            context_length: None,
+            prompt_per_million: None,
+            completion_per_million: None,
+            supported_parameters: parameters,
+        };
+        assert!(m(vec!["tools".into(), "temperature".into()]).supports_tools());
+        assert!(!m(vec!["temperature".into()]).supports_tools());
+        assert!(!m(Vec::new()).supports_tools());
+    }
+
+    #[tokio::test]
+    async fn usage_recent_lists_newest_first_without_text() {
+        let dir = TempDir::new();
+        let state = AppState::with_ai(dir.paths(), None, Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let store = state.usage.as_ref().expect("a usage store");
+        for (request, started) in [("old-request", 100_i64), ("new-request", 200_i64)] {
+            let id = store
+                .begin(NewRecord {
+                    request_id: request.into(),
+                    round: 0,
+                    route: UsageRoute::Metered,
+                    requested_model: "asked-model".into(),
+                    started_at: started,
+                })
+                .unwrap();
+            store
+                .observe(
+                    &id,
+                    &Observed {
+                        accepted: true,
+                        generation_id: Some(format!("gen-{request}")),
+                        served_model: Some("served-model".into()),
+                        prompt_tokens: Some(11),
+                        completion_tokens: Some(7),
+                        reported_cost_micro: Some(350),
+                    },
+                )
+                .unwrap();
+            store.close(&id, RequestState::Completed, Some("stop"), started + 1).unwrap();
+        }
+
+        let views = recent_view(&state, 10, None, None).unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].request_id, "new-request", "newest first");
+        assert_eq!(views[1].request_id, "old-request");
+        assert_eq!((views[0].prompt_tokens, views[0].completion_tokens), (Some(11), Some(7)));
+        assert_eq!(views[0].reported_cost_micro, Some(350));
+        assert_eq!(views[0].served_model.as_deref(), Some("served-model"));
+        assert_eq!(views[0].request_state, RequestState::Completed);
+        assert_eq!(views[0].settlement, Settlement::Reported);
+
+        // The cursor starts below a `started_at`, so a list can be paged.
+        let older = recent_view(&state, 10, Some(200), None).unwrap();
+        assert_eq!(older.len(), 1);
+        assert_eq!(older[0].request_id, "old-request");
+
+        // No prompt and no answer: exactly the contract's identifiers and numbers.
+        let value = serde_json::to_value(&views[0]).unwrap();
+        let mut keys: Vec<&str> = value.as_object().expect("an object").keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "completion_tokens",
+                "ended_at",
+                "finish_reason",
+                "id",
+                "prompt_tokens",
+                "reported_cost_micro",
+                "request_id",
+                "request_state",
+                "requested_model",
+                "round",
+                "route",
+                "served_model",
+                "server_cost_micro",
+                "settlement",
+                "started_at",
+            ]
+        );
+        for forbidden in ["text", "content", "answer", "prompt", "words"] {
+            assert!(!keys.contains(&forbidden), "no words in the usage list: {forbidden} in {keys:?}");
+        }
     }
 }

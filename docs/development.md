@@ -11,8 +11,8 @@ gateway contracts are in the superrepo, under `docs/golden-retriever/`.
 | Webview | WebView2: preinstalled on Windows 11 and current Windows 10. The installer fetches it where missing | `libwebkit2gtk-4.1-dev` |
 | Other system libraries | none | `libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev file` |
 | Rust | 1.94 or newer via rustup, with the default `x86_64-pc-windows-msvc` host | 1.94 or newer via rustup |
-| Node | 22.12 or newer | same |
-| pnpm | `corepack enable` installs the version `app/package.json` names | same |
+| Node | 22.22.3 or newer (Nuxt 4.7.1's engine floor; `app/package.json` states it) | same |
+| pnpm | `corepack enable` installs the version `app/package.json` names (11.21.0) | same |
 
 The Linux package names are for Debian and Ubuntu, and match the Tauri prerequisites guide;
 other distributions name them differently.
@@ -29,9 +29,50 @@ pnpm install
 pnpm tauri dev
 ```
 
-`tauri dev` starts the Vite dev server on port 1420 and the app against it. The panel window
-opens, he appears along the bottom of the primary screen, and the tray icon gives the way back
-after the panel is closed. Closing the panel does not quit: use **Quit** in the tray.
+`tauri dev` starts the Nuxt dev server on port 3000 and the app against it. The port is pinned
+(`pnpm dev` runs `nuxt dev --port 3000 --strictPort`), so if 3000 is taken the server exits
+instead of moving to another port and `tauri dev` never loads the wrong server. The panel window
+opens at `index.html`; the overlay window loads the URL `overlay`, which Tauri serves from the
+generated `overlay/index.html` (the Nuxt dev server serves the same route). The tray icon gives
+the way back after the panel is closed. Closing the panel does not quit: use **Quit** in the
+tray.
+
+`app/pnpm-workspace.yaml` turns on esbuild's install script (`allowBuilds`), which pnpm 11
+otherwise refuses under a strict install. CI installs with `--frozen-lockfile` and needs it.
+
+The Tauri CLI enables the `custom-protocol` feature, which embeds `app/dist` in the binary. A
+plain `cargo build` does not: it produces a development build that loads `devUrl` (port 3000).
+To run the bundled build directly, pass the feature from the repository root:
+
+```sh
+cargo build -p golden-retriever --features tauri/custom-protocol
+```
+
+### The front end
+
+The interface is Nuxt 4.7.1 with Vue 3.5 and Tailwind CSS 4.3, generated statically: no Node
+server runs inside the app. The source is `app/app/` (`pages/`, `layouts/`, `components/`,
+`composables/`, `lib/`), and `app/src-tauri/` stays outside it.
+
+| Command (from `app/`) | Does |
+| --- | --- |
+| `pnpm dev` | Nuxt dev server on port 3000, pinned with `--strictPort` |
+| `pnpm generate` | Writes the static app to `app/dist/` (git-ignored) — the files Tauri embeds |
+| `pnpm typecheck` | Nuxt's `vue-tsc` type check |
+| `pnpm test` | Vitest: dictionary parity, Persian digits, the frame math and the page tests |
+| `pnpm tauri dev` / `pnpm tauri build` | Runs or bundles the app; `build` runs `pnpm generate` first |
+
+`pnpm generate` writes one Nuxt app as two documents: `index.html` for the panel and
+`overlay/index.html` for the overlay. The panel keeps hash routing for its internal pages
+(`app/app/router.options.ts`); the overlay loads its own document through the Tauri window URL
+`overlay`, so the overlay route is the page's pathname on a fresh load. Tauri's asset resolver
+serves `overlay/index.html` for that URL (`overlay` → `overlay.html` → `overlay/index.html`).
+The window URLs are in `app/src-tauri/tauri.conf.json`.
+
+Why not one document with `index.html#/overlay`? Nuxt 4.7.1 builds the initial route from
+`window.location.pathname + search + hash`, so the hash-only URL on the entry document renders
+the panel's Home route instead of the overlay. The amendment is recorded in the superrepo's
+design and status documents. A panel reload at a deep hash still opens Home.
 
 ### Environment overrides
 
@@ -92,7 +133,8 @@ checked and shown separately. Credentials never go in this file. The superrepo's
 cargo test --workspace                        # every Rust crate, including the app shell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-cd app && pnpm typecheck && pnpm test         # front end
+(cd app && pnpm typecheck && pnpm test)       # front end: 37 tests in 7 files
+(cd app && pnpm generate)                     # app/dist: index.html + overlay/index.html
 node scripts/check-ui-brands.mjs              # no vendor names in the interface
 ```
 

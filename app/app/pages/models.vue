@@ -1,0 +1,256 @@
+<script setup lang="ts">
+import { computed, onMounted, ref } from "vue";
+import { api, errorCode, type AiOverview, type UsageRecordView } from "~/lib/api";
+import { fill, formatMicroUsd, formatNumber } from "~/lib/i18n";
+import { useI18n } from "~/composables/useI18n";
+
+type Target = { route: "local" | "remote"; model: string };
+type Choice = { key: string; label: string; target: Target };
+
+const { lang, t } = useI18n();
+
+const overview = ref<AiOverview | null>(null);
+const busy = ref(false);
+const target = ref("");
+const prompt = ref("");
+const answer = ref("");
+const failure = ref<string | null>(null);
+const running = ref(false);
+const toolLines = ref<string[]>([]);
+const recent = ref<UsageRecordView[]>([]);
+const sentRoute = ref<"local" | "remote" | null>(null);
+// Totals across the turn's rounds: a tool turn asks the model more than once.
+const totals = ref({ prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false });
+let requestId: string | null = null;
+
+const usageLine = computed(() => {
+  const sum = totals.value;
+  if (!sum.seen) return null;
+  const tokens = fill(t.value.models.usage, {
+    prompt: formatNumber(lang.value, sum.prompt),
+    completion: formatNumber(lang.value, sum.completion),
+  });
+  if (sentRoute.value === "local") return tokens;
+  if (!sum.costKnown) return `${tokens} · ${t.value.models.costUnknown}`;
+  return `${tokens} · ${fill(t.value.models.cost, { amount: formatMicroUsd(lang.value, sum.cost) })}`;
+});
+
+function loadRecent(): void {
+  api
+    .usageRecent(20)
+    .then((records) => {
+      recent.value = records;
+    })
+    .catch(() => {});
+}
+
+function refresh(): void {
+  busy.value = true;
+  api
+    .aiRefresh()
+    .then((value) => {
+      overview.value = value;
+    })
+    .catch(() => {
+      failure.value = "internal";
+    })
+    .finally(() => {
+      busy.value = false;
+    });
+  loadRecent();
+}
+
+onMounted(() => {
+  api
+    .aiOverview()
+    .then((value) => {
+      overview.value = value;
+    })
+    .catch(() => {
+      failure.value = "internal";
+    });
+  refresh();
+});
+
+const localModels = computed(() => overview.value?.local.models.filter((m) => !m.remote) ?? []);
+const remoteListed = computed(() => overview.value?.local.models.filter((m) => m.remote) ?? []);
+const cloudModels = computed(() => overview.value?.gateway.models.filter((m) => m.access === "time_pass") ?? []);
+const providerModels = computed(() => overview.value?.gateway.models.filter((m) => m.access === "metered") ?? []);
+
+// Only a ready route is offered to try: a blocked one would fail on send.
+const targets = computed<Choice[]>(() => {
+  const view = overview.value;
+  if (!view) return [];
+  return [
+    ...(view.routes.local.state === "ready"
+      ? localModels.value.map((m) => ({
+          key: `local:${m.name}`,
+          label: `${t.value.models.local} · ${m.name}`,
+          target: { route: "local" as const, model: m.name },
+        }))
+      : []),
+    ...(view.routes.time_pass.state === "ready"
+      ? cloudModels.value.map((m) => ({
+          key: `remote:${m.id}`,
+          label: `${t.value.models.cloud} · ${m.name}`,
+          target: { route: "remote" as const, model: m.id },
+        }))
+      : []),
+    ...(view.routes.metered.state === "ready"
+      ? providerModels.value.map((m) => ({
+          key: `remote:${m.id}`,
+          label: `${t.value.models.providers} · ${m.name}`,
+          target: { route: "remote" as const, model: m.id },
+        }))
+      : []),
+  ];
+});
+
+function send(): void {
+  const chosen = targets.value.find((x) => x.key === target.value);
+  if (!chosen || !prompt.value.trim()) return;
+  answer.value = "";
+  totals.value = { prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false };
+  toolLines.value = [];
+  sentRoute.value = chosen.target.route;
+  failure.value = null;
+  running.value = true;
+  api
+    .aiChat(chosen.target, prompt.value, (event) => {
+      switch (event.type) {
+        case "delta":
+          answer.value += event.text;
+          break;
+        case "usage": {
+          const sum = totals.value;
+          sum.prompt += event.prompt_tokens;
+          sum.completion += event.completion_tokens;
+          if (chosen.target.route !== "local") {
+            if (event.cost_micro_usd === null) sum.costKnown = false;
+            else sum.cost += event.cost_micro_usd;
+          }
+          sum.seen = true;
+          break;
+        }
+        case "tool_used":
+          toolLines.value.push(t.value.models.toolUsed);
+          break;
+        case "failed":
+          failure.value = event.code;
+          running.value = false;
+          // A refused, cut or stopped round still leaves a row to show.
+          loadRecent();
+          break;
+        case "finished":
+          running.value = false;
+          loadRecent();
+          break;
+        case "started":
+          break;
+      }
+    })
+    .then((id) => {
+      requestId = id;
+    })
+    .catch((e) => {
+      failure.value = errorCode(e);
+      running.value = false;
+    });
+}
+
+function stop(): void {
+  if (requestId) api.aiCancel(requestId).catch(() => {});
+}
+
+/** The settlement in words; a local answer is free, a remote refusal was never charged. */
+function settlementWords(record: UsageRecordView): string {
+  if (record.settlement === "not_applicable") {
+    return record.route === "local" ? t.value.usage.settlement.local : t.value.usage.settlement.not_applicable;
+  }
+  return t.value.usage.settlement[record.settlement];
+}
+
+/** The record's token counts in the reader's digits, or a word when none were reported. */
+function tokensLine(record: UsageRecordView): string {
+  if (record.prompt_tokens === null || record.completion_tokens === null) return t.value.usage.tokensUnknown;
+  return fill(t.value.models.usage, {
+    prompt: formatNumber(lang.value, record.prompt_tokens),
+    completion: formatNumber(lang.value, record.completion_tokens),
+  });
+}
+</script>
+
+<template>
+  <p v-if="!overview">{{ t.common.loading }}</p>
+  <template v-else>
+    <header class="page-head">
+      <h1>{{ t.models.title }}</h1>
+      <p class="muted">{{ t.models.intro }}</p>
+      <button :disabled="busy" @click="refresh">{{ busy ? t.common.loading : t.common.refresh }}</button>
+    </header>
+
+    <section class="card">
+      <h2>{{ t.models.local }}</h2>
+      <p class="muted">{{ t.models.localFree }}</p>
+      <p class="small" dir="ltr">{{ fill(t.models.localUrl, { url: overview.local.url }) }}</p>
+      <p v-if="overview.local.running === false" class="warn">{{ t.models.localNotRunning }}</p>
+      <p v-if="overview.local.running" class="ok">
+        {{ fill(t.models.localRunning, { version: overview.local.version ?? t.common.unknown }) }}
+      </p>
+      <p v-if="overview.local.running && localModels.length === 0" class="muted">{{ t.models.localNoModels }}</p>
+      <ul class="models">
+        <li v-for="m in localModels" :key="m.name">
+          <strong dir="ltr">{{ m.name }}</strong>
+          <span class="muted small" dir="ltr">{{ [m.parameter_size, m.quantization].filter(Boolean).join(" · ") }}</span>
+        </li>
+        <li v-for="m in remoteListed" :key="m.name" class="muted">
+          <span dir="ltr">{{ m.name }}</span> — <span class="small">{{ t.models.remoteListed }}</span>
+        </li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.models.cloud }}</h2>
+      <p class="muted">{{ t.models.cloudInfo }}</p>
+      <AvailabilityLine :availability="overview.routes.time_pass" />
+      <RemoteList :models="cloudModels" />
+    </section>
+
+    <section class="card">
+      <h2>{{ t.models.providers }}</h2>
+      <p class="muted">{{ t.models.providersInfo }}</p>
+      <AvailabilityLine :availability="overview.routes.metered" />
+      <RemoteList :models="providerModels" />
+    </section>
+
+    <section class="card">
+      <h2>{{ t.models.tryIt }}</h2>
+      <select v-model="target" :aria-label="t.models.pick">
+        <option value="">{{ t.models.pick }}</option>
+        <option v-for="x in targets" :key="x.key" :value="x.key">{{ x.label }}</option>
+      </select>
+      <textarea v-model="prompt" :rows="3" :placeholder="t.models.promptPlaceholder" dir="auto" />
+      <div class="actions">
+        <button :disabled="running || !target || !prompt.trim()" @click="send">{{ t.common.send }}</button>
+        <button :disabled="!running" @click="stop">{{ t.common.cancel }}</button>
+      </div>
+      <p v-for="(line, index) in toolLines" :key="index" class="muted small tool-used">{{ line }}</p>
+      <pre v-if="answer" class="answer" dir="auto">{{ answer }}</pre>
+      <p v-if="usageLine" class="muted small">{{ usageLine }}</p>
+      <p v-if="failure" role="alert" class="warn">{{ t.errors[failure] ?? t.errors.internal }}</p>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.usage.title }}</h2>
+      <p v-if="recent.length === 0" class="muted">{{ t.usage.empty }}</p>
+      <ul v-else class="models usage-list">
+        <li v-for="record in recent" :key="record.id">
+          <strong dir="ltr">{{ record.served_model ?? record.requested_model }}</strong>
+          <span class="muted small">{{ t.usage.requestStates[record.request_state] }}</span>
+          <span class="muted small">{{ settlementWords(record) }}</span>
+          <span class="muted small">{{ tokensLine(record) }}</span>
+        </li>
+      </ul>
+    </section>
+  </template>
+</template>

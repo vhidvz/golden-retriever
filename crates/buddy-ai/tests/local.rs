@@ -263,6 +263,8 @@ async fn a_forbidden_tool_choice_sends_no_tools_and_does_not_ask_for_details() {
     let outcome = driver.round(RoundRequest { messages: &hello(), tools: &tools, choice: ToolChoice::None }, 0, &noop).await.unwrap();
 
     assert_eq!(outcome.text, "woof");
+    assert_eq!(driver.last_identification(), (None, Some("gemma4:e4b".into())), "a local round identifies its model and has no generation id");
+    assert!(driver.last_accepted(), "the runtime answered the round");
     let requests = stub.requests();
     assert_eq!(requests.len(), 1, "a round that forbids tools sends only the chat, with no details call");
     let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
@@ -418,6 +420,49 @@ async fn a_malformed_tool_call_is_a_protocol_error_for_the_driver() {
         matches!(&error, RoundError::Local(LocalError::Protocol(message)) if message.contains("name")),
         "the driver still rejects a nameless call: {error:?}"
     );
+}
+
+#[tokio::test]
+async fn a_tool_call_emitted_when_none_were_offered_is_ignored() {
+    // The runtime can emit a structured call even though the request sent no tools (choice
+    // None here, as on a turn's final round). It must not be executed or returned.
+    let lines = [
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"function\":{\"name\":\"buddy_state\",\"arguments\":{}}}]},\"done\":false}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\" there\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+    ];
+    let stub = Stub::start(vec![Reply::stream("application/x-ndjson", &lines)]).await;
+    let rt = LocalRuntime::new(&stub.base).unwrap();
+    let mut driver = LocalDriver::new(&rt, "gemma4:e4b".into());
+    let tools = state_tools();
+    let noop = |_: ModelEvent| {};
+
+    let outcome = driver.round(RoundRequest { messages: &hello(), tools: &tools, choice: ToolChoice::None }, 0, &noop).await.unwrap();
+
+    assert_eq!(outcome.text, "Hi there", "the answer still streams");
+    assert!(outcome.tool_calls.is_empty(), "an unprompted call is not handed to the loop");
+    let body: Value = serde_json::from_slice(&stub.requests()[0].body).unwrap();
+    assert!(body.get("tools").is_none(), "and no tools were sent");
+    assert!(driver.last_accepted(), "the runtime answered the round");
+}
+
+#[tokio::test]
+async fn a_malformed_tool_call_when_none_were_offered_does_not_fail_the_chat() {
+    // The same line with no name: the lenient path (the pre-T1.7 behaviour for a plain local
+    // chat) ignores it instead of failing an answer that never offered tools.
+    let lines = [
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"Hi\",\"tool_calls\":[{\"function\":{\"arguments\":{\"n\":1}}}]},\"done\":false}\n",
+        "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\"}\n",
+    ];
+    let stub = Stub::start(vec![Reply::stream("application/x-ndjson", &lines)]).await;
+    let rt = LocalRuntime::new(&stub.base).unwrap();
+    let mut driver = LocalDriver::new(&rt, "gemma4:e4b".into());
+    let tools = state_tools();
+    let noop = |_: ModelEvent| {};
+
+    let outcome = driver.round(RoundRequest { messages: &hello(), tools: &tools, choice: ToolChoice::None }, 0, &noop).await.unwrap();
+
+    assert_eq!(outcome.text, "Hi", "the chat still answers");
+    assert!(outcome.tool_calls.is_empty(), "the malformed call is ignored");
 }
 
 #[test]

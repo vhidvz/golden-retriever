@@ -4,28 +4,30 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit",
+    "dev": "nuxt dev --port 3000 --strictPort",
+    "generate": "nuxt generate",
+    "typecheck": "nuxt typecheck",
     "test": "vitest run",
     "tauri": "tauri"
   },
   "dependencies": {
+    "@tailwindcss/vite": "4.3.5",
     "@tauri-apps/api": "2.13.0",
-    "react": "19.3.1",
-    "react-dom": "19.3.1"
+    "nuxt": "4.7.1",
+    "tailwindcss": "4.3.5",
+    "vue": "3.5.47"
   },
   "devDependencies": {
+    "@nuxt/test-utils": "4.4.0",
     "@tauri-apps/cli": "2.13.0",
-    "@types/react": "19.3.3",
-    "@types/react-dom": "19.3.0",
-    "@vitejs/plugin-react": "6.3.1",
-    "typescript": "7.0.2",
-    "vite": "8.4.2",
-    "vitest": "5.1.2"
+    "@vue/test-utils": "2.6.0",
+    "happy-dom": "21.0.4",
+    "typescript": "6.0.3",
+    "vitest": "5.1.2",
+    "vue-tsc": "3.4.1"
   },
   "packageManager": "pnpm@11.21.0",
   "engines": {
-    "node": ">=22.12.0"
+    "node": ">=22.22.3"
   }
 }

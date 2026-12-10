@@ -106,6 +106,22 @@ pub trait RoundDriver: Send {
         round: u32,
         on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
     ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>>;
+
+    /// What the driver last identified: `(generation_id, served_model)`. It is valid after
+    /// a round returns, including a round that failed, was cut or was stopped, so an app can
+    /// still record a request it must settle later (D-017). A driver with no identifier
+    /// answers `(None, None)`.
+    fn last_identification(&self) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
+
+    /// Whether the most recent round's request was accepted for processing: the route
+    /// answered with a 2xx, whatever its body then did. A request refused before processing
+    /// (SRV-8) is not accepted, and a failure before any answer leaves it false. It stays
+    /// valid after a stopped or cut round, which may still be billed.
+    fn last_accepted(&self) -> bool {
+        false
+    }
 }
 
 /// How one turn ended.
@@ -186,6 +202,18 @@ pub struct GatewayDriver<'g> {
     pub gateway: &'g ModelGateway,
     pub model: String,
     pub max_tokens: u32,
+    /// What the current or last round identified. It survives a failed round so the app can
+    /// record the generation id of a stopped or cut request (D-017).
+    identification: (Option<String>, Option<String>),
+    /// Whether the current or last round's request was accepted (a 2xx). It survives a
+    /// failed or stopped round for the same reason.
+    accepted: bool,
+}
+
+impl<'g> GatewayDriver<'g> {
+    pub fn new(gateway: &'g ModelGateway, model: String, max_tokens: u32) -> Self {
+        GatewayDriver { gateway, model, max_tokens, identification: (None, None), accepted: false }
+    }
 }
 
 impl RoundDriver for GatewayDriver<'_> {
@@ -222,8 +250,33 @@ impl RoundDriver for GatewayDriver<'_> {
                 tool_choice: has_tools.then_some(req.choice),
             };
             let mut text = String::new();
-            let outcome = gateway
+            // Every round starts unidentified and unaccepted: a stopped second round must
+            // never inherit the first round's generation id or acceptance.
+            self.identification = (None, None);
+            self.accepted = false;
+            // The effective id, the served model and the acceptance are written to the
+            // driver as the stream reports them, not after it ends: a round that is stopped
+            // or dropped mid-answer must still leave them behind (D-017).
+            let identification = &mut self.identification;
+            let accepted = &mut self.accepted;
+            let result = gateway
                 .chat_stream(&request, |event| match event {
+                    ChatEvent::Started { generation_id } => {
+                        // `Started` is emitted only after a 2xx response, so the request
+                        // was accepted for processing whatever its body does next (SRV-8).
+                        *accepted = true;
+                        if generation_id.is_some() {
+                            identification.0 = generation_id;
+                        }
+                    }
+                    ChatEvent::Identified { generation_id, model } => {
+                        if generation_id.is_some() {
+                            identification.0 = generation_id;
+                        }
+                        if model.is_some() {
+                            identification.1 = model;
+                        }
+                    }
                     ChatEvent::Delta { text: delta } => {
                         text.push_str(&delta);
                         on_event(ModelEvent::Delta { text: delta });
@@ -234,22 +287,29 @@ impl RoundDriver for GatewayDriver<'_> {
                         cost_micro_usd: usage.cost.and_then(MicroUsd::from_usd).map(|cost| cost.0),
                         round,
                     }),
-                    // The round's start and the served model belong to the app's recording
-                    // wrapper, which owns the route; this driver forwards the answer itself.
-                    ChatEvent::Started { .. } | ChatEvent::Identified { .. } => {}
                 })
-                .await
-                .map_err(RoundError::Gateway)?;
+                .await;
+            let outcome = result.map_err(RoundError::Gateway)?;
+            // A completed round reports the effective generation id and the last non-empty
+            // served model (a fallback may have changed it); keep those for the app.
+            self.identification = (outcome.generation_id.clone(), outcome.served_model.clone());
+            self.accepted = true;
             Ok(RoundOutcome {
                 text,
                 tool_calls: outcome.tool_calls,
                 finish_reason: outcome.finish_reason.map(finish_reason_text),
-                // `StreamOutcome` already resolves the header id over the body id and keeps
-                // the last served model; this round only carries them for the app's record.
                 generation_id: outcome.generation_id,
                 served_model: outcome.served_model,
             })
         })
+    }
+
+    fn last_identification(&self) -> (Option<String>, Option<String>) {
+        self.identification.clone()
+    }
+
+    fn last_accepted(&self) -> bool {
+        self.accepted
     }
 }
 

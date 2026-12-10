@@ -17,6 +17,17 @@ The foundation of the Tauri app, the successor to the Linux-only Golden Retrieve
 - **Model gateway client (`gateway-models`).** It implements a chat-completions contract:
   model list, streamed answers with usage and cost, errors mapped to codes, a check of the
   cloud time pass, and the credit balance.
+- **Tool calling, on both routes.** A remote model whose list entry accepts tools, and a local
+  model whose runtime supports them, may use one read-only tool, `buddy_state`: his name, life
+  stage, needs (0-100), current activity and the local time. The loop is capped, validates
+  each call and returns every failure to the model. Nothing about a person's work or habits
+  is exposed.
+- **A local record of every request round, and the Recent use list.** Each request round (a
+  tool turn is several) is recorded with its tokens, reported and server cost, requested and
+  served model, request state and settlement. Stopped or cut answers keep their generation id
+  and are settled from the gateway's generation record. The Models page lists the latest
+  rounds with the request state and the settlement in words, in English and Persian. No prompt
+  or answer text is stored.
 - **Payment gateway client (`gateway-payments`).** It creates hosted checkouts, and every
   purchase attempt keeps the same idempotency key for its whole life. Payment state only
   moves forward, and a settled payment always wins.
@@ -30,3 +41,14 @@ The foundation of the Tauri app, the successor to the Linux-only Golden Retrieve
   - a CI workflow on Windows and Linux;
   - a check that no vendor name reaches the interface;
   - an opt-in test against a real local model runtime.
+
+### Changed
+
+- The desktop interface is Nuxt 4 + Tailwind, statically generated into the panel and overlay
+  documents; React and the Vite front-end project are gone. No user-visible feature change.
+
+### Verification
+
+- P1 (2026-12-10, Linux): 240 Rust tests passed (1 ignored) and 41 Nuxt tests in 7 files; type
+  check, static generation and the brand check are clean. No dependency was added. Windows and
+  CI have not run.

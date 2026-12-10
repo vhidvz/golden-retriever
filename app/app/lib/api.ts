@@ -75,6 +75,8 @@ export interface RemoteModel {
   context_length: number | null;
   prompt_per_million: number | null;
   completion_per_million: number | null;
+  /** What the model's list entry says it accepts; `tools` decides the registry (D-018). */
+  supported_parameters: string[];
 }
 
 export interface AiOverview {
@@ -92,9 +94,39 @@ export type FailureCode =
 export type ModelEvent =
   | { type: "started"; route: Route; model: string }
   | { type: "delta"; text: string }
-  | { type: "usage"; prompt_tokens: number; completion_tokens: number; cost_micro_usd: number | null }
+  | { type: "usage"; prompt_tokens: number; completion_tokens: number; cost_micro_usd: number | null; round: number }
+  | { type: "tool_used"; name: string }
   | { type: "finished"; reason: string }
   | { type: "failed"; code: FailureCode };
+
+/** The request states of a usage record, in the Rust enum's spelling (D-017). */
+export const requestStates = ["open", "completed", "stopped", "interrupted", "failed", "abandoned"] as const;
+export type RequestState = (typeof requestStates)[number];
+
+/** What is known about a record's cost, apart from what happened to the answer (D-017). */
+export const settlements = ["not_applicable", "pending", "reported", "reconciled", "unavailable"] as const;
+export type Settlement = (typeof settlements)[number];
+
+export type UsageRoute = "local" | "time_pass" | "metered";
+
+/** One row of the local usage store, with no prompt or answer text (NFR-PRIV-1). */
+export interface UsageRecordView {
+  id: string;
+  request_id: string;
+  round: number;
+  route: UsageRoute;
+  requested_model: string;
+  served_model: string | null;
+  prompt_tokens: number | null;
+  completion_tokens: number | null;
+  reported_cost_micro: number | null;
+  server_cost_micro: number | null;
+  request_state: RequestState;
+  settlement: Settlement;
+  started_at: number;
+  ended_at: number | null;
+  finish_reason: string | null;
+}
 
 export type TimePassView =
   | { state: "unknown" }
@@ -171,6 +203,8 @@ export const api = {
     return invoke<string>("ai_chat", { route: target.route, model: target.model, prompt, onEvent: channel });
   },
   aiCancel: (requestId: string) => invoke<void>("ai_cancel", { requestId }),
+  usageRecent: (limit: number, before: number | null = null, beforeId: string | null = null) =>
+    invoke<UsageRecordView[]>("usage_recent", { limit, before, beforeId }),
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),

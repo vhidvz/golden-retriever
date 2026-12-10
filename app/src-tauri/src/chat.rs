@@ -1,22 +1,27 @@
-//! One chat turn, outside the Tauri glue: every route, and the usage record each request
-//! leaves behind.
+//! One chat turn, outside the Tauri glue: the tool loop, every route, and the usage record
+//! each request round leaves behind.
 //!
 //! D-017: one usage record per request round, begun before the request is sent and closed
-//! with how the turn ended. A store that cannot be opened, or that refuses to begin, is a
-//! warning and nothing more: his chat never waits on accounting, and the local route never
-//! consults an account, a gateway or a balance.
+//! with how the round ended. `RecordingDriver` wraps the route's round driver, so the loop
+//! itself stays free of accounting. A store that cannot be opened, or that refuses a write,
+//! is a warning and nothing more: his chat never waits on accounting, and the local route
+//! never consults an account, a gateway or a balance.
 
 use crate::AppState;
-use crate::log::{info, warning};
-use buddy_account::MicroUsd;
-use buddy_ai::{AccessInputs, Availability, Blocker, FailureCode, GatewayState, LocalError, LocalState, ModelEvent, Route, availability};
+use crate::log::warning;
+use buddy_ai::{
+    AccessInputs, Availability, Blocker, FailureCode, GatewayDriver, GatewayState, Limits, LocalDriver, LocalState, ModelEvent, RoundDriver,
+    RoundError, RoundOutcome, RoundRequest, Route, ToolRegistry, availability,
+};
 use buddy_usage::{NewRecord, Observed, RequestState, UsageRoute};
-use gateway_models::{ChatEvent, ChatMessage, ChatRequest, FinishReason};
-use std::sync::Arc;
+use gateway_models::ChatMessage;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
 use tokio::sync::Notify;
 
-/// The round of a turn this version sends. A tool turn becomes several rounds in T1.8.
-const ROUND: u32 = 0;
+/// The most tokens one request round may answer.
+const MAX_TOKENS: u32 = 1024;
 
 /// One request round of a chat turn.
 pub struct ChatTurn {
@@ -24,82 +29,250 @@ pub struct ChatTurn {
     pub route: Route,
     pub model: String,
     pub messages: Vec<ChatMessage>,
+    /// Whether this model may be offered the read-only tools (D-018). A model without them
+    /// chats with an empty registry.
+    pub tools: bool,
 }
 
-/// How one round ended, before it is written to the usage store.
-struct TurnEnd {
-    state: RequestState,
-    finish_reason: Option<String>,
-}
-
-/// What the stream reported for the interface, converted to integer micro-dollars once.
-struct ReportedUsage {
-    prompt_tokens: u64,
-    completion_tokens: u64,
-    cost_micro_usd: Option<i64>,
-}
-
-/// Runs one turn and records it. The record is begun before any request leaves the app; the
-/// turn is closed with how it ended, including a stop pressed before the gateway answered.
+/// Runs one turn through the tool loop and records each request round. The interface hears
+/// one `Started` per turn, the round's own events, and one `Finished` or `Failed` at the
+/// end. A stop drops the whole turn, so no further round is sent and the in-flight round's
+/// row closes as `Stopped`.
 pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEvent) + Send + Sync), cancel: Arc<Notify>) {
-    let record = begin(state, &turn);
-    let work = stream_turn(state, &turn, send, record.as_deref());
-    let answered = tokio::select! {
-        biased;
-        () = cancel.notified() => {
-            close(state, record.as_deref(), RequestState::Stopped, None);
-            send(ModelEvent::Failed { code: FailureCode::Cancelled });
-            false
+    let connections = state.connections();
+    let gateway = connections.model_gateway.clone();
+    if turn.route != Route::Local {
+        if gateway.is_none() {
+            send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured });
+            return;
         }
-        end = work => {
-            close(state, record.as_deref(), end.state, end.finish_reason.as_deref());
-            end.state == RequestState::Completed
+        // A remembered "unreachable" is stale by the time someone presses Send: try again.
+        let entitlements = state.account.entitlements();
+        let inputs = AccessInputs {
+            local: LocalState::NotRunning,
+            gateway: GatewayState::Configured,
+            signed_in: state.session.is_some(),
+            entitlements: &entitlements,
+            monotonic_now: state.mono(),
+        };
+        if let Availability::Blocked(blocker) = availability(turn.route, &inputs) {
+            send(ModelEvent::Failed { code: blocked_code(blocker) });
+            return;
+        }
+    }
+    // One start per turn, whichever route carries it; the round drivers never send one.
+    send(ModelEvent::Started { route: turn.route, model: turn.model.clone() });
+
+    let registry = if turn.tools { crate::tools::registry(state) } else { ToolRegistry::default() };
+    let inner: Box<dyn RoundDriver + '_> = if turn.route == Route::Local {
+        Box::new(LocalDriver::new(&state.ai.local, turn.model.clone()))
+    } else {
+        match gateway.as_ref() {
+            Some(gateway) => Box::new(GatewayDriver::new(gateway, turn.model.clone(), MAX_TOKENS)),
+            // The check above already refused this; kept so a changed order cannot panic.
+            None => {
+                send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured });
+                return;
+            }
         }
     };
-    // The balance changed on the server; show the new one. This runs after the record is
-    // closed and the stop branch has ended, so a Stop arriving now can neither rewrite a
+
+    let recorder = Arc::new(Recorder::new(state, &turn));
+    let mut driver = RecordingDriver { inner, recorder: Arc::clone(&recorder) };
+    let limits = Limits::default();
+    let mut work = Box::pin(buddy_ai::run_turn(&mut driver, &registry, &limits, turn.messages, send));
+
+    let mut answered = false;
+    let result = tokio::select! {
+        biased;
+        () = cancel.notified() => None,
+        result = &mut work => Some(result),
+    };
+    match result {
+        None => {
+            // The stop drops the turn before its round can return, so ask the driver what
+            // the in-flight round identified: a request that named its generation stays
+            // pending for the cost check instead of being called free.
+            drop(work);
+            let (generation_id, served_model) = driver.last_identification();
+            recorder.observe(Observed { accepted: recorder.remote() && driver.last_accepted(), generation_id, served_model, ..Observed::default() });
+            recorder.finish(RequestState::Stopped, None);
+            send(ModelEvent::Failed { code: FailureCode::Cancelled });
+        }
+        Some(Ok(outcome)) => {
+            answered = true;
+            send(ModelEvent::Finished { reason: outcome.finish_reason.unwrap_or_else(|| "stop".into()) });
+        }
+        Some(Err(error)) => {
+            warning!("model turn failed: {error}");
+            send(ModelEvent::Failed { code: error.failure_code() });
+        }
+    }
+    // The balance changed on the server; show the new one. This runs after the last record
+    // is closed and the select has ended, so a Stop arriving now can neither rewrite a
     // finished answer nor send `Cancelled` after `Finished`.
     if answered && turn.route == Route::Metered {
         state.account.refresh_entitlements(state).await;
     }
 }
 
-/// Writes the round's record before the request is sent. A store that is absent or refuses
-/// the record costs a warning, never the chat.
-fn begin(state: &AppState, turn: &ChatTurn) -> Option<String> {
-    let Some(usage) = state.usage.as_ref() else {
-        warning!("usage store unavailable; this answer will not be recorded");
-        return None;
-    };
-    let record = NewRecord {
-        request_id: turn.request_id.clone(),
-        round: ROUND,
-        route: usage_route(turn.route),
-        requested_model: turn.model.clone(),
-        started_at: crate::life::now() as i64,
-    };
-    match usage.begin(record) {
-        Ok(id) => Some(id),
-        Err(e) => {
-            warning!("could not begin a usage record: {e}");
-            None
+/// Wraps one route's round driver and records the round as it runs: a row is begun before
+/// the request goes out, updated as events arrive, and closed with how the round ended.
+struct RecordingDriver<'a> {
+    inner: Box<dyn RoundDriver + 'a>,
+    recorder: Arc<Recorder<'a>>,
+}
+
+impl RoundDriver for RecordingDriver<'_> {
+    fn round<'a>(
+        &'a mut self,
+        req: RoundRequest<'a>,
+        round: u32,
+        on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>> {
+        Box::pin(async move {
+            let recorder = Arc::clone(&self.recorder);
+            recorder.begin(round);
+            let forward = |event: ModelEvent| {
+                recorder.observe_event(&event);
+                on_event(event);
+            };
+            match self.inner.round(req, round, &forward).await {
+                Ok(outcome) => {
+                    // A finished round proves the gateway accepted the request; its outcome
+                    // carries the effective generation id and the model that answered.
+                    let (identified_generation, identified_model) = self.inner.last_identification();
+                    recorder.observe(Observed {
+                        accepted: recorder.remote() && self.inner.last_accepted(),
+                        generation_id: outcome.generation_id.clone().or(identified_generation),
+                        served_model: outcome.served_model.clone().or(identified_model),
+                        ..Observed::default()
+                    });
+                    recorder.finish(RequestState::Completed, outcome.finish_reason.as_deref());
+                    Ok(outcome)
+                }
+                Err(error) => {
+                    // A failed, cut or stopped round may still have identified itself and been
+                    // accepted (a 2xx): the generation id lets the store keep it pending for
+                    // the cost check, and acceptance keeps an unpriced 2xx from being called
+                    // free (D-017, SRV-8, SC-25/SC-26).
+                    let (identified_generation, identified_model) = self.inner.last_identification();
+                    recorder.observe(Observed {
+                        accepted: recorder.remote() && self.inner.last_accepted(),
+                        generation_id: identified_generation,
+                        served_model: identified_model,
+                        ..Observed::default()
+                    });
+                    // T1.4's mapping: a cut or timed-out answer is interrupted, anything else
+                    // failed.
+                    let end = match error.failure_code() {
+                        FailureCode::Interrupted | FailureCode::Timeout => RequestState::Interrupted,
+                        _ => RequestState::Failed,
+                    };
+                    recorder.finish(end, None);
+                    Err(error)
+                }
+            }
+        })
+    }
+
+    /// The wrapper adds no identification of its own; the route's driver owns it.
+    fn last_identification(&self) -> (Option<String>, Option<String>) {
+        self.inner.last_identification()
+    }
+
+    /// The route's driver decides whether the round was accepted (a 2xx); the wrapper only
+    /// forwards it.
+    fn last_accepted(&self) -> bool {
+        self.inner.last_accepted()
+    }
+}
+
+/// The usage row of the round in flight. A store that is absent or fails costs a warning,
+/// never the chat; no prompt and no answer text is ever given to it (NFR-PRIV-1).
+struct Recorder<'a> {
+    state: &'a AppState,
+    request_id: String,
+    route: UsageRoute,
+    requested_model: String,
+    open: Mutex<Option<String>>,
+}
+
+impl<'a> Recorder<'a> {
+    fn new(state: &'a AppState, turn: &ChatTurn) -> Recorder<'a> {
+        Recorder {
+            state,
+            request_id: turn.request_id.clone(),
+            route: usage_route(turn.route),
+            requested_model: turn.model.clone(),
+            open: Mutex::new(None),
         }
     }
-}
 
-/// Merges one observation into the round's record; a failure is a warning only.
-fn observe(state: &AppState, record: Option<&str>, observed: Observed) {
-    let (Some(usage), Some(id)) = (state.usage.as_ref(), record) else { return };
-    if let Err(e) = usage.observe(id, &observed) {
-        warning!("could not record a usage observation: {e}");
+    /// A local answer is never accepted by a gateway and never settles a cost.
+    fn remote(&self) -> bool {
+        self.route != UsageRoute::Local
     }
-}
 
-/// Closes the round's record; a second close changes nothing, and a failure is a warning only.
-fn close(state: &AppState, record: Option<&str>, end: RequestState, finish_reason: Option<&str>) {
-    let (Some(usage), Some(id)) = (state.usage.as_ref(), record) else { return };
-    if let Err(e) = usage.close(id, end, finish_reason, crate::life::now() as i64) {
-        warning!("could not close a usage record: {e}");
+    fn open(&self) -> std::sync::MutexGuard<'_, Option<String>> {
+        self.open.lock().unwrap_or_else(|poison| poison.into_inner())
+    }
+
+    /// Writes the round's record before the request is sent. An absent store, or one that
+    /// refuses the record, costs a warning and nothing more.
+    fn begin(&self, round: u32) {
+        let Some(usage) = self.state.usage.as_ref() else {
+            warning!("usage store unavailable; this answer will not be recorded");
+            return;
+        };
+        let record = NewRecord {
+            request_id: self.request_id.clone(),
+            round,
+            route: self.route,
+            requested_model: self.requested_model.clone(),
+            started_at: crate::life::now() as i64,
+        };
+        match usage.begin(record) {
+            Ok(id) => *self.open() = Some(id),
+            Err(e) => warning!("could not begin a usage record: {e}"),
+        }
+    }
+
+    /// What the round's events make known. A delta or a usage frame proves the model
+    /// answered, which is the acceptance a remote record keeps; the text itself never
+    /// reaches the store.
+    fn observe_event(&self, event: &ModelEvent) {
+        match event {
+            ModelEvent::Delta { .. } => self.observe(Observed { accepted: self.remote(), ..Observed::default() }),
+            ModelEvent::Usage { prompt_tokens, completion_tokens, cost_micro_usd, .. } => self.observe(Observed {
+                accepted: self.remote(),
+                prompt_tokens: Some(*prompt_tokens),
+                completion_tokens: Some(*completion_tokens),
+                reported_cost_micro: *cost_micro_usd,
+                ..Observed::default()
+            }),
+            _ => {}
+        }
+    }
+
+    /// Merges one observation into the round's record; a failure is a warning only.
+    fn observe(&self, observed: Observed) {
+        let Some(usage) = self.state.usage.as_ref() else { return };
+        let open = self.open();
+        let Some(id) = open.as_deref() else { return };
+        if let Err(e) = usage.observe(id, &observed) {
+            warning!("could not record a usage observation: {e}");
+        }
+    }
+
+    /// Closes the round's record; a second close changes nothing, and a failure is a warning
+    /// only. A stop calls this for the row in flight.
+    fn finish(&self, state: RequestState, finish_reason: Option<&str>) {
+        let Some(usage) = self.state.usage.as_ref() else { return };
+        let Some(id) = self.open().take() else { return };
+        if let Err(e) = usage.close(&id, state, finish_reason, crate::life::now() as i64) {
+            warning!("could not close a usage record: {e}");
+        }
     }
 }
 
@@ -108,153 +281,6 @@ fn usage_route(route: Route) -> UsageRoute {
         Route::Local => UsageRoute::Local,
         Route::TimePass => UsageRoute::TimePass,
         Route::Metered => UsageRoute::Metered,
-    }
-}
-
-async fn stream_turn(state: &AppState, turn: &ChatTurn, send: &(dyn Fn(ModelEvent) + Send + Sync), record: Option<&str>) -> TurnEnd {
-    if turn.route == Route::Local {
-        return stream_local(state, turn, send, record).await;
-    }
-    stream_remote(state, turn, send, record).await
-}
-
-async fn stream_local(state: &AppState, turn: &ChatTurn, send: &(dyn Fn(ModelEvent) + Send + Sync), record: Option<&str>) -> TurnEnd {
-    let mut finish_reason = None;
-    let result = state
-        .ai
-        .local
-        .chat_stream(&turn.model, &turn.messages, |event| {
-            match &event {
-                // A local answer reports tokens and no cost: nobody was charged.
-                ModelEvent::Usage { prompt_tokens, completion_tokens, .. } => observe(
-                    state,
-                    record,
-                    Observed { prompt_tokens: Some(*prompt_tokens), completion_tokens: Some(*completion_tokens), ..Observed::default() },
-                ),
-                ModelEvent::Finished { reason } => finish_reason = Some(reason.clone()),
-                _ => {}
-            }
-            send(event);
-        })
-        .await;
-    match result {
-        Ok(()) => TurnEnd { state: RequestState::Completed, finish_reason },
-        Err(e) => {
-            info!("local answer failed: {e}");
-            let code = FailureCode::from(&e);
-            send(ModelEvent::Failed { code });
-            let end = match e {
-                LocalError::Interrupted(_) | LocalError::Timeout => RequestState::Interrupted,
-                _ => RequestState::Failed,
-            };
-            TurnEnd { state: end, finish_reason: None }
-        }
-    }
-}
-
-async fn stream_remote(state: &AppState, turn: &ChatTurn, send: &(dyn Fn(ModelEvent) + Send + Sync), record: Option<&str>) -> TurnEnd {
-    let connections = state.connections();
-    let Some(gateway) = connections.model_gateway.clone() else {
-        send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured });
-        return TurnEnd { state: RequestState::Failed, finish_reason: None };
-    };
-    // A remembered "unreachable" is stale by the time someone presses Send: try again.
-    let entitlements = state.account.entitlements();
-    let inputs = AccessInputs {
-        local: LocalState::NotRunning,
-        gateway: GatewayState::Configured,
-        signed_in: state.session.is_some(),
-        entitlements: &entitlements,
-        monotonic_now: state.mono(),
-    };
-    if let Availability::Blocked(blocker) = availability(turn.route, &inputs) {
-        send(ModelEvent::Failed { code: blocked_code(blocker) });
-        return TurnEnd { state: RequestState::Failed, finish_reason: None };
-    }
-
-    send(ModelEvent::Started { route: turn.route, model: turn.model.clone() });
-    let request = ChatRequest {
-        model: turn.model.clone(),
-        messages: turn.messages.clone(),
-        max_tokens: Some(1024),
-        temperature: None,
-        tools: None,
-        tool_choice: None,
-    };
-    let mut reported: Option<ReportedUsage> = None;
-    let outcome = gateway
-        .chat_stream(&request, |event| {
-            match event {
-                // The gateway accepted the request for processing. This, not the interface's
-                // own `Started`, is what makes the record "accepted".
-                ChatEvent::Started { generation_id } => {
-                    observe(state, record, Observed { accepted: true, generation_id, ..Observed::default() });
-                }
-                ChatEvent::Identified { generation_id, model } => {
-                    observe(state, record, Observed { generation_id, served_model: model, ..Observed::default() });
-                }
-                ChatEvent::Usage { usage } => {
-                    // The one conversion from the gateway's decimal dollars to micro-dollars.
-                    let cost = usage.cost.and_then(MicroUsd::from_usd).map(|c| c.0);
-                    observe(
-                        state,
-                        record,
-                        Observed {
-                            prompt_tokens: Some(usage.prompt_tokens),
-                            completion_tokens: Some(usage.completion_tokens),
-                            reported_cost_micro: cost,
-                            ..Observed::default()
-                        },
-                    );
-                    reported =
-                        Some(ReportedUsage { prompt_tokens: usage.prompt_tokens, completion_tokens: usage.completion_tokens, cost_micro_usd: cost });
-                }
-                ChatEvent::Delta { text } => send(ModelEvent::Delta { text }),
-            }
-        })
-        .await;
-
-    match outcome {
-        Ok(outcome) => {
-            // The served model can change mid-stream (a fallback); the outcome holds the last
-            // one, which is the model that actually answered.
-            observe(
-                state,
-                record,
-                Observed {
-                    generation_id: outcome.generation_id,
-                    served_model: outcome.served_model,
-                    prompt_tokens: outcome.usage.as_ref().map(|usage| usage.prompt_tokens),
-                    completion_tokens: outcome.usage.as_ref().map(|usage| usage.completion_tokens),
-                    ..Observed::default()
-                },
-            );
-            if let Some(usage) = reported {
-                send(ModelEvent::Usage {
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    cost_micro_usd: usage.cost_micro_usd,
-                    round: ROUND,
-                });
-            }
-            let reason = match outcome.finish_reason {
-                Some(FinishReason::Length) => "length",
-                Some(FinishReason::ContentFilter) => "content_filter",
-                _ => "stop",
-            };
-            send(ModelEvent::Finished { reason: reason.into() });
-            TurnEnd { state: RequestState::Completed, finish_reason: Some(reason.into()) }
-        }
-        Err(e) => {
-            warning!("remote answer failed: {:?} {:?} {}", e.kind, e.status, e.detail);
-            let code = FailureCode::from(&e);
-            send(ModelEvent::Failed { code });
-            let end = match code {
-                FailureCode::Interrupted | FailureCode::Timeout => RequestState::Interrupted,
-                _ => RequestState::Failed,
-            };
-            TurnEnd { state: end, finish_reason: None }
-        }
     }
 }
 
@@ -330,6 +356,7 @@ mod tests {
             route,
             model: model.into(),
             messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None }],
+            tools: false,
         }
     }
 
@@ -382,7 +409,7 @@ mod tests {
     }
 
     fn records(state: &AppState) -> Vec<UsageRecord> {
-        state.usage.as_ref().expect("a usage store").recent(10, None).unwrap()
+        state.usage.as_ref().expect("a usage store").recent(10, None, None).unwrap()
     }
 
     /// A loopback gateway that accepts a request and never answers it; the connection stays
@@ -438,12 +465,67 @@ mod tests {
 
         assert_eq!(events.deltas(), ["Hello", " world"]);
         assert!(
-            events.all().contains(&ModelEvent::Usage { prompt_tokens: 11, completion_tokens: 7, cost_micro_usd: Some(350), round: ROUND }),
+            events.all().contains(&ModelEvent::Usage { prompt_tokens: 11, completion_tokens: 7, cost_micro_usd: Some(350), round: 0 }),
             "the interface still sees the reported usage"
         );
         assert_eq!(events.all().last(), Some(&ModelEvent::Finished { reason: "stop".into() }));
         let started = events.all().iter().filter(|event| matches!(event, ModelEvent::Started { .. })).count();
         assert_eq!(started, 1, "the interface sees one Started per turn");
+    }
+
+    #[tokio::test]
+    async fn a_turn_records_one_usage_row_per_round() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        // Round 0: text, one whole tool call, its finish and accounting frames.
+        let first = [
+            "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"Let me check.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"type\":\"function\",\
+             \"function\":{\"name\":\"buddy_state\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8,\"cost\":0.00012}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        // Round 1: the answer after the tool result.
+        let second = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"He is fine.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13,\"cost\":0.0002}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let stub = Stub::start(vec![Reply::stream("text/event-stream", &first), Reply::stream("text/event-stream", &second)]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let events = Events::default();
+        let mut tool_turn = turn("req-tools", Route::Metered, "asked-model");
+        tool_turn.tools = true;
+
+        drive(&state, tool_turn, &events, Arc::new(Notify::new())).await;
+
+        let records = records(&state);
+        assert_eq!(records.len(), 2, "one row per request round, the tool round included");
+        let tool_round = records.iter().find(|record| record.round == 0).expect("the tool round's row");
+        let answer_round = records.iter().find(|record| record.round == 1).expect("the answer round's row");
+        for record in [tool_round, answer_round] {
+            assert_eq!(record.request_id, "req-tools");
+            assert_eq!(record.requested_model, "asked-model");
+            assert_eq!(record.request_state, RequestState::Completed);
+            assert_eq!(record.settlement, Settlement::Reported, "both rounds reported their cost");
+        }
+        assert_eq!((tool_round.prompt_tokens, tool_round.completion_tokens), (Some(5), Some(3)));
+        assert_eq!(tool_round.reported_cost_micro, Some(120));
+        assert_eq!((answer_round.prompt_tokens, answer_round.completion_tokens), (Some(9), Some(4)));
+        assert_eq!(answer_round.reported_cost_micro, Some(200));
+        assert_eq!(
+            stub.requests().iter().filter(|request| request.path.contains("chat/completions")).count(),
+            2,
+            "one chat request per round, no retry"
+        );
+        assert!(
+            events.all().iter().any(|event| matches!(event, ModelEvent::ToolUsed { name } if name == "buddy_state")),
+            "the interface learns the tool ran: {:?}",
+            events.all()
+        );
+        assert!(events.finished());
     }
 
     #[tokio::test]
@@ -478,9 +560,9 @@ mod tests {
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.request_state, RequestState::Stopped);
-        assert_eq!(record.settlement, Settlement::Pending, "a generation id lets the cost be checked later");
+        assert_eq!(record.settlement, Settlement::Pending, "the identified generation id lets the cost be checked later");
         assert!(record.accepted);
-        assert_eq!(record.generation_id.as_deref(), Some("gen-stop"));
+        assert_eq!(record.generation_id.as_deref(), Some("gen-stop"), "the round's identification survives the stop");
         assert_eq!(record.reported_cost_micro, None);
         assert!(record.ended_at.is_some());
         let deltas = events.deltas();
@@ -507,11 +589,62 @@ mod tests {
         assert_eq!(records.len(), 1);
         let record = &records[0];
         assert_eq!(record.request_state, RequestState::Interrupted);
-        assert_eq!(record.settlement, Settlement::Pending, "the generation id keeps the cost checkable");
+        assert_eq!(record.settlement, Settlement::Pending, "the identified generation id keeps the cost checkable");
+        assert!(record.accepted, "the id proves the gateway answered");
+        assert_eq!(record.generation_id.as_deref(), Some("gen-cut"));
         assert_eq!(events.deltas(), ["Hello", " wor"], "the caller keeps the partial answer");
         // Ruling R4: "keeps its text" is the caller's part; the usage record has no text.
         let stored = serde_json::to_string(record).unwrap();
         assert!(!stored.contains("Hello") && !stored.contains(" wor"), "no text in the usage record: {stored}");
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
+    }
+
+    #[tokio::test]
+    async fn a_cut_answer_without_a_generation_id_is_accepted_but_unpriced() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        // A 2xx response that never names a generation and is cut before any content: the
+        // request was accepted for processing, so the cost is unknown, not "not charged"
+        // (SRV-8; only a refusal before processing is not applicable).
+        let stub = Stub::start(vec![Reply::stream("text/event-stream", &[]).truncated()]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let events = Events::default();
+
+        drive(&state, turn("req-no-id", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
+
+        let records = records(&state);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.request_state, RequestState::Interrupted);
+        assert!(record.accepted, "a 2xx answer was accepted even without a generation id");
+        assert_eq!(record.generation_id, None);
+        assert_eq!(record.settlement, Settlement::Unavailable, "unknown cost, never claimed free");
+        assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
+    }
+
+    #[tokio::test]
+    async fn a_failed_round_that_identified_itself_keeps_its_generation_id() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        // The gateway answered and named the generation, then the body was cut before any
+        // content arrived: no delta, but the id is still known and must be recorded.
+        let stub = Stub::start(vec![Reply::stream("text/event-stream", &[]).header("X-Generation-Id", "gen-failed").truncated()]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        let events = Events::default();
+
+        drive(&state, turn("req-failed", Route::Metered, "asked-model"), &events, Arc::new(Notify::new())).await;
+
+        let records = records(&state);
+        assert_eq!(records.len(), 1);
+        let record = &records[0];
+        assert_eq!(record.request_state, RequestState::Interrupted);
+        assert!(record.accepted, "the identified generation id proves the gateway accepted the request");
+        assert_eq!(record.generation_id.as_deref(), Some("gen-failed"));
+        assert_eq!(record.settlement, Settlement::Pending, "an identified round with no figure is checked later");
+        assert_eq!(record.reported_cost_micro, None);
+        assert!(record.ended_at.is_some());
         assert_eq!(events.all().last(), Some(&ModelEvent::Failed { code: FailureCode::Interrupted }));
     }
 
@@ -699,18 +832,12 @@ mod tests {
         let day = 86_400_i64;
         let store = state.usage.as_ref().expect("a usage store");
         let open = store
-            .begin(NewRecord {
-                request_id: "open-1".into(),
-                round: ROUND,
-                route: UsageRoute::Local,
-                requested_model: "m".into(),
-                started_at: now - 10,
-            })
+            .begin(NewRecord { request_id: "open-1".into(), round: 0, route: UsageRoute::Local, requested_model: "m".into(), started_at: now - 10 })
             .unwrap();
         let old = store
             .begin(NewRecord {
                 request_id: "old-1".into(),
-                round: ROUND,
+                round: 0,
                 route: UsageRoute::Local,
                 requested_model: "m".into(),
                 started_at: now - 401 * day,
@@ -720,7 +847,7 @@ mod tests {
 
         state.startup_maintenance(now);
 
-        let records = state.usage.as_ref().unwrap().recent(10, None).unwrap();
+        let records = state.usage.as_ref().unwrap().recent(10, None, None).unwrap();
         let kept = records.iter().find(|record| record.id == open).expect("the open record survives");
         assert_eq!(kept.request_state, RequestState::Abandoned);
         assert_eq!(kept.settlement, Settlement::NotApplicable);

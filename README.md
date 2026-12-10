@@ -5,8 +5,9 @@ remembers you. The app is built for Windows first, with Linux also supported.
 
 This version is the successor to the Linux-only Golden Retriever: his life simulation comes
 across unchanged. The app around it is new: a single [Tauri](https://tauri.app) process with
-a panel window, a transparent desktop overlay and a tray icon. It can also use AI models in
-three ways:
+a panel window, a transparent desktop overlay and a tray icon. The interface is
+[Nuxt](https://nuxt.com) 4 + Vue 3 with Tailwind CSS, generated statically into two documents
+(panel and overlay); no Node server runs in the app. It can also use AI models in three ways:
 
 | Way | Cost | Needs |
 | --- | --- | --- |
@@ -20,7 +21,9 @@ local models.
 ## Status
 
 This is an early foundation; the Golden Retriever status page in the superrepo says what works
-and what does not.
+and what does not. The front end is one Nuxt app statically generated into `app/dist` as the
+panel and overlay documents; on Linux its type check, its 37 app tests and the static build
+pass. Windows is the required platform and remains unverified.
 
 - **Works:** his life (simulation, persistence, backups), the panel (care, local and remote
   model test, account view, settings), the placeholder overlay, the tray, and the local
@@ -32,8 +35,10 @@ and what does not.
 ## Repository layout
 
 ```text
-app/                 the Tauri app: web front end (React + TypeScript) and Rust shell
-  src/               panel, overlay, typed command wrappers, English and Persian words
+app/                 the Tauri app: Nuxt + Tailwind front end and Rust shell
+  app/               the Nuxt source: pages, layouts, components, typed command wrappers,
+                     English and Persian words
+  dist/              the generated static document Tauri embeds (git-ignored)
   src-tauri/         the process: life loop, commands, tray, overlay placement
 crates/
   buddy-core/        his life: simulation, needs, mood, memory, store (no I/O but SQLite)

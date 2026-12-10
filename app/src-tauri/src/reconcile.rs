@@ -229,7 +229,15 @@ mod tests {
     }
 
     fn load(state: &AppState, id: &str) -> buddy_usage::UsageRecord {
-        state.usage.as_ref().unwrap().recent(1_000, None).unwrap().into_iter().find(|record| record.id == id).expect("the record is in the store")
+        state
+            .usage
+            .as_ref()
+            .unwrap()
+            .recent(1_000, None, None)
+            .unwrap()
+            .into_iter()
+            .find(|record| record.id == id)
+            .expect("the record is in the store")
     }
 
     fn generation_body(id: &str) -> String {
@@ -439,7 +447,7 @@ mod tests {
         let requests = stub.requests();
         assert_eq!(requests.len(), 10, "at most ten lookups per tick");
         assert!(requests.iter().all(|request| request.path.starts_with("/generation?id=")), "only generation lookups: {requests:?}");
-        let records = state.usage.as_ref().unwrap().recent(100, None).unwrap();
+        let records = state.usage.as_ref().unwrap().recent(100, None, None).unwrap();
         let checked = records.iter().filter(|record| record.checks == 1).count();
         let untouched = records.iter().filter(|record| record.checks == 0).count();
         assert_eq!((checked, untouched), (10, 5), "ten checked this tick, five wait for the next");

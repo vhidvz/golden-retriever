@@ -15,6 +15,7 @@ mod overlay;
 mod paths;
 mod reconcile;
 mod settings;
+mod tools;
 mod tray;
 
 use buddy_account::AccountSession;
@@ -223,6 +224,7 @@ pub fn run() {
             models::ai_refresh,
             models::ai_chat,
             models::ai_cancel,
+            models::usage_recent,
             account::account_overview,
             account::account_refresh,
             account::purchase_plan,

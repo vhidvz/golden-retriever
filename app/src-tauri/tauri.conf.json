@@ -5,8 +5,8 @@
   "identifier": "io.github.vhidvz.golden-retriever",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
+    "devUrl": "http://localhost:3000",
+    "beforeBuildCommand": "pnpm generate",
     "frontendDist": "../dist"
   },
   "app": {
@@ -26,7 +26,7 @@
       {
         "label": "overlay",
         "title": "Golden Retriever",
-        "url": "overlay.html",
+        "url": "overlay",
         "width": 800,
         "height": 500,
         "transparent": true,

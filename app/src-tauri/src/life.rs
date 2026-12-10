@@ -25,8 +25,9 @@ pub fn now() -> f64 {
 }
 
 /// The local hour, with `BUDDY_HOUR` pinning it for tests (a sleeping dog answers
-/// differently, so a test that passes at noon must not fail at night).
-fn local_hour() -> f64 {
+/// differently, so a test that passes at noon must not fail at night). The `buddy_state`
+/// tool reports the same clock the simulation follows.
+pub(crate) fn local_hour() -> f64 {
     use chrono::Timelike;
     if let Some(hour) = std::env::var("BUDDY_HOUR").ok().and_then(|h| h.parse::<f64>().ok()) {
         return hour.rem_euclid(24.0);

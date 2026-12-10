@@ -409,11 +409,13 @@ pub struct LocalDriver<'r> {
     next_call: u32,
     /// The model's capabilities, fetched once per driver; `None` until tools are first offered.
     capabilities: Option<Vec<String>>,
+    /// Whether the current or last round's request was answered (the runtime accepted it).
+    accepted: bool,
 }
 
 impl<'r> LocalDriver<'r> {
     pub fn new(runtime: &'r LocalRuntime, model: String) -> Self {
-        LocalDriver { runtime, model, next_call: 0, capabilities: None }
+        LocalDriver { runtime, model, next_call: 0, capabilities: None, accepted: false }
     }
 
     /// Whether the model may use tools. The answer is fetched once per driver; a failed or
@@ -435,10 +437,12 @@ impl RoundDriver for LocalDriver<'_> {
         on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
     ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>> {
         Box::pin(async move {
+            // Every round starts unaccepted; only an answer from the runtime sets it.
+            self.accepted = false;
             // The native protocol has no `tool_choice`: `None` is expressed by sending no
             // tools at all. Tools are offered only to a model whose capabilities name them.
-            let offered = !req.tools.is_empty() && !matches!(req.choice, ToolChoice::None);
-            let tools = if offered && self.tools_allowed().await {
+            let wants_tools = !req.tools.is_empty() && !matches!(req.choice, ToolChoice::None);
+            let tools = if wants_tools && self.tools_allowed().await {
                 Some(
                     req.tools
                         .iter()
@@ -457,13 +461,21 @@ impl RoundDriver for LocalDriver<'_> {
             } else {
                 None
             };
+            // Only trust tool calls back when tools actually went out. A runtime can emit a
+            // structured call unprompted; before T1.7 a plain local chat ignored such a line,
+            // and a malformed one must not fail an answer that offered no tools.
+            let offered = tools.is_some();
             let body = self.runtime.chat_body(&self.model, to_local_messages(req.messages), tools);
             let resp = self.runtime.send_chat(&self.model, &body).await?;
+            self.accepted = true;
             let mut round_result = self
                 .runtime
-                .read_stream(resp, true, |text| on_event(ModelEvent::Delta { text: text.to_owned() }))
+                .read_stream(resp, offered, |text| on_event(ModelEvent::Delta { text: text.to_owned() }))
                 .await
                 .map_err(RoundError::Local)?;
+            if !offered {
+                round_result.tool_calls.clear();
+            }
 
             let mut tool_calls = Vec::with_capacity(round_result.tool_calls.len());
             for call in round_result.tool_calls.drain(..) {
@@ -490,6 +502,17 @@ impl RoundDriver for LocalDriver<'_> {
                 served_model: Some(self.model.clone()),
             })
         })
+    }
+
+    /// A local answer has no generation id; the served model is always the one asked.
+    fn last_identification(&self) -> (Option<String>, Option<String>) {
+        (None, Some(self.model.clone()))
+    }
+
+    /// The runtime answered the last round (it accepted the request), even if the stream was
+    /// later cut; a refused or unreachable runtime leaves it false.
+    fn last_accepted(&self) -> bool {
+        self.accepted
     }
 }
 

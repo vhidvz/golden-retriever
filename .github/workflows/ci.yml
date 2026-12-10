@@ -42,17 +42,20 @@ jobs:
           package_json_file: app/package.json
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 22
+          # Nuxt 4.7.1's engine floor; app/package.json requires it too.
+          node-version: 22.22.3
           cache: pnpm
           cache-dependency-path: app/pnpm-lock.yaml
 
+      # app/pnpm-workspace.yaml enables esbuild's install script (allowBuilds), which a
+      # frozen install needs. pnpm generate writes the static app/dist that Tauri embeds.
       - name: Front end
         working-directory: app
         run: |
           pnpm install --frozen-lockfile
           pnpm typecheck
           pnpm test
-          pnpm build
+          pnpm generate
 
       - name: No vendor names in the interface
         run: node scripts/check-ui-brands.mjs

@@ -43,17 +43,65 @@ async fn a_round_outcome_carries_the_generation_id_and_served_model() {
     .await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver { gateway: &gateway, model: "vendor/asked".into(), max_tokens: 64 };
+    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
     let messages = [user("hi")];
     let on_event = |_event: ModelEvent| {};
 
     let first = driver.round(RoundRequest { messages: &messages, tools: &[], choice: ToolChoice::None }, 0, &on_event).await.unwrap();
     assert_eq!(first.generation_id.as_deref(), Some("gen-header"), "the header id wins over the body id");
     assert_eq!(first.served_model.as_deref(), Some("vendor/served"), "the model that answered");
+    assert!(driver.last_accepted(), "a 2xx round was accepted");
+    assert_eq!(driver.last_identification(), (Some("gen-header".into()), Some("vendor/served".into())), "the driver keeps what the round identified");
 
     let second = driver.round(RoundRequest { messages: &messages, tools: &[], choice: ToolChoice::None }, 1, &on_event).await.unwrap();
     assert_eq!(second.generation_id.as_deref(), Some("gen-body-2"), "without the header, the first chunk's id is effective");
     assert_eq!(second.served_model.as_deref(), Some("vendor/other"));
+    assert!(driver.last_accepted());
+    assert_eq!(driver.last_identification(), (Some("gen-body-2".into()), Some("vendor/other".into())));
+}
+
+/// A round that fails after the gateway named it keeps the id: an app records a stopped or
+/// cut request with it, so the usage row stays pending for the cost check (D-017).
+#[tokio::test]
+async fn a_failed_round_keeps_the_identification_it_saw() {
+    let chunks = ["data: {\"id\":\"gen-body\",\"model\":\"vendor/served\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"];
+    let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks).header("X-Generation-Id", "gen-header").truncated()]).await;
+    let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
+    let gateway = ModelGateway::new(config).unwrap();
+    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
+    let messages = [user("hi")];
+    let on_event = |_event: ModelEvent| {};
+
+    let result = driver.round(RoundRequest { messages: &messages, tools: &[], choice: ToolChoice::None }, 0, &on_event).await;
+
+    assert!(result.is_err(), "the cut stream is an error");
+    assert!(driver.last_accepted(), "the gateway answered with a 2xx before the body was cut");
+    assert_eq!(
+        driver.last_identification(),
+        (Some("gen-header".into()), Some("vendor/served".into())),
+        "the header id and served model survive the failed round"
+    );
+}
+
+/// A new round starts unidentified: a round that never reaches the gateway must not be
+/// recorded with the previous round's generation id.
+#[tokio::test]
+async fn a_new_round_starts_unidentified() {
+    let chunks = ["data: {\"id\":\"gen-first\",\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n", "data: [DONE]\n\n"];
+    let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks), Reply::json(500, r#"{"error":{"code":500,"message":"boom"}}"#)]).await;
+    let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
+    let gateway = ModelGateway::new(config).unwrap();
+    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
+    let messages = [user("hi")];
+    let on_event = |_event: ModelEvent| {};
+
+    driver.round(RoundRequest { messages: &messages, tools: &[], choice: ToolChoice::None }, 0, &on_event).await.unwrap();
+    assert_eq!(driver.last_identification(), (Some("gen-first".into()), None));
+
+    let second = driver.round(RoundRequest { messages: &messages, tools: &[], choice: ToolChoice::None }, 1, &on_event).await;
+    assert!(second.is_err(), "the gateway refused the second request");
+    assert_eq!(driver.last_identification(), (None, None), "no inherited id from the first round");
+    assert!(!driver.last_accepted(), "a refused request was not accepted");
 }
 
 #[tokio::test]
@@ -76,7 +124,7 @@ async fn a_remote_turn_sends_tools_the_assistant_message_and_the_tool_result() {
     let stub = Stub::start(vec![Reply::stream("text/event-stream", &first), Reply::stream("text/event-stream", &second)]).await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver { gateway: &gateway, model: "vendor/model".into(), max_tokens: 256 };
+    let mut driver = GatewayDriver::new(&gateway, "vendor/model".into(), 256);
     let registry = ToolRegistry::new(vec![Arc::new(StateTool) as Arc<dyn ToolHandler>]);
 
     let events = Arc::new(Mutex::new(Vec::new()));

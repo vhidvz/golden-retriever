@@ -1,3 +1,10 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { LifeStatus, StateMsg } from "~/lib/api";
+import { easeX, groundY, targetX } from "~/lib/frame";
+
 // The overlay renderer: a transparent, click-through strip along the bottom of the screen.
 //
 // PLACEHOLDER BODY. This draws a simple silhouette from the renderer contract (`StateMsg`)
@@ -5,28 +12,29 @@
 // previous project's skinned model and baked coat sprites) needs the renderer spike recorded
 // in the superrepo's docs/golden-retriever/decisions.md (D-011) before it is ported.
 
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import type { LifeStatus, StateMsg } from "../lib/api";
+const stage = ref<HTMLCanvasElement | null>(null);
 
-const canvas = document.getElementById("stage") as HTMLCanvasElement;
-const ctx = canvas.getContext("2d");
-
+let ctx: CanvasRenderingContext2D | null = null;
 let state: StateMsg | null = null;
 let shownX = -1;
-let lastFrame = performance.now();
+let lastFrame = 0;
+let frame = 0;
+let disposed = false;
+let stopListening: (() => void) | null = null;
 
-function resize() {
+function resize(): void {
+  const canvas = stage.value;
+  if (!canvas) return;
   const ratio = window.devicePixelRatio || 1;
   canvas.width = Math.round(window.innerWidth * ratio);
   canvas.height = Math.round(window.innerHeight * ratio);
   ctx?.setTransform(ratio, 0, 0, ratio, 0, 0);
 }
 
-function draw(now: number) {
+function draw(now: number): void {
   const dt = Math.min(0.1, (now - lastFrame) / 1000);
   lastFrame = now;
-  requestAnimationFrame(draw);
+  frame = requestAnimationFrame(draw);
   if (!ctx) return;
   const w = window.innerWidth;
   const h = window.innerHeight;
@@ -35,11 +43,10 @@ function draw(now: number) {
 
   const height = Math.max(24, state.size_px * state.scale);
   const length = height * 1.35;
-  const margin = length * 0.6;
-  const targetX = margin + state.x_frac * Math.max(1, w - 2 * margin);
+  const target = targetX(state, w);
   // Ease towards the reported position so 4 Hz updates still read as walking.
-  shownX = shownX < 0 ? targetX : shownX + (targetX - shownX) * Math.min(1, dt * 6);
-  const ground = h - 4;
+  shownX = shownX < 0 ? target : easeX(shownX, target, dt);
+  const ground = groundY(h);
   const lying = ["lie", "sleep", "roll"].includes(state.activity);
   const sitting = state.activity === "sit";
   const moving = Math.abs(state.speed_px) > 1;
@@ -117,19 +124,47 @@ function draw(now: number) {
   ctx.restore();
 }
 
-async function start() {
-  resize();
-  window.addEventListener("resize", resize);
+async function initialize(): Promise<void> {
   try {
     const status = await invoke<LifeStatus>("life_status");
     state = status.state;
   } catch {
     // The core will push a state shortly; until then nothing is drawn.
   }
-  await listen<StateMsg>("buddy-state", (event) => {
-    state = event.payload;
-  });
-  requestAnimationFrame(draw);
+  if (disposed) return;
+  let stop: (() => void) | null = null;
+  try {
+    stop = await listen<StateMsg>("buddy-state", (event) => {
+      state = event.payload;
+    });
+  } catch {
+    return;
+  }
+  if (disposed) {
+    stop();
+    return;
+  }
+  stopListening = stop;
+  frame = requestAnimationFrame(draw);
 }
 
-void start();
+onMounted(() => {
+  ctx = stage.value?.getContext("2d") ?? null;
+  lastFrame = performance.now();
+  resize();
+  window.addEventListener("resize", resize);
+  void initialize();
+});
+
+onUnmounted(() => {
+  disposed = true;
+  stopListening?.();
+  stopListening = null;
+  window.removeEventListener("resize", resize);
+  if (frame !== 0) cancelAnimationFrame(frame);
+});
+</script>
+
+<template>
+  <canvas ref="stage" class="overlay-canvas" />
+</template>

@@ -384,17 +384,18 @@ impl UsageStore {
         Ok(())
     }
 
-    /// The most recent records, newest first, optionally starting below a `started_at` cursor.
-    pub fn recent(&self, limit: usize, before_started_at: Option<i64>) -> Result<Vec<UsageRecord>, UsageError> {
+    /// The most recent records, newest first, optionally starting below a `(started_at, id)`
+    /// cursor. The id breaks ties: rounds that share a second are never skipped.
+    pub fn recent(&self, limit: usize, before_started_at: Option<i64>, before_id: Option<&str>) -> Result<Vec<UsageRecord>, UsageError> {
         let conn = self.conn()?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = conn.prepare(&format!(
             "SELECT {COLUMNS} FROM usage_record
-             WHERE (?1 IS NULL OR started_at < ?1)
+             WHERE (?1 IS NULL OR started_at < ?1 OR (started_at = ?1 AND id < ?2))
              ORDER BY started_at DESC, id DESC
-             LIMIT ?2"
+             LIMIT ?3"
         ))?;
-        let mut rows = stmt.query(params![before_started_at, limit])?;
+        let mut rows = stmt.query(params![before_started_at, before_id, limit])?;
         let mut recent = Vec::new();
         while let Some(row) = rows.next()? {
             recent.push(read_record(row)?);
@@ -649,7 +650,7 @@ mod tests {
 
     /// Reads the record by id through the public surface.
     fn load(store: &UsageStore, id: &str) -> UsageRecord {
-        store.recent(100, None).unwrap().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("record {id} is missing"))
+        store.recent(100, None, None).unwrap().into_iter().find(|r| r.id == id).unwrap_or_else(|| panic!("record {id} is missing"))
     }
 
     #[test]
@@ -1046,17 +1047,45 @@ mod tests {
 
         assert_eq!(store.prune(now).unwrap(), 2);
         assert_eq!(load(&store, &open_old).request_state, RequestState::Open, "an open record survives any age");
-        let left: Vec<String> = store.recent(10, None).unwrap().into_iter().map(|r| r.request_id).collect();
+        let left: Vec<String> = store.recent(10, None, None).unwrap().into_iter().map(|r| r.request_id).collect();
         assert_eq!(left.len(), 3);
         assert!(left.contains(&"pending-old".to_owned()));
         assert!(left.contains(&"open-old".to_owned()));
         assert!(left.contains(&"recent".to_owned()));
 
-        let newest = store.recent(1, None).unwrap();
+        let newest = store.recent(1, None, None).unwrap();
         assert_eq!(newest[0].request_id, "recent", "recent is newest first");
-        let older = store.recent(10, Some(now - 10)).unwrap();
+        let older = store.recent(10, Some(now - 10), None).unwrap();
         assert!(older.iter().all(|r| r.request_id != "recent"), "the cursor reads older records");
         assert_eq!(older.len(), 2, "the two old survivors are behind the cursor");
+    }
+
+    /// A cursor over rounds that share a second resolves the tie by id, so paging never
+    /// silently skips a record (T1.8; the T1.3 ledger parked this).
+    #[test]
+    fn a_cursor_over_the_same_second_returns_ties_without_skipping() {
+        let store = UsageStore::open_in_memory().unwrap();
+        let when = 2_000_000_000_i64;
+        let tied: Vec<String> = (0..3).map(|index| begin(&store, &format!("tie-{index}"), UsageRoute::Local, when)).collect();
+        let older = begin(&store, "older", UsageRoute::Local, when - 1);
+        let all: Vec<String> = store.recent(10, None, None).unwrap().into_iter().map(|record| record.id).collect();
+
+        let first = store.recent(2, None, None).unwrap();
+        assert_eq!(first.len(), 2, "the first page holds two of the three tied records");
+        assert!(first.iter().all(|record| record.started_at == when), "both are from the tied second");
+        let last = first.last().expect("a last record on the page");
+
+        let second = store.recent(10, Some(last.started_at), Some(&last.id)).unwrap();
+        assert_eq!(second.iter().filter(|record| record.started_at == when).count(), 1, "the remaining tie is on the next page");
+        assert!(second.iter().any(|record| record.id == older), "and the older record follows it");
+
+        let mut seen: Vec<String> = first.iter().map(|record| record.id.clone()).collect();
+        seen.extend(second.iter().map(|record| record.id.clone()));
+        seen.sort_unstable();
+        let mut expected = all;
+        expected.sort_unstable();
+        assert_eq!(seen, expected, "every record appears once; none is skipped");
+        assert_eq!(tied.len(), 3);
     }
 
     #[test]

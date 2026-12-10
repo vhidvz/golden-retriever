@@ -13,6 +13,7 @@
     "allow-ai-refresh",
     "allow-ai-chat",
     "allow-ai-cancel",
+    "allow-usage-recent",
     "allow-account-overview",
     "allow-account-refresh",
     "allow-purchase-plan",

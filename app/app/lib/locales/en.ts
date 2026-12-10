@@ -77,6 +77,28 @@ export const en = {
     usage: "{prompt} + {completion} tokens",
     cost: "cost {amount}",
     costUnknown: "cost not reported yet",
+    toolUsed: "He checked how he is doing",
+  },
+  usage: {
+    title: "Recent use",
+    empty: "No model use recorded yet.",
+    requestStates: {
+      open: "in progress",
+      completed: "completed",
+      stopped: "stopped",
+      interrupted: "cut off",
+      failed: "failed",
+      abandoned: "not finished",
+    },
+    settlement: {
+      not_applicable: "not charged",
+      local: "free (local)",
+      pending: "cost pending",
+      reported: "cost confirmed",
+      reconciled: "cost confirmed",
+      unavailable: "cost unknown",
+    },
+    tokensUnknown: "no token counts reported",
   },
   routes: {
     ready: "Ready",

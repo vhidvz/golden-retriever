@@ -10,6 +10,7 @@ const COMMANDS: &[&str] = &[
     "ai_refresh",
     "ai_chat",
     "ai_cancel",
+    "usage_recent",
     "account_overview",
     "account_refresh",
     "purchase_plan",
