@@ -1,0 +1,23 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "panel",
+  "description": "The panel window: the app's own commands, and nothing from the system.",
+  "windows": ["panel"],
+  "permissions": [
+    "allow-life-status",
+    "allow-life-action",
+    "allow-life-rename",
+    "allow-setup-info",
+    "allow-set-language",
+    "allow-ai-overview",
+    "allow-ai-refresh",
+    "allow-ai-chat",
+    "allow-ai-cancel",
+    "allow-account-overview",
+    "allow-account-refresh",
+    "allow-purchase-plan",
+    "allow-purchase-top-up",
+    "allow-purchase-poll",
+    "allow-purchase-resume"
+  ]
+}

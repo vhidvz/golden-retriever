@@ -1,0 +1,184 @@
+// Typed wrappers around the app's commands. The shapes mirror the Rust serde output in
+// src-tauri/src; a change on one side is a change on both.
+
+import { Channel, invoke } from "@tauri-apps/api/core";
+
+export type Activity = string;
+
+export interface StateMsg {
+  name: string;
+  activity: Activity;
+  variant: number;
+  intensity: number;
+  x_frac: number;
+  speed_px: number;
+  facing: number;
+  hidden: boolean;
+  privacy: boolean;
+  quiet: boolean;
+  growth: number;
+  scale: number;
+  stage: string;
+  age_days: number;
+  size_px: number;
+  valence: number;
+  arousal: number;
+  sleepiness: number;
+  ducked: boolean;
+  user_here: boolean;
+  food_out: boolean;
+  water_out: boolean;
+}
+
+export interface Needs {
+  fatigue: number;
+  hunger: number;
+  thirst: number;
+  boredom: number;
+  social: number;
+  itch: number;
+  stiffness: number;
+}
+
+export interface LifeStatus {
+  state: StateMsg;
+  needs: Needs;
+  asleep_by_user: boolean;
+  data_dir: string;
+}
+
+export type LifeAction =
+  | "pet" | "praise" | "feed" | "water" | "play" | "sleep" | "wake" | "show" | "hide"
+  | "quiet_on" | "quiet_off" | "privacy_on" | "privacy_off";
+
+export type Setup = { state: "not_configured" } | { state: "invalid"; reason: string } | { state: "configured" };
+export type GatewayState = "not_configured" | "invalid" | "configured" | "reachable" | "unreachable";
+export type Blocker =
+  | "local_runtime_not_running" | "gateway_not_configured" | "gateway_invalid" | "gateway_unreachable"
+  | "not_signed_in" | "time_pass_required" | "credits_required";
+export type Availability = { state: "ready" } | { state: "blocked"; blocker: Blocker };
+export type Route = "local" | "time_pass" | "metered";
+
+export interface LocalModel {
+  name: string;
+  size_bytes: number | null;
+  family: string | null;
+  parameter_size: string | null;
+  quantization: string | null;
+  remote: boolean;
+}
+
+export interface RemoteModel {
+  id: string;
+  name: string;
+  access: "time_pass" | "metered" | "unknown";
+  context_length: number | null;
+  prompt_per_million: number | null;
+  completion_per_million: number | null;
+}
+
+export interface AiOverview {
+  local: { url: string; running: boolean | null; version: string | null; models: LocalModel[] };
+  gateway: { setup: Setup; state: GatewayState; models: RemoteModel[] };
+  signed_in: boolean;
+  routes: Record<Route, Availability>;
+}
+
+export type FailureCode =
+  | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
+  | "not_signed_in" | "unauthorized" | "time_pass_required" | "credits_required" | "refused" | "rate_limited"
+  | "unavailable" | "timeout" | "interrupted" | "cancelled" | "internal";
+
+export type ModelEvent =
+  | { type: "started"; route: Route; model: string }
+  | { type: "delta"; text: string }
+  | { type: "usage"; prompt_tokens: number; completion_tokens: number; cost_micro_usd: number | null }
+  | { type: "finished"; reason: string }
+  | { type: "failed"; code: FailureCode };
+
+export type TimePassView =
+  | { state: "unknown" }
+  | { state: "inactive"; expired_at: number | null }
+  | { state: "active"; expires_at: number };
+export type CreditView = { state: "unknown" } | { state: "balance"; remaining: number };
+
+export interface EntitlementsView {
+  time_pass: TimePassView;
+  pass_seconds_left: number | null;
+  credits: CreditView;
+  /** Seconds since the server reported these values; null if never. */
+  age_secs: number | null;
+}
+
+export interface Plan {
+  key: string;
+  months: number;
+  price_cents: number;
+  offered: boolean;
+}
+
+export type Purchase = { kind: "time_pass"; plan: string } | { kind: "top_up"; amount_cents: number };
+export type AttemptState =
+  | { state: "creating" }
+  | { state: "awaiting_payment"; session_id: string; checkout_url: string; expires_at: number | null }
+  | { state: "confirmed"; session_id: string }
+  | { state: "expired"; session_id: string }
+  | { state: "refused"; reason: string };
+export type Attempt = { id: string; purchase: Purchase; created_at: number } & AttemptState;
+
+export interface AccountOverview {
+  signed_in: boolean;
+  account_id: string | null;
+  payments: Setup;
+  plans: Plan[];
+  top_up: { min_cents: number; max_cents: number; offered: boolean };
+  entitlements: EntitlementsView;
+  attempts: Attempt[];
+}
+
+export interface SetupInfo {
+  settings_file: string;
+  settings_file_exists: boolean;
+  model_gateway: Setup;
+  payment_gateway: Setup;
+  language: Language;
+}
+
+export type Language = "en" | "fa";
+
+/** Errors from commands arrive as `{ code }`; the interface words them. */
+export interface CommandError {
+  code: string;
+}
+
+export function errorCode(e: unknown): string {
+  if (e && typeof e === "object" && "code" in e && typeof (e as CommandError).code === "string") {
+    return (e as CommandError).code;
+  }
+  return "internal";
+}
+
+export const api = {
+  lifeStatus: () => invoke<LifeStatus>("life_status"),
+  lifeAction: (action: LifeAction) => invoke<LifeStatus>("life_action", { action }),
+  rename: (name: string) => invoke<LifeStatus>("life_rename", { name }),
+
+  aiOverview: () => invoke<AiOverview>("ai_overview"),
+  aiRefresh: () => invoke<AiOverview>("ai_refresh"),
+  aiChat: (target: { route: "local" | "remote"; model: string }, prompt: string, onEvent: (e: ModelEvent) => void) => {
+    const channel = new Channel<ModelEvent>();
+    channel.onmessage = onEvent;
+    return invoke<string>("ai_chat", { route: target.route, model: target.model, prompt, onEvent: channel });
+  },
+  aiCancel: (requestId: string) => invoke<void>("ai_cancel", { requestId }),
+
+  accountOverview: () => invoke<AccountOverview>("account_overview"),
+  accountRefresh: () => invoke<AccountOverview>("account_refresh"),
+  buyPlan: (plan: string) => invoke<Attempt>("purchase_plan", { plan }),
+  topUp: (amount: string) => invoke<Attempt>("purchase_top_up", { amount }),
+  pollPurchase: (attemptId: string) => invoke<Attempt>("purchase_poll", { attemptId }),
+  resumePurchase: (attemptId: string) => invoke<Attempt>("purchase_resume", { attemptId }),
+
+  setupInfo: () => invoke<SetupInfo>("setup_info"),
+  setLanguage: (language: Language) => invoke<void>("set_language", { language }),
+};

@@ -1,0 +1,319 @@
+//! Hosts the simulation: the previous project's daemon loop, inside the app process.
+//!
+//! The loop ticks every 50 ms while he moves and 250 ms at rest, saves every 30 s, and
+//! pushes `StateMsg` to the overlay when it changes. The panel and the overlay are clients:
+//! either can close or crash without interrupting his life. He keeps living with no model
+//! and no network.
+
+use crate::error::CmdError;
+use crate::log::{info, warning};
+use anyhow::Result;
+use buddy_core::{Body, Command, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Store};
+use serde::Serialize;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter};
+
+const TICK_MOVING: Duration = Duration::from_millis(50);
+const TICK_RESTING: Duration = Duration::from_millis(250);
+const SAVE_EVERY: Duration = Duration::from_secs(30);
+
+pub fn now() -> f64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// The local hour, with `BUDDY_HOUR` pinning it for tests (a sleeping dog answers
+/// differently, so a test that passes at noon must not fail at night).
+fn local_hour() -> f64 {
+    use chrono::Timelike;
+    if let Some(hour) = std::env::var("BUDDY_HOUR").ok().and_then(|h| h.parse::<f64>().ok()) {
+        return hour.rem_euclid(24.0);
+    }
+    let t = chrono::Local::now();
+    f64::from(t.hour()) + f64::from(t.minute()) / 60.0
+}
+
+struct Inner {
+    store: Store,
+    sim: Sim,
+    started: f64,
+    last_state: Option<StateMsg>,
+    last_push: Instant,
+    last_save: Instant,
+}
+
+pub struct Life {
+    inner: Mutex<Inner>,
+    stop: AtomicBool,
+    pub data_dir: String,
+}
+
+#[derive(Serialize)]
+pub struct LifeStatus {
+    pub state: StateMsg,
+    pub needs: buddy_core::needs::Needs,
+    pub asleep_by_user: bool,
+    pub data_dir: String,
+}
+
+/// A one-off for the renderer (a sound, a look), emitted as `buddy-event`.
+#[derive(Clone, Serialize)]
+struct RendererEvent {
+    name: &'static str,
+    args: serde_json::Value,
+}
+
+impl Life {
+    pub fn open(db: &std::path::Path, data_dir: String) -> Result<Life> {
+        let store = Store::open(db)?;
+        let start = now();
+        let (identity, newborn) = match store.load::<Identity>("identity")? {
+            Some(identity) => (identity, false),
+            None => (Identity { name: "Buddy".into(), born_at: start as i64 }, true),
+        };
+        let mut life: LifeRecord = store.load("life")?.unwrap_or_default();
+        let settings: Settings = store.load("settings")?.unwrap_or_default();
+        let body: Body = store.load("body")?.unwrap_or_default();
+        let mind: Mind = store.load("mind")?.unwrap_or_default();
+        let remembered = store.recent_behaviour(400)?;
+        if newborn {
+            store.journal(start as i64, "born", &json!({ "name": identity.name }))?;
+        }
+        if let Some(note) = &store.recovery_note {
+            warning!("database recovered: {note}");
+            store.journal(start as i64, "recovered", &json!({ "note": note }))?;
+        }
+        let away_secs = if life.last_seen > 0 { start as i64 - life.last_seen } else { 0 };
+        life.sessions += 1;
+        store.journal(start as i64, "session_start", &json!({ "away_secs": away_secs, "session": life.sessions }))?;
+        let seed = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |d| d.as_nanos() as u64);
+        let mut sim = Sim::new(identity, life, settings, body, mind, seed);
+        sim.remember(remembered.iter().map(|r| (r.ts + r.secs, r.activity, r.variant)));
+        sim.returned_after(away_secs as f64);
+        let inner = Inner { store, sim, started: start, last_state: None, last_push: Instant::now(), last_save: Instant::now() };
+        let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
+        life.persist()?;
+        info!("life opened (newborn: {newborn}, away {away_secs} s)");
+        Ok(life)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
+        // A panic while holding the lock must not take his life with it.
+        self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub fn persist(&self) -> Result<()> {
+        let inner = self.lock();
+        persist(&inner, now())
+    }
+
+    pub fn status(&self) -> LifeStatus {
+        let inner = self.lock();
+        LifeStatus {
+            state: inner.sim.snapshot(now()),
+            needs: inner.sim.needs.clone(),
+            asleep_by_user: inner.sim.settings.asleep_by_user,
+            data_dir: self.data_dir.clone(),
+        }
+    }
+
+    /// Applies a command from the panel or tray, journals what it produced, and returns the
+    /// new status.
+    pub fn apply(&self, app: &AppHandle, command: Command) -> LifeStatus {
+        let events = {
+            let mut inner = self.lock();
+            let at = now();
+            let outputs = inner.sim.apply(command, at);
+            absorb(&mut inner, outputs, at)
+        };
+        emit_all(app, events);
+        self.status()
+    }
+
+    pub fn set_walk_width(&self, walk_px: f64) {
+        let mut inner = self.lock();
+        let at = now();
+        let outputs = inner.sim.apply(Command::SetScreen { walk_px }, at);
+        let _ = absorb(&mut inner, outputs, at);
+    }
+
+    /// Records something that happened outside the simulation (for example, a model's use).
+    pub fn journal(&self, kind: &str, data: &serde_json::Value) {
+        if let Err(e) = self.lock().store.journal(now() as i64, kind, data) {
+            warning!("could not journal {kind}: {e:#}");
+        }
+    }
+
+    pub fn language(&self) -> Option<String> {
+        self.lock().store.load::<String>("ui_language").ok().flatten()
+    }
+
+    pub fn set_language(&self, language: &str) -> Result<()> {
+        self.lock().store.save("ui_language", &language, now() as i64)
+    }
+
+    /// Runs the loop on its own thread until [`Life::shut_down`].
+    pub fn spawn(self: &Arc<Self>, app: AppHandle) {
+        let life = Arc::clone(self);
+        std::thread::Builder::new()
+            .name("life".into())
+            .spawn(move || {
+                while !life.stop.load(Ordering::Relaxed) {
+                    let (state, events, moving) = life.tick();
+                    emit_all(&app, events);
+                    if let Some(state) = state {
+                        let _ = app.emit("buddy-state", state);
+                    }
+                    std::thread::sleep(if moving { TICK_MOVING } else { TICK_RESTING });
+                }
+            })
+            .expect("spawning the life thread");
+    }
+
+    fn tick(&self) -> (Option<StateMsg>, Vec<RendererEvent>, bool) {
+        let mut inner = self.lock();
+        let at = now();
+        let outputs = inner.sim.tick(at, local_hour());
+        let events = absorb(&mut inner, outputs, at);
+        let moving = inner.sim.is_moving();
+        let state = inner.sim.snapshot(at);
+        let push = inner.last_state.as_ref() != Some(&state) && (moving || inner.last_push.elapsed() >= TICK_RESTING);
+        let pushed = if push {
+            inner.last_state = Some(state.clone());
+            inner.last_push = Instant::now();
+            Some(state)
+        } else {
+            None
+        };
+        if inner.last_save.elapsed() >= SAVE_EVERY {
+            if let Err(e) = persist(&inner, at) {
+                warning!("save failed: {e:#}");
+            }
+            inner.last_save = Instant::now();
+        }
+        (pushed, events, moving)
+    }
+
+    /// Stops the loop and saves for the last time. Safe to call more than once.
+    pub fn shut_down(&self) {
+        if self.stop.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let inner = self.lock();
+        let end = now();
+        let _ = inner.store.journal(end as i64, "session_end", &json!({ "secs": end - inner.started }));
+        if let Err(e) = persist(&inner, end) {
+            warning!("final save failed: {e:#}");
+        }
+        info!("life saved and stopped");
+    }
+}
+
+fn persist(inner: &Inner, at: f64) -> Result<()> {
+    let t = at as i64;
+    inner.store.save("identity", &inner.sim.identity, t)?;
+    inner.store.save("life", &inner.sim.life, t)?;
+    inner.store.save("settings", &inner.sim.settings, t)?;
+    inner.store.save("body", &inner.sim.body(), t)?;
+    inner.store.save("mind", &inner.sim.mind(), t)?;
+    inner.store.backup_daily(t)?;
+    Ok(())
+}
+
+fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent> {
+    let mut events = Vec::new();
+    for output in outputs {
+        let stored = match output {
+            Output::Journal(entry) => inner.store.journal(at as i64, entry.kind, &entry.data),
+            Output::Behaved(record) => inner.store.log_behaviour(&record),
+            Output::Remember(text) => inner.store.remember(at as i64, &text, buddy_core::language::language(&text), "told").map(|_| ()),
+            Output::Vocalize { kind, intensity } => {
+                events.push(RendererEvent { name: "vocalize", args: json!({ "kind": kind, "intensity": intensity }) });
+                Ok(())
+            }
+            Output::Look { at: target, secs } => {
+                events.push(RendererEvent { name: "look", args: json!({ "at": target, "secs": secs }) });
+                Ok(())
+            }
+            // Habit offers need the desktop senses, which are not ported yet (status.md).
+            Output::Offer { habit, app, .. } => inner.store.journal(at as i64, "offer_unavailable", &json!({ "habit": habit, "app": app })),
+        };
+        if let Err(e) = stored {
+            warning!("could not record an output: {e:#}");
+        }
+    }
+    events
+}
+
+fn emit_all(app: &AppHandle, events: Vec<RendererEvent>) {
+    for event in events {
+        let _ = app.emit("buddy-event", event);
+    }
+}
+
+/// The panel's named actions, mapped to simulation commands.
+pub fn command_for(action: &str) -> Result<Command, CmdError> {
+    Ok(match action {
+        "pet" => Command::Pet,
+        "praise" => Command::Praise,
+        "feed" => Command::Feed,
+        "water" => Command::Water,
+        "play" => Command::Play,
+        "sleep" => Command::Sleep,
+        "wake" => Command::Wake,
+        "show" => Command::Show,
+        "hide" => Command::Hide { minutes: None },
+        "quiet_on" => Command::Quiet(true),
+        "quiet_off" => Command::Quiet(false),
+        "privacy_on" => Command::Privacy(true),
+        "privacy_off" => Command::Privacy(false),
+        _ => return Err(CmdError::new("internal")),
+    })
+}
+
+/// A name he answers to: trimmed, 1–40 characters, no control characters.
+pub fn clean_name(name: &str) -> Result<String, CmdError> {
+    let name: String = name.trim().chars().filter(|c| !c.is_control()).collect();
+    let count = name.chars().count();
+    if count == 0 || count > 40 {
+        return Err(CmdError::new("bad_name"));
+    }
+    Ok(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_trimmed_and_bounded() {
+        assert_eq!(clean_name("  پشمک  ").unwrap(), "پشمک");
+        assert_eq!(clean_name("Rex\u{0007}").unwrap(), "Rex");
+        assert!(clean_name("   ").is_err());
+        assert!(clean_name(&"x".repeat(41)).is_err());
+        assert_eq!(clean_name(&"ی".repeat(40)).unwrap().chars().count(), 40, "counted in characters, not bytes");
+    }
+
+    #[test]
+    fn unknown_actions_are_refused() {
+        assert!(command_for("pet").is_ok());
+        assert!(command_for("delete_everything").is_err());
+    }
+
+    #[test]
+    fn a_new_life_is_born_persisted_and_reopened() {
+        let dir = std::env::temp_dir().join(format!("gr-life-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let first = Life::open(&db, dir.display().to_string()).unwrap();
+        let born = first.status().state.age_days;
+        first.shut_down();
+        drop(first);
+        let second = Life::open(&db, dir.display().to_string()).unwrap();
+        assert!(second.status().state.age_days >= born, "the same dog, not a new one");
+        second.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

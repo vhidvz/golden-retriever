@@ -1,0 +1,73 @@
+/* Forest and amber, the palette of the previous project's desktop identity. Logical
+   properties (inline-start/end) keep the layout correct in right-to-left Persian. */
+
+:root {
+  --forest: #1f3d2b;
+  --forest-2: #2c5440;
+  --amber: #e0a13a;
+  --amber-soft: #f6e3bf;
+  --ink: #1d1d1b;
+  --muted: #5d6360;
+  --paper: #fbf8f2;
+  --card: #ffffff;
+  --warn: #a4372a;
+  --ok: #2f7a4b;
+  color-scheme: light;
+  font-family: "Vazirmatn", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--ink);
+  background: var(--paper);
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+
+.shell { display: grid; grid-template-columns: 200px 1fr; min-height: 100vh; }
+.sidebar { background: var(--forest); color: #fff; padding: 20px 12px; display: flex; flex-direction: column; gap: 4px; }
+.brand { font-weight: 700; color: var(--amber); margin-block-end: 16px; padding-inline: 10px; }
+.nav { background: transparent; color: #fff; border: 0; text-align: start; padding: 8px 10px; border-radius: 6px; cursor: pointer; font: inherit; }
+.nav:hover { background: var(--forest-2); }
+.nav.active { background: var(--amber); color: var(--forest); font-weight: 600; }
+
+.content { padding: 24px 32px; max-width: 860px; }
+.page-head { margin-block-end: 16px; }
+.page-head h1 { margin: 0 0 4px; font-size: 1.5rem; color: var(--forest); }
+h2 { font-size: 1.1rem; margin: 0 0 8px; color: var(--forest); }
+h3 { font-size: 1rem; margin: 12px 0 6px; }
+
+.card { background: var(--card); border-radius: 10px; padding: 16px 18px; margin-block-end: 14px; box-shadow: 0 1px 3px rgb(0 0 0 / 0.08); }
+.muted { color: var(--muted); }
+.small { font-size: 0.85rem; }
+.warn { color: var(--warn); }
+.ok { color: var(--ok); }
+
+button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--forest-2); background: var(--forest-2); color: #fff; cursor: pointer; }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+button.active { background: var(--amber); border-color: var(--amber); color: var(--forest); }
+button.link { background: transparent; color: var(--forest-2); border: 0; text-decoration: underline; padding: 0 6px; }
+input, select, textarea { font: inherit; padding: 6px 8px; border: 1px solid #c9c4b8; border-radius: 6px; background: #fff; }
+textarea { width: 100%; margin-block: 8px; }
+select { min-width: 280px; }
+
+.actions { display: flex; flex-wrap: wrap; gap: 8px; margin-block: 8px; }
+.toggles { display: flex; gap: 18px; margin-block: 10px; }
+.toggles label { display: flex; align-items: center; gap: 6px; }
+.inline { display: flex; gap: 8px; align-items: center; margin-block: 8px; }
+
+.needs { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 8px 24px; }
+.needs li { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+.needs meter { inline-size: 110px; }
+.needs .meter { display: inline-flex; align-items: center; gap: 6px; }
+.needs .value { min-inline-size: 3.5ch; text-align: end; font-variant-numeric: tabular-nums; }
+
+.models, .attempts { list-style: none; padding: 0; margin: 8px 0 0; display: flex; flex-direction: column; gap: 6px; }
+.models li { display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+
+.plans { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; }
+.plan { border: 1px solid var(--amber-soft); border-radius: 8px; padding: 10px; display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.price { font-size: 1.2rem; font-weight: 700; color: var(--forest); }
+
+.answer { white-space: pre-wrap; background: var(--amber-soft); padding: 10px; border-radius: 6px; font-family: inherit; }
+.facts { display: grid; grid-template-columns: max-content 1fr; gap: 4px 16px; margin: 0 0 8px; }
+.facts dd { margin: 0; }
