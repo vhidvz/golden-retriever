@@ -1,0 +1,14 @@
+[package]
+name = "buddy-core"
+description = "Golden Retriever's brain: identity, needs, mood, behaviour, language and memory. No windows, no network, no models."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+# `bundled` compiles SQLite into the binary, so Windows needs no system sqlite3 library.
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
