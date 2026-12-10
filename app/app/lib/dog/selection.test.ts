@@ -51,4 +51,19 @@ describe("nextClip", () => {
       previousElapsed: 0.5, lookUntil: 11, lookGaze: "left" as const };
     expect(nextClip(input).clip).toBe("shake");
   });
+
+  it("keeps the resting variant the core names", () => {
+    expect(nextClip({ state: state({ activity: "lie", variant: 1 }), now: 5,
+      previous: "lie_chin", previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip)
+      .toBe("lie_side");
+    expect(nextClip({ state: state({ activity: "sleep", variant: 1 }), now: 5,
+      previous: "sleep_side", previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip)
+      .toBe("sleep_curl");
+  });
+
+  it("does not replace a moving clip with a look", () => {
+    expect(nextClip({ state: state({ activity: "walk", variant: 0, speed_px: 231 }), now: 10,
+      previous: "walk", previousElapsed: 1, lookUntil: 12, lookGaze: "left" }).clip)
+      .toBe("walk");
+  });
 });

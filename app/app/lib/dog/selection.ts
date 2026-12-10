@@ -40,13 +40,11 @@ export function paceClip(activity: string, variant: number): string {
   return "walk";
 }
 
-/** The resting clip each posture activity settles into (dog-motion.md 7.1). */
-const RESTING_CLIPS: Readonly<Record<string, string>> = {
-  stand: "stand_idle",
-  sit: "sit_idle",
-  lie: "lie_chin",
-  sleep: "sleep_side",
-};
+/** The activities that settle into a resting posture (dog-motion.md 7.1). */
+const RESTING_ACTIVITIES: ReadonlySet<string> = new Set(["stand", "sit", "lie", "sleep"]);
+
+/** Only the awake resting activities have look clips; an asleep dog does not look (5.3). */
+const LOOK_ACTIVITIES: ReadonlySet<string> = new Set(["stand", "sit", "lie"]);
 
 const POSTURES: readonly Posture[] = [
   "stand",
@@ -87,17 +85,13 @@ function spec(name: string) {
   return clip;
 }
 
-/** Only the resting postures have look clips; an asleep dog does not look (5.3). */
-function lookPosture(posture: Posture): Posture | null {
-  if (posture === "stand" || posture === "sit" || posture === "lie") return posture;
-  return null;
-}
-
 /** The clip the core's activity asks for, and the posture it is drawn in. */
 function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
-  const resting = RESTING_CLIPS[state.activity];
-  if (resting !== undefined) {
-    return { clip: resting, posture: spec(resting).posture };
+  // Resting activities honor the variant: lie 1 is the side lie, sleep 1 and 2 are the curl
+  // and the chin (dog-motion.md 7.1). The posture argument only picks a yawn's clip.
+  if (RESTING_ACTIVITIES.has(state.activity)) {
+    const clip = baseClip(state.activity, state.variant, restingPosture);
+    return { clip, posture: spec(clip).posture };
   }
   if (state.activity === "walk" || state.activity === "zoomies") {
     const clip = paceClip(state.activity, state.variant);
@@ -111,7 +105,8 @@ function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
 /**
  * The clip to show now, and the posture it is drawn in. Order: a one-shot clip is played to
  * its authored end; a drawn transition already under way is held to its end; a look wins
- * while its event lasts; a posture change plays its drawn transition first; then the target.
+ * while its event lasts and he rests; a posture change plays its drawn transition first;
+ * then the target.
  */
 export function nextClip(input: NextClipInput): ClipChoice {
   const { state, now, previous, previousElapsed, lookUntil, lookGaze } = input;
@@ -132,12 +127,12 @@ export function nextClip(input: NextClipInput): ClipChoice {
     }
   }
 
-  // A look wins over an idle or looping clip while its event lasts (5.3). The resting
-  // posture picks the look clip; a repeated look in the same direction returns the same
-  // name, so the engine keeps the clip's elapsed time instead of restarting the fade.
-  if (now < lookUntil) {
-    const posture = lookPosture(target.posture);
-    if (posture !== null) return { clip: lookClip(lookGaze, posture), posture };
+  // A look wins only while he rests: stand, sit and lie have look clips, and a moving or
+  // busy activity keeps its clip (5.3). The resting posture picks the look clip; a repeated
+  // look in the same direction returns the same name, so the engine keeps the clip's
+  // elapsed time instead of restarting the fade.
+  if (now < lookUntil && LOOK_ACTIVITIES.has(state.activity)) {
+    return { clip: lookClip(lookGaze, target.posture), posture: target.posture };
   }
 
   // A posture change plays its drawn transition first, then the target (7.4).
