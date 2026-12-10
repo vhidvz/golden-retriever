@@ -149,6 +149,24 @@ const NO_TOP_UP = {
 
 const INVALID_PAYMENTS = { ...SIGNED_IN, payments: { state: "invalid", reason: "prices_moved_to_gateway" } };
 
+/** A balance below zero, as a refund or a lost dispute can leave it (SC-13): a debt, not a zero. */
+const NEGATIVE_BALANCE = {
+  ...SIGNED_IN,
+  entitlements: { ...SIGNED_IN.entitlements, credits: { state: "balance", remaining: -2_500_000 } },
+};
+
+/** Exactly zero: metered is blocked, but there is no debt, so no hint. */
+const ZERO_BALANCE = {
+  ...SIGNED_IN,
+  entitlements: { ...SIGNED_IN.entitlements, credits: { state: "balance", remaining: 0 } },
+};
+
+/** Credit the app does not know: not a debt, and never read as one. */
+const UNKNOWN_CREDIT = {
+  ...SIGNED_IN,
+  entitlements: { ...SIGNED_IN.entitlements, credits: { state: "unknown" } },
+};
+
 /** An account whose freshness is unknown: only the activity can contribute an "as of" line. */
 const NO_AGE = {
   ...SIGNED_IN,
@@ -195,6 +213,21 @@ const ACTIVITY_PAGE_OLDER = {
       route: "time_pass",
       cause: null,
     },
+  ],
+  next_cursor: null,
+  age_secs: 0,
+};
+
+/**
+ * Reversal rows, signed as the server's ledger has them: a refund and a lost dispute debit
+ * the credit (negative), a won dispute restores it (positive) (SC-13, SC-14).
+ */
+const REVERSAL_PAGE = {
+  state: "known",
+  entries: [
+    { id: "act-refund", at: 1_799_000_000, kind: "refund", amount_micro_usd: -2_500_000, route: null, cause: "refund_7" },
+    { id: "act-dispute", at: 1_798_000_000, kind: "dispute_withdrawn", amount_micro_usd: -5_000_000, route: null, cause: null },
+    { id: "act-restored", at: 1_797_000_000, kind: "dispute_reinstated", amount_micro_usd: 5_000_000, route: null, cause: null },
   ],
   next_cursor: null,
   age_secs: 0,
@@ -307,6 +340,73 @@ describe("Account", () => {
     expect(buy[1]!.text()).toBe("Not offered");
 
     wrapper.unmount();
+  });
+
+  // SC-13/FR-PAY-7: a refund or dispute can leave the balance below zero. It reads with its
+  // minus (never clamped to zero), with the top-up hint beside it; a positive balance shows no
+  // hint. The hint asks for a top-up, never a pass: a pass buys no credit.
+  it("shows a negative balance with its minus and the top-up hint, and none when positive", async () => {
+    apiMock.accountOverview.mockImplementation(respond(NEGATIVE_BALANCE));
+    apiMock.accountRefresh.mockImplementation(respond(NEGATIVE_BALANCE));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    const balance = wrapper.findAll("p").find((p) => p.text().startsWith("Balance "))!;
+    expect(balance.text()).toBe(`Balance ${formatMicroUsd("en", -2_500_000)}`);
+    expect(balance.text()).toMatch(/-\$/);
+
+    const hint = wrapper.findAll("p").find((p) => p.text() === "Top up to use these models again")!;
+    expect(hint).toBeDefined();
+    // The hint sits with the credit card, where the balance is, not in the activity list.
+    expect(hint.element.closest("section.card")!.textContent).toContain("Credit");
+    expect(hint.element.closest(".activity-card")).toBeNull();
+    wrapper.unmount();
+
+    // Persian: the same minus and hint, with Persian digits and no Latin digits.
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    const persian = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    const faBalance = persian.findAll("p").find((p) => p.text().includes("موجودی"))!;
+    expect(faBalance.text()).toBe(`موجودی ${formatMicroUsd("fa", -2_500_000)}`);
+    expect(faBalance.text()).toMatch(/[−-]/);
+    expect(faBalance.text()).toMatch(/[۰-۹]/);
+    expect(faBalance.text()).not.toMatch(/\d/);
+    const faHint = persian.findAll("p").find((p) => p.text() === "برای استفادهٔ دوباره از این مدل‌ها، اعتبار خود را افزایش دهید")!;
+    expect(faHint).toBeDefined();
+    persian.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
+
+    // Only a debt shows the hint: a positive balance, exactly zero and an unknown balance all
+    // read without it. A `remaining <= 0` test or an unknown read as a debt fails here.
+    for (const [snapshot, line] of [
+      [SIGNED_IN, `Balance ${formatMicroUsd("en", 5_000_000)}`],
+      [ZERO_BALANCE, `Balance ${formatMicroUsd("en", 0)}`],
+      [UNKNOWN_CREDIT, "Balance unknown"],
+    ] as const) {
+      apiMock.accountOverview.mockImplementation(respond(snapshot));
+      apiMock.accountRefresh.mockImplementation(respond(snapshot));
+      const view = await mountSuspended(App, { route: "/account" });
+      await flushPromises();
+      expect(view.text()).toContain(line);
+      expect(view.text()).not.toContain("Top up to use these models again");
+      view.unmount();
+    }
   });
 
   it("shows the allowance as a share and its reset date, never the dollar figures", async () => {
@@ -597,6 +697,70 @@ describe("Account", () => {
     expect(amount.text()).toMatch(/[−-]/);
     expect(amount.text()).toMatch(/[۰-۹]/);
     expect(amount.text()).not.toMatch(/\d/);
+    persian.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
+  });
+
+  // T2.3 covered usage days and top-ups; a reversal row (SC-13, SC-14) renders with its kind
+  // in words and the server's sign: the refund and the lost dispute debit, the won dispute
+  // restores. The same words and signs in Persian.
+  it("renders reversal rows with their kind words and signs", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
+    apiMock.accountActivity.mockImplementation(respond(REVERSAL_PAGE));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    const rows = wrapper.findAll(".activity li");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.text()).toContain("Refund");
+    expect(rows[0]!.find(".amount").text()).toBe(formatMicroUsd("en", -2_500_000));
+    expect(rows[0]!.find(".amount").text()).toMatch(/^-/);
+    expect(rows[1]!.text()).toContain("Dispute withdrawal");
+    expect(rows[1]!.find(".amount").text()).toBe(formatMicroUsd("en", -5_000_000));
+    expect(rows[1]!.find(".amount").text()).toMatch(/^-/);
+    expect(rows[2]!.text()).toContain("Dispute reinstated");
+    expect(rows[2]!.find(".amount").text()).toBe(formatMicroUsd("en", 5_000_000));
+    wrapper.unmount();
+
+    // The language is shared state; switch it through the Settings page, as a person would.
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    const persian = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    const faRows = persian.findAll(".activity li");
+    expect(faRows).toHaveLength(3);
+    expect(faRows[0]!.text()).toContain("بازپرداخت");
+    expect(faRows[0]!.find(".amount").text()).toBe(formatMicroUsd("fa", -2_500_000));
+    expect(faRows[0]!.find(".amount").text()).toMatch(/[−-]/);
+    expect(faRows[0]!.find(".amount").text()).toMatch(/[۰-۹]/);
+    expect(faRows[0]!.find(".amount").text()).not.toMatch(/\d/);
+    expect(faRows[1]!.text()).toContain("برداشت وجه در پی اختلاف");
+    expect(faRows[1]!.find(".amount").text()).toBe(formatMicroUsd("fa", -5_000_000));
+    expect(faRows[1]!.find(".amount").text()).toMatch(/[−-]/);
+    expect(faRows[1]!.find(".amount").text()).toMatch(/[۰-۹]/);
+    expect(faRows[1]!.find(".amount").text()).not.toMatch(/\d/);
+    // The won dispute restores: its Persian word, and an amount with no minus.
+    expect(faRows[2]!.text()).toContain("بازگرداندن وجه اختلاف");
+    expect(faRows[2]!.find(".amount").text()).toBe(formatMicroUsd("fa", 5_000_000));
+    expect(faRows[2]!.find(".amount").text()).not.toMatch(/[−-]/);
+    expect(faRows[2]!.find(".amount").text()).toMatch(/[۰-۹]/);
+    expect(faRows[2]!.find(".amount").text()).not.toMatch(/\d/);
     persian.unmount();
 
     // Leave the language as the rest of this file expects it.

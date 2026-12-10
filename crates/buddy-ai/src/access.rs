@@ -170,6 +170,37 @@ mod tests {
         assert_eq!(a(Route::TimePass, &credit_only), Availability::Blocked(Blocker::TimePassRequired), "credit buys no pass");
     }
 
+    // SC-13/SC-14: a refund or a lost dispute can debit more than the balance held, so the
+    // snapshot can carry a debt. The snapshot as it crosses the IPC boundary keeps the sign
+    // (never clamped to zero), a debt is not spendable credit, and it blocks only the metered
+    // route: local models stay free, and an active pass still serves the pass route.
+    #[test]
+    fn a_negative_balance_reads_negative_and_blocks_metered_only() {
+        // Parsed as the interface receives it, not compared to a value the test just built:
+        // -2_500_000 must survive deserialization as a debt.
+        let e: Entitlements = serde_json::from_value(serde_json::json!({
+            "time_pass": { "state": "inactive", "expired_at": null },
+            "credits": { "state": "balance", "remaining": -2_500_000 },
+            "allowance": null,
+            "server_time": 1_000,
+            "received_at": 100.0,
+        }))
+        .unwrap();
+        assert_eq!(e.credits, CreditState::Balance { remaining: MicroUsd(-2_500_000) }, "the parsed balance keeps its sign");
+        assert!(!e.has_spendable_credit(), "a debt is not spendable credit");
+
+        let i = inputs(&e, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(availability(Route::Metered, &i), Availability::Blocked(Blocker::CreditsRequired));
+        assert_eq!(availability(Route::Local, &i), Availability::Ready, "local models stay free with a debt");
+
+        // An active pass is unaffected by the debt: the pass route reads the pass, and a pass
+        // buys no credit, so it neither blocks nor fixes the metered route.
+        let with_pass = Entitlements { time_pass: TimePassState::Active { expires_at: 2_000 }, ..e };
+        let i = inputs(&with_pass, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(availability(Route::TimePass, &i), Availability::Ready, "a debt does not block the pass route");
+        assert_eq!(availability(Route::Metered, &i), Availability::Blocked(Blocker::CreditsRequired));
+    }
+
     // SC-65: a route whose sales are switched off (its plans read "not offered yet") changes
     // nothing for the other routes. Availability reads the entitlement and the runtime, never
     // the payment catalogue, so the metered route keeps its credit and the local route its

@@ -132,6 +132,7 @@ export const fa: Dictionary = {
     credit: "اعتبار",
     balance: "موجودی {amount}",
     balanceUnknown: "موجودی نامعلوم است",
+    balanceNegative: "برای استفادهٔ دوباره از این مدل‌ها، اعتبار خود را افزایش دهید",
     topUp: "افزایش اعتبار",
     topUpPlaceholder: "مبلغ به دلار",
     topUpHint: "بین {min} و {max}",

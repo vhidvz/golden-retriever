@@ -130,6 +130,9 @@ export const en = {
     credit: "Credit",
     balance: "Balance {amount}",
     balanceUnknown: "Balance unknown",
+    // SC-13: a refund or dispute can leave the balance below zero. The debt is shown, never
+    // clamped, and only metered models are blocked; a pass buys no credit.
+    balanceNegative: "Top up to use these models again",
     topUp: "Add credit",
     topUpPlaceholder: "Amount in dollars",
     topUpHint: "Between {min} and {max}",

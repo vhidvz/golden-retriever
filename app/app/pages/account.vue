@@ -195,6 +195,12 @@ const balanceLine = computed(() => {
     : t.value.account.balanceUnknown;
 });
 
+/** SC-13: a refund or dispute can leave the balance below zero, a debt rather than a zero. */
+const balanceNegative = computed(() => {
+  const credits = view.value?.entitlements.credits;
+  return credits?.state === "balance" && credits.remaining < 0;
+});
+
 /**
  * The Buy button's words. SC-65: a plan a route does not sell because its sales are off
  * (an inactive or missing price) reads "not offered yet"; any other reason — a changed
@@ -270,6 +276,7 @@ function runPurchase(run: () => Promise<unknown>): void {
     <section class="card">
       <h2>{{ t.account.credit }}</h2>
       <p>{{ balanceLine }}</p>
+      <p v-if="balanceNegative" class="warn small">{{ t.account.balanceNegative }}</p>
       <form class="inline" @submit.prevent="runPurchase(() => api.topUp(amount))">
         <input v-model="amount" inputmode="decimal" :placeholder="t.account.topUpPlaceholder" dir="ltr" />
         <button type="submit" :disabled="!canBuy || !view.top_up.offered || !amount.trim()">
