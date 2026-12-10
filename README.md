@@ -1,1 +1,60 @@
-# golden-retriever
+# Golden Retriever
+
+A dog who lives on your desktop. He grows up over a real year, keeps his own routine, and
+remembers you. The app is built for Windows first, with Linux also supported.
+
+This version is the successor to the Linux-only Golden Retriever: his life simulation comes
+across unchanged. The app around it is new: a single [Tauri](https://tauri.app) process with
+a panel window, a transparent desktop overlay and a tray icon. It can also use AI models in
+three ways:
+
+| Way | Cost | Needs |
+| --- | --- | --- |
+| Local models on this computer | Always free | A local model runtime. No account, payment or credit is involved, ever. |
+| Cloud models | A time pass: 1, 3 or 9 months | An account with an active pass |
+| Other providers' models | Pay as you go from a credit balance you top up | An account with credit |
+
+The cloud pass and the credit balance are independent of each other. Neither ever affects
+local models.
+
+## Status
+
+This is an early foundation; the Golden Retriever status page in the superrepo says what works
+and what does not.
+
+- **Works:** his life (simulation, persistence, backups), the panel (care, local and remote
+  model test, account view, settings), the placeholder overlay, the tray, and the local
+  model route.
+- **Built but not connected:** the clients for the model gateway and the payment gateway.
+  No gateway service exists yet, so the app shows both as not set up.
+- **Missing:** sign-in, the real dog renderer, the desktop senses, voice and conversation.
+
+## Repository layout
+
+```text
+app/                 the Tauri app: web front end (React + TypeScript) and Rust shell
+  src/               panel, overlay, typed command wrappers, English and Persian words
+  src-tauri/         the process: life loop, commands, tray, overlay placement
+crates/
+  buddy-core/        his life: simulation, needs, mood, memory, store (no I/O but SQLite)
+  buddy-account/     money, plans, top-up rules, entitlements (no I/O)
+  buddy-ai/          the three routes to a model, and the local runtime client
+  gateway-models/    model gateway client (chat-completions protocol, streaming, usage)
+  gateway-payments/  payment gateway client (hosted checkout, idempotent creation)
+  http-stub/         a scripted HTTP server for the gateway tests
+scripts/             repository checks
+docs/development.md  how to build, run and test
+```
+
+## Documentation
+
+This repository is a submodule of the `buddy` superrepo. The product documents live in that
+superrepo, and each is the single authority for its topic: requirements, decisions,
+architecture, gateway contracts, Windows notes, and status.
+
+[docs/development.md](docs/development.md), in this repository, covers building, running and
+testing.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
