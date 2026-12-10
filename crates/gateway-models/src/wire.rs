@@ -362,6 +362,51 @@ pub(crate) struct TimePassEnvelope {
     pub data: TimePass,
 }
 
+/// The kinds of row `GET /activity` returns (contract extension, FR-PAY-8). Any kind a newer
+/// server sends is kept as `Other`: an entry is never dropped because this build does not
+/// know its word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityKind {
+    TopUp,
+    PassPurchase,
+    UsageDay,
+    Refund,
+    DisputeWithdrawn,
+    DisputeReinstated,
+    Adjustment,
+    #[serde(other)]
+    Other,
+}
+
+/// One row of the server's activity ledger: a signed change to the person's pass or balance.
+/// `route` names the route a usage total belongs to; `cause` is a short, vendor-free
+/// reference support can trace.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityEntry {
+    pub id: String,
+    /// Unix seconds on the server clock.
+    pub at: i64,
+    pub kind: ActivityKind,
+    /// Integer micro-dollars, signed as in the server's ledger: charges negative, reversals
+    /// positive.
+    pub amount_micro_usd: i64,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub cause: Option<String>,
+}
+
+/// One page of the activity list. The server sends newest first; the client keeps that order.
+/// The core fields are required: a malformed page fails rather than showing invented rows.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivityPage {
+    pub data: Vec<ActivityEntry>,
+    /// The cursor of the older page; absent at the end of the list.
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -494,6 +539,29 @@ mod tests {
 
         let without: TimePassEnvelope = serde_json::from_str(r#"{"data":{"active":false,"server_time":1}}"#).unwrap();
         assert_eq!(without.data.allowance, None, "an allowance the gateway did not send is unknown, never zero");
+    }
+
+    #[test]
+    fn activity_pages_parse_leniently_and_keep_unknown_kinds() {
+        let json = r#"{"data":[
+            {"id":"act-1","at":1799000000,"kind":"usage_day","amount_micro_usd":-1500000,
+             "route":"metered","cause":"usage_42","a_field_from_a_newer_gateway":true},
+            {"id":"act-2","at":1798900000,"kind":"brand_new_kind","amount_micro_usd":250000},
+            {"id":"act-3","at":1798800000,"kind":"adjustment","amount_micro_usd":0,"route":null,"cause":null}
+        ],"next_cursor":"cur-2"}"#;
+        let page: ActivityPage = serde_json::from_str(json).unwrap();
+        assert_eq!(page.data.len(), 3);
+        assert_eq!(page.data[0].kind, ActivityKind::UsageDay);
+        assert_eq!(page.data[0].amount_micro_usd, -1_500_000, "signed micro-dollars, never a float");
+        assert_eq!(page.data[0].route.as_deref(), Some("metered"));
+        assert_eq!(page.data[0].cause.as_deref(), Some("usage_42"));
+        assert_eq!(page.data[1].kind, ActivityKind::Other, "an unknown kind is kept, never dropped");
+        assert_eq!(page.data[1].route, None, "a missing optional field parses");
+        assert_eq!(page.data[2].amount_micro_usd, 0);
+        assert_eq!(page.next_cursor.as_deref(), Some("cur-2"));
+
+        let last: ActivityPage = serde_json::from_str(r#"{"data":[]}"#).unwrap();
+        assert_eq!(last.next_cursor, None, "a missing cursor is the end of the list");
     }
 
     #[test]

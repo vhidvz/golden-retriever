@@ -10,8 +10,8 @@ use crate::error::{ErrorKind, GatewayError};
 use crate::sse::{Decoder, Frame};
 use crate::toolcalls::ToolCallAssembler;
 use crate::wire::{
-    ChatRequest, Chunk, Credits, CreditsEnvelope, ErrorEnvelope, ErrorObject, Generation, GenerationEnvelope, ModelList, ModelRecord, TimePass,
-    TimePassEnvelope, ToolCall, Usage,
+    ActivityPage, ChatRequest, Chunk, Credits, CreditsEnvelope, ErrorEnvelope, ErrorObject, Generation, GenerationEnvelope, ModelList, ModelRecord,
+    TimePass, TimePassEnvelope, ToolCall, Usage,
 };
 use futures_util::StreamExt;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, RETRY_AFTER};
@@ -139,6 +139,28 @@ impl ModelGateway {
         let resp = self.send(self.request(reqwest::Method::GET, "access/time-pass", true)?.timeout(self.cfg.request_timeout)).await?;
         let env: TimePassEnvelope = json_body(resp).await?;
         Ok(env.data)
+    }
+
+    /// `GET /activity` (extension): the person's ledger, newest first, paged by an opaque
+    /// cursor. `limit` is clamped to the contract's 1..=100 so a caller's mistake is not sent
+    /// as a bad request. An empty cursor is no cursor, and an empty `next_cursor` is the end
+    /// of the list.
+    pub async fn activity(&self, cursor: Option<&str>, limit: u8) -> Result<ActivityPage, GatewayError> {
+        let mut url = self.cfg.endpoint("activity");
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("limit", &limit.clamp(1, 100).to_string());
+            if let Some(cursor) = cursor.filter(|cursor| !cursor.is_empty()) {
+                query.append_pair("cursor", cursor);
+            }
+        }
+        let req = self.request_url(reqwest::Method::GET, url, true)?.timeout(self.cfg.request_timeout);
+        let resp = self.send(req).await?;
+        let mut page: ActivityPage = json_body(resp).await?;
+        if page.next_cursor.as_deref() == Some("") {
+            page.next_cursor = None;
+        }
+        Ok(page)
     }
 
     /// `GET generation?id=`: the gateway's record of one request, used to settle its cost.

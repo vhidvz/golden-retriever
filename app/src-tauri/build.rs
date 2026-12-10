@@ -13,6 +13,7 @@ const COMMANDS: &[&str] = &[
     "usage_recent",
     "account_overview",
     "account_refresh",
+    "account_activity",
     "purchase_plan",
     "purchase_top_up",
     "purchase_poll",

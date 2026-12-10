@@ -1,7 +1,8 @@
 //! The client against a scripted gateway on a loopback socket.
 
 use gateway_models::{
-    AccessClass, Allowance, ChatEvent, ChatMessage, ChatRequest, ErrorKind, FinishReason, FunctionCall, ModelGateway, ModelGatewayConfig, ToolCall,
+    AccessClass, ActivityKind, Allowance, ChatEvent, ChatMessage, ChatRequest, ErrorKind, FinishReason, FunctionCall, ModelGateway,
+    ModelGatewayConfig, ToolCall,
 };
 use http_stub::{Reply, Stub};
 use std::time::Duration;
@@ -372,4 +373,79 @@ async fn generation_lookup_failures_map_to_errors() {
     assert_eq!(gw.generation("gen-2").await.unwrap_err().kind, ErrorKind::Unavailable);
     let cut = gw.generation("gen-3").await.unwrap_err();
     assert_eq!(cut.kind, ErrorKind::Interrupted, "a cut body is an error, not None");
+}
+
+#[tokio::test]
+async fn activity_pages_follow_the_cursor() {
+    // Newest first, signed integer micro-dollars, a route and a cause where the server has
+    // one, and a cursor for the older page. The client keeps the server's order untouched.
+    let first_page = r#"{"data":[
+        {"id":"act-1","at":1799000000,"kind":"usage_day","amount_micro_usd":-1500000,"route":"metered","cause":"usage_42"},
+        {"id":"act-2","at":1798900000,"kind":"top_up","amount_micro_usd":5000000}
+    ],"next_cursor":"cur-2"}"#;
+    let second_page = r#"{"data":[
+        {"id":"act-3","at":1798800000,"kind":"pass_purchase","amount_micro_usd":-900000,"route":"time_pass"}
+    ],"next_cursor":null}"#;
+    let stub = Stub::start(vec![Reply::json(200, first_page), Reply::json(200, second_page)]).await;
+    let gw = gateway(&stub, Some("tok"));
+
+    let first = gw.activity(None, 2).await.unwrap();
+    assert_eq!(first.data.len(), 2);
+    assert_eq!(first.data[0].id, "act-1", "newest first, as the server sent it");
+    assert_eq!(first.data[0].kind, ActivityKind::UsageDay);
+    assert_eq!(first.data[0].amount_micro_usd, -1_500_000, "the sign is kept");
+    assert_eq!(first.data[0].route.as_deref(), Some("metered"));
+    assert_eq!(first.data[0].cause.as_deref(), Some("usage_42"));
+    assert_eq!(first.data[1].route, None, "a missing route is absent, not an empty string");
+    assert_eq!(first.next_cursor.as_deref(), Some("cur-2"));
+
+    let second = gw.activity(Some("cur-2"), 2).await.unwrap();
+    assert_eq!(second.data.len(), 1);
+    assert_eq!(second.data[0].id, "act-3");
+    assert_eq!(second.next_cursor, None, "no cursor means the end of the list");
+
+    let reqs = stub.requests();
+    assert_eq!(reqs[0].method, "GET");
+    assert_eq!(reqs[0].path, "/api/v1/activity?limit=2");
+    assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+    assert_eq!(reqs[1].path, "/api/v1/activity?limit=2&cursor=cur-2", "the query carries the cursor and the limit");
+}
+
+#[tokio::test]
+async fn unknown_kinds_are_kept_as_other() {
+    let body = r#"{"data":[
+        {"id":"act-1","at":3,"kind":"brand_new_kind","amount_micro_usd":10,"an_extra_field":true},
+        {"id":"act-2","at":2,"kind":"refund","amount_micro_usd":-20},
+        {"id":"act-3","at":1,"kind":"top_up","amount_micro_usd":30}
+    ],"next_cursor":""}"#;
+    let stub = Stub::start(vec![Reply::json(200, body)]).await;
+    let page = gateway(&stub, Some("tok")).activity(None, 50).await.unwrap();
+
+    assert_eq!(page.data.len(), 3, "an unknown kind is kept, never dropped");
+    assert_eq!(page.data[0].kind, ActivityKind::Other);
+    assert_eq!(page.data[1].kind, ActivityKind::Refund);
+    assert_eq!(page.data[2].kind, ActivityKind::TopUp);
+    assert_eq!(page.data[1].amount_micro_usd, -20);
+    assert_eq!(page.next_cursor, None, "an empty cursor is the end of the list");
+}
+
+#[tokio::test]
+async fn activity_failures_are_errors_never_an_empty_page() {
+    // Every failure is an error the app turns into "unknown". None of them may parse as an
+    // empty list, which would read "no activity" to the person.
+    let stub = Stub::start(vec![
+        Reply::json(401, r#"{"error":{"code":401,"message":"expired"}}"#),
+        Reply::json(200, r#"{"error":{"code":503,"message":"down"}}"#),
+        Reply::json(200, r#"{"data":[{"id":"act-1","at":1,"kind":"top_up","amount_micro_usd":100"#).truncated(),
+    ])
+    .await;
+    let gw = gateway(&stub, Some("tok"));
+    assert_eq!(gw.activity(None, 20).await.unwrap_err().kind, ErrorKind::Unauthorized);
+    assert_eq!(gw.activity(None, 20).await.unwrap_err().kind, ErrorKind::Unavailable);
+    assert_eq!(gw.activity(None, 20).await.unwrap_err().kind, ErrorKind::Interrupted);
+
+    // Without a credential nothing is sent.
+    let quiet = Stub::start(vec![]).await;
+    assert_eq!(gateway(&quiet, None).activity(None, 20).await.unwrap_err().kind, ErrorKind::NotSignedIn);
+    assert!(quiet.requests().is_empty());
 }

@@ -86,7 +86,7 @@ pub struct Routes {
 pub fn names_a_vendor(text: &str) -> bool {
     let lower = text.to_lowercase();
     let squeezed: String = lower.chars().filter(|c| c.is_alphanumeric()).collect();
-    squeezed.contains("openrouter") || squeezed.contains("stripe")
+    squeezed.contains("openrouter") || squeezed.contains("stripe") || squeezed.contains("ollama")
 }
 
 impl RemoteModel {
@@ -396,6 +396,10 @@ mod tests {
         for text in ["openrouter/auto", "OpenRouter: Auto Router", "Open Router", "open-router", "STRIPE"] {
             assert!(names_a_vendor(text), "{text}");
         }
+        // The project's brand set includes the local runtime's cloud vendor too: a cause or a
+        // model name may not carry it into the interface (.scripts/gates/check-ui-brands.mjs).
+        assert!(names_a_vendor("ollama/cloud-model"), "ollama/cloud-model");
+        assert!(names_a_vendor("Ollama Cloud"), "Ollama Cloud");
         for text in ["llama3.2:3b", "gpt-oss:120b-cloud", "Qwen3 Coder", "mistral/large"] {
             assert!(!names_a_vendor(text), "{text}");
         }

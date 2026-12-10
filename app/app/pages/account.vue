@@ -1,6 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
-import { api, errorCode, type AccountOverview } from "~/lib/api";
+import {
+  api,
+  errorCode,
+  type AccountOverview,
+  type ActivityEntry,
+  type ActivityKind,
+  type ActivityRoute,
+} from "~/lib/api";
 import { fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -11,16 +18,109 @@ const amount = ref("");
 const error = ref<string | null>(null);
 const busy = ref(false);
 
+// The activity list (T2.3). Its pages arrive from the server; a failed read is "unknown",
+// never "empty", and a failed "load more" keeps the rows already shown.
+const activity = ref<ActivityEntry[]>([]);
+const activityState = ref<"idle" | "loading" | "known" | "unknown">("idle");
+const activityAge = ref<number | null>(null);
+// The wall-clock instant the stored age belongs to. A later IPC failure advances the age by
+// the time since, instead of showing the age the last successful read had when it arrived.
+let activityAgeAt: number | null = null;
+const activityCursor = ref<string | null>(null);
+const activityBusy = ref(false);
+const activityMoreFailed = ref(false);
+// The newest activity read's ticket: a response from an older read is stale and ignored, so a
+// refresh racing a load-more cannot append to, or overwrite, the wrong list.
+let activityRequest = 0;
+
+/** Takes an overview as the page's snapshot and starts the activity read once, from either
+ *  the overview or the refresh path. Only a signed-in person has server activity. */
+function adopt(value: AccountOverview): void {
+  view.value = value;
+  if (value.signed_in && activityState.value === "idle") loadActivity(null);
+}
+
 function load(): void {
+  api.accountOverview().then(adopt).catch(() => {
+    error.value = "internal";
+  });
+}
+
+/** Reads one page. A failed first page wipes the list to "unknown"; a failed older page
+ *  keeps what was read and offers another try. */
+function loadActivity(cursor: string | null): void {
+  const first = cursor === null;
+  const request = ++activityRequest;
+  if (first) {
+    activityState.value = "loading";
+    activityMoreFailed.value = false;
+  }
+  activityBusy.value = true;
   api
-    .accountOverview()
-    .then((value) => {
-      view.value = value;
+    .accountActivity(cursor)
+    .then((page) => {
+      if (request !== activityRequest) return;
+      if (page.state === "unknown") {
+        if (first) {
+          activity.value = [];
+          activityCursor.value = null;
+          activityState.value = "unknown";
+          recordAge(page.age_secs);
+        } else {
+          activityMoreFailed.value = true;
+        }
+        return;
+      }
+      activity.value = first ? page.entries : activity.value.concat(page.entries);
+      recordAge(page.age_secs);
+      activityCursor.value = page.next_cursor;
+      activityState.value = "known";
+      activityMoreFailed.value = false;
     })
     .catch(() => {
-      error.value = "internal";
+      if (request !== activityRequest) return;
+      if (first) {
+        activity.value = [];
+        activityCursor.value = null;
+        activityState.value = "unknown";
+        // An IPC failure says nothing new about when the last read succeeded, but the age has
+        // grown since it was received: advance it, never below zero if the wall clock stepped
+        // back (NTP, a manual change or a time-zone shift). With no successful read there is
+        // no age to advance.
+        if (activityAge.value !== null && activityAgeAt !== null) {
+          activityAge.value = Math.max(0, activityAge.value + (Date.now() - activityAgeAt) / 1000);
+          activityAgeAt = Date.now();
+        }
+      } else {
+        activityMoreFailed.value = true;
+      }
+    })
+    .finally(() => {
+      if (request === activityRequest) activityBusy.value = false;
     });
 }
+
+/** Stores the last read's age with the instant it belongs to, so a later failure can age it. */
+function recordAge(seconds: number | null): void {
+  activityAge.value = seconds;
+  activityAgeAt = seconds === null ? null : Date.now();
+}
+
+function activityKindWord(kind: ActivityKind): string {
+  return t.value.account.activityKinds[kind] ?? t.value.account.activityKinds.other;
+}
+
+function activityRouteWord(route: ActivityRoute | null): string {
+  return route ? t.value.account.activityRoutes[route] : "";
+}
+
+function ageWords(seconds: number): string {
+  return seconds < 120
+    ? fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, Math.round(seconds)) })
+    : fill(t.value.common.minutesAgo, { n: formatNumber(lang.value, Math.round(seconds / 60)) });
+}
+
+const activityAgeText = computed(() => (activityAge.value === null ? null : ageWords(activityAge.value)));
 
 // While a payment page may be open, read its outcome every few seconds. A new view
 // replaces the timer, and unmounting stops it, as the React effect's cleanup did.
@@ -46,9 +146,7 @@ onMounted(() => {
   load();
   api
     .accountRefresh()
-    .then((value) => {
-      view.value = value;
-    })
+    .then(adopt)
     .catch(() => {});
 });
 
@@ -66,10 +164,7 @@ const paymentsInvalidDetail = computed(() => {
 
 const age = computed(() => {
   const seen = view.value?.entitlements.age_secs;
-  if (seen === null || seen === undefined) return null;
-  return seen < 120
-    ? fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, Math.round(seen)) })
-    : fill(t.value.common.minutesAgo, { n: formatNumber(lang.value, Math.round(seen / 60)) });
+  return seen === null || seen === undefined ? null : ageWords(seen);
 });
 
 const passLine = computed(() => {
@@ -104,6 +199,7 @@ function refreshAccount(): void {
     .accountRefresh()
     .then((value) => {
       view.value = value;
+      if (value.signed_in) loadActivity(null);
     })
     .catch((err) => {
       error.value = errorCode(err);
@@ -175,6 +271,31 @@ function runPurchase(run: () => Promise<unknown>): void {
           })
         }}
       </p>
+    </section>
+
+    <section v-if="view.signed_in" class="card activity-card">
+      <h2>{{ t.account.activity }}</h2>
+      <p v-if="activityState === 'loading' || activityState === 'idle'" class="muted">{{ t.common.loading }}</p>
+      <p v-else-if="activityState === 'unknown'">
+        {{ t.account.activityUnknown
+        }}<span v-if="activityAgeText" class="muted small"> · {{ fill(t.common.asOf, { age: activityAgeText }) }}</span>
+      </p>
+      <p v-else-if="activity.length === 0" class="muted">{{ t.account.activityEmpty }}</p>
+      <template v-else>
+        <ul class="activity">
+          <li v-for="entry in activity" :key="entry.id">
+            <span class="when">{{ formatDate(lang, entry.at) }}</span>
+            <span class="kind">{{ activityKindWord(entry.kind) }}</span>
+            <span v-if="entry.route" class="muted small">{{ activityRouteWord(entry.route) }}</span>
+            <span v-if="entry.cause" class="muted small">{{ fill(t.account.activityReference, { ref: entry.cause }) }}</span>
+            <span class="amount">{{ formatMicroUsd(lang, entry.amount_micro_usd) }}</span>
+          </li>
+        </ul>
+        <button v-if="activityCursor" :disabled="activityBusy" @click="loadActivity(activityCursor)">
+          {{ t.account.activityLoadMore }}
+        </button>
+        <p v-if="activityMoreFailed" class="warn small">{{ t.account.activityLoadFailed }}</p>
+      </template>
     </section>
 
     <p class="muted small">{{ t.account.independent }}</p>

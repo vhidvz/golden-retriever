@@ -227,6 +227,7 @@ pub fn run() {
             models::usage_recent,
             account::account_overview,
             account::account_refresh,
+            account::account_activity,
             account::purchase_plan,
             account::purchase_top_up,
             account::purchase_poll,

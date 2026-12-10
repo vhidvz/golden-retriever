@@ -16,6 +16,7 @@
     "allow-usage-recent",
     "allow-account-overview",
     "allow-account-refresh",
+    "allow-account-activity",
     "allow-purchase-plan",
     "allow-purchase-top-up",
     "allow-purchase-poll",

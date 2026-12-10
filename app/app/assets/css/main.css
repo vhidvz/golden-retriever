@@ -229,13 +229,28 @@
   }
 
   .models,
-  .attempts {
+  .attempts,
+  .activity {
     list-style: none;
     padding: 0;
     margin: 8px 0 0;
     display: flex;
     flex-direction: column;
     gap: 6px;
+  }
+
+  .activity li {
+    display: flex;
+    gap: 8px;
+    align-items: baseline;
+    flex-wrap: wrap;
+  }
+
+  /* The amount ends the row in either direction; the sign belongs to the server's number. */
+  .activity .amount {
+    margin-inline-start: auto;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
   }
 
   .models li {

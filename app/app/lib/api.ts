@@ -143,6 +143,45 @@ export interface AllowanceView {
   resets_at: number;
 }
 
+/** The kinds of server activity row; a kind this version does not know reads `other`. */
+export type ActivityKind =
+  | "top_up"
+  | "pass_purchase"
+  | "usage_day"
+  | "refund"
+  | "dispute_withdrawn"
+  | "dispute_reinstated"
+  | "adjustment"
+  | "other";
+
+/** The route a usage row belongs to; the server's own string never reaches the interface. */
+export type ActivityRoute = "time_pass" | "metered" | "other";
+
+/** One row of the server's activity ledger (FR-PAY-8), with no prompt or answer text. */
+export interface ActivityEntry {
+  id: string;
+  /** Unix seconds on the server clock. */
+  at: number;
+  kind: ActivityKind;
+  /** Signed integer micro-dollars: charges negative, reversals positive. */
+  amount_micro_usd: number;
+  route: ActivityRoute | null;
+  /** A short, vendor-free reference support can trace. */
+  cause: string | null;
+}
+
+/**
+ * One page of the activity list, newest first. `unknown` means the read failed: the interface
+ * says it does not know, with `age_secs` the last successful read, never that there is
+ * nothing. `next_cursor` is null at the end of the list.
+ */
+export interface ActivityView {
+  state: "known" | "unknown";
+  entries: ActivityEntry[];
+  next_cursor: string | null;
+  age_secs: number | null;
+}
+
 export interface EntitlementsView {
   time_pass: TimePassView;
   pass_seconds_left: number | null;
@@ -223,6 +262,7 @@ export const api = {
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),
+  accountActivity: (cursor: string | null = null) => invoke<ActivityView>("account_activity", { cursor }),
   buyPlan: (plan: string) => invoke<Attempt>("purchase_plan", { plan }),
   topUp: (amount: string) => invoke<Attempt>("purchase_top_up", { amount }),
   pollPurchase: (attemptId: string) => invoke<Attempt>("purchase_poll", { attemptId }),

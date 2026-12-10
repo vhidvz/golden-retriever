@@ -12,7 +12,7 @@ use crate::log::{info, warning};
 use crate::paths::write_atomically;
 use crate::settings::{Connections, Setup};
 use buddy_account::{CLOUD_PASS_PLANS, CreditState, Entitlements, MicroUsd, PassAllowance, PlanKey, TimePassState};
-use gateway_models::Allowance;
+use gateway_models::{ActivityEntry, ActivityKind, ActivityPage, Allowance};
 use gateway_payments::{
     AttemptState, Catalogue, CheckoutLine, Offer, PaymentError, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY,
     offer_for_plan, safe_checkout_url, top_up_product,
@@ -29,11 +29,17 @@ use tauri_plugin_opener::OpenerExt;
 const KEEP_ATTEMPTS: usize = 50;
 /// Transient failures retried once each, with the same idempotency key, before giving up.
 const CREATE_TRIES: usize = 3;
+/// Rows per activity read. The contract allows 1..=100; a short first page keeps "load more"
+/// meaningful.
+const ACTIVITY_PAGE: u8 = 20;
 
 pub struct Account {
     entitlements: Mutex<Entitlements>,
     /// Held across a network call so two polls of one attempt cannot interleave.
     attempts: tokio::sync::Mutex<Vec<PurchaseAttempt>>,
+    /// When the activity list was last read successfully, so a failed read can report the
+    /// age of the last known list instead of pretending it is empty.
+    activity: Mutex<ActivityRead>,
     file: PathBuf,
     /// False when the file could not be read safely: never overwrite it in that case.
     writable: AtomicBool,
@@ -97,6 +103,103 @@ impl EntitlementsView {
             allowance: e.allowance.map(|a| AllowanceView { share_used_percent: a.share_used_percent(), resets_at: a.resets_at }),
             age_secs: fetched.then(|| e.age_secs(monotonic_now)),
         }
+    }
+}
+
+/// When the activity list was last read successfully, for the age a failed read reports.
+#[derive(Default)]
+struct ActivityRead {
+    last_success: Option<f64>,
+}
+
+impl ActivityRead {
+    fn recorded(&mut self, monotonic_now: f64) {
+        self.last_success = Some(monotonic_now);
+    }
+
+    /// A failed read: unknown, with the last successful read's age if there was one.
+    fn unknown(&self, monotonic_now: f64) -> ActivityView {
+        ActivityView::unknown(self.last_success.map(|at| monotonic_now - at))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivityState {
+    Known,
+    Unknown,
+}
+
+/// The route an activity row belongs to, as the list shows it. The server's own string is
+/// matched here and never crosses into the interface; an unknown route reads `other`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ActivityRoute {
+    TimePass,
+    Metered,
+    Other,
+}
+
+impl ActivityRoute {
+    fn parse(route: Option<&str>) -> Option<ActivityRoute> {
+        Some(match route? {
+            "" => return None,
+            "time_pass" => ActivityRoute::TimePass,
+            "metered" => ActivityRoute::Metered,
+            _ => ActivityRoute::Other,
+        })
+    }
+}
+
+/// One row of the activity list: the server's signed amount and kind, a route in the app's own
+/// vocabulary, and a traceable cause. No prompt or answer text, no balance, no vendor names.
+#[derive(Serialize)]
+struct ActivityEntryView {
+    id: String,
+    at: i64,
+    kind: ActivityKind,
+    amount_micro_usd: i64,
+    route: Option<ActivityRoute>,
+    cause: Option<String>,
+}
+
+impl From<ActivityEntry> for ActivityEntryView {
+    fn from(entry: ActivityEntry) -> ActivityEntryView {
+        ActivityEntryView {
+            id: entry.id,
+            at: entry.at,
+            kind: entry.kind,
+            amount_micro_usd: entry.amount_micro_usd,
+            route: ActivityRoute::parse(entry.route.as_deref()),
+            // The contract says a cause is vendor-free; the app still refuses one that names
+            // a vendor, as it does for a remote model's name (D-012).
+            cause: entry.cause.filter(|cause| !crate::models::names_a_vendor(cause)),
+        }
+    }
+}
+
+/// The activity as the interface sees it. `Unknown` means the last read failed: the list says
+/// it does not know, with the last successful read's age, never that there is nothing.
+#[derive(Serialize)]
+pub struct ActivityView {
+    state: ActivityState,
+    entries: Vec<ActivityEntryView>,
+    next_cursor: Option<String>,
+    age_secs: Option<f64>,
+}
+
+impl ActivityView {
+    fn known(page: ActivityPage) -> ActivityView {
+        ActivityView {
+            state: ActivityState::Known,
+            entries: page.data.into_iter().map(ActivityEntryView::from).collect(),
+            next_cursor: page.next_cursor,
+            age_secs: Some(0.0),
+        }
+    }
+
+    fn unknown(age_secs: Option<f64>) -> ActivityView {
+        ActivityView { state: ActivityState::Unknown, entries: Vec::new(), next_cursor: None, age_secs }
     }
 }
 
@@ -168,6 +271,7 @@ impl Account {
         Account {
             entitlements: Mutex::new(Entitlements::unknown()),
             attempts: tokio::sync::Mutex::new(attempts),
+            activity: Mutex::new(ActivityRead::default()),
             file,
             writable: AtomicBool::new(writable),
         }
@@ -246,6 +350,28 @@ impl Account {
         *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements { time_pass, credits, allowance, server_time, received_at };
     }
 
+    /// The server's activity list, newest first. A failed read is unknown with the age of the
+    /// last successful read; it is never an empty list.
+    async fn activity(&self, state: &AppState, cursor: Option<&str>) -> ActivityView {
+        let Some(gateway) = state.connections().model_gateway.clone() else {
+            return self.activity_unknown(state);
+        };
+        match gateway.activity(cursor, ACTIVITY_PAGE).await {
+            Ok(page) => {
+                self.activity.lock().unwrap_or_else(|p| p.into_inner()).recorded(state.mono());
+                ActivityView::known(page)
+            }
+            Err(e) => {
+                info!("activity unknown: {:?} {}", e.kind, e.detail);
+                self.activity_unknown(state)
+            }
+        }
+    }
+
+    fn activity_unknown(&self, state: &AppState) -> ActivityView {
+        self.activity.lock().unwrap_or_else(|p| p.into_inner()).unknown(state.mono())
+    }
+
     async fn overview(&self, state: &AppState) -> AccountOverview {
         let connections = state.connections();
         // Re-read on every refresh (T2.1): an offer is what the gateway says now, not a
@@ -293,6 +419,15 @@ pub async fn account_refresh(state: State<'_, Arc<AppState>>) -> Result<AccountO
     state.reload_connections();
     state.account.refresh_entitlements(&state).await;
     Ok(state.account.overview(&state).await)
+}
+
+/// One page of the person's server activity, newest first. `cursor` is the server's opaque
+/// next-page cursor; no cursor asks for the newest page. A failed read answers `unknown` with
+/// the last successful read's age, never an empty list.
+#[tauri::command]
+pub async fn account_activity(state: State<'_, Arc<AppState>>, cursor: Option<String>) -> Result<ActivityView, CmdError> {
+    let cursor = cursor.as_deref().filter(|cursor| !cursor.is_empty());
+    Ok(state.account.activity(&state, cursor).await)
 }
 
 #[tauri::command]
@@ -601,6 +736,67 @@ mod tests {
             !text.contains("limit") && !text.contains("900000") && !text.contains("2000000"),
             "OQ-10: no dollar figures cross into the interface: {text}"
         );
+    }
+
+    // A failed activity read is unknown, never an empty list: the interface says it does not
+    // know, and how old the last successful read is.
+    #[test]
+    fn activity_failures_read_unknown_not_empty() {
+        let mut read = ActivityRead::default();
+        let never = serde_json::to_value(read.unknown(5.0)).unwrap();
+        assert_eq!(never["state"], "unknown");
+        assert_eq!(never["entries"], serde_json::json!([]));
+        assert_eq!(never["next_cursor"], serde_json::Value::Null);
+        assert_eq!(never["age_secs"], serde_json::Value::Null, "no successful read yet, so no age");
+
+        read.recorded(10.0);
+        let failed = read.unknown(70.0);
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["state"], "unknown");
+        assert_eq!(json["entries"], serde_json::json!([]), "the old page is not passed off as current");
+        assert_eq!(json["age_secs"], 60.0, "the last successful read's age is reported");
+    }
+
+    // The list carries the server's signed amount and kind, its route as a word, and no
+    // vendor text: an unknown route reads "other" and a cause naming a vendor is dropped.
+    #[test]
+    fn activity_entries_keep_the_sign_and_never_name_a_vendor() {
+        let view = ActivityView::known(ActivityPage {
+            data: vec![
+                ActivityEntry {
+                    id: "act-1".into(),
+                    at: 10,
+                    kind: ActivityKind::UsageDay,
+                    amount_micro_usd: -1_500_000,
+                    route: Some("metered".into()),
+                    cause: Some("usage_42".into()),
+                },
+                ActivityEntry {
+                    id: "act-2".into(),
+                    at: 9,
+                    kind: ActivityKind::Refund,
+                    amount_micro_usd: 250_000,
+                    route: Some("openrouter-fallback".into()),
+                    cause: Some("Stripe refund".into()),
+                },
+                ActivityEntry { id: "act-3".into(), at: 8, kind: ActivityKind::Other, amount_micro_usd: 0, route: None, cause: None },
+            ],
+            next_cursor: None,
+        });
+        let json = serde_json::to_value(&view).unwrap();
+        assert_eq!(json["state"], "known");
+        assert_eq!(json["entries"][0]["kind"], "usage_day");
+        assert_eq!(json["entries"][0]["amount_micro_usd"], -1_500_000, "the sign is kept");
+        assert_eq!(json["entries"][0]["route"], "metered");
+        assert_eq!(json["entries"][0]["cause"], "usage_42");
+        assert_eq!(json["entries"][1]["route"], "other", "a route string never reaches the interface as sent");
+        assert_eq!(json["entries"][1]["cause"], serde_json::Value::Null, "a cause naming a vendor is dropped");
+        assert_eq!(json["entries"][2]["kind"], "other", "an unknown kind is kept as other");
+        assert_eq!(json["next_cursor"], serde_json::Value::Null);
+
+        let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, ["age_secs", "entries", "next_cursor", "state"], "no balance and no other field crosses into the interface");
     }
 
     #[test]
