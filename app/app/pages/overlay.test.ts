@@ -12,7 +12,11 @@ const tauri = vi.hoisted(() => ({
   listen: vi.fn(),
 }));
 
-vi.mock("@tauri-apps/api/core", () => ({ Channel: class {}, invoke: tauri.invoke }));
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {},
+  invoke: tauri.invoke,
+  convertFileSrc: (path: string) => path,
+}));
 vi.mock("@tauri-apps/api/event", () => ({ listen: tauri.listen }));
 
 /** A complete StateMsg, so the drawing path never reads an absent field. */

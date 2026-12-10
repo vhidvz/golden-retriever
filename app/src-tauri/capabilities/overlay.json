@@ -1,7 +1,12 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "overlay",
-  "description": "The overlay window: it reads his state and listens for its updates; it can change nothing.",
+  "description": "The overlay window: it reads his state, listens for its updates and finds his picture folder; it can change nothing.",
   "windows": ["overlay"],
-  "permissions": ["allow-life-status", "core:event:allow-listen", "core:event:allow-unlisten"]
+  "permissions": [
+    "allow-life-status",
+    "allow-dog-assets-base",
+    "core:event:allow-listen",
+    "core:event:allow-unlisten"
+  ]
 }

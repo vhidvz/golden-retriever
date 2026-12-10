@@ -6,6 +6,7 @@ const COMMANDS: &[&str] = &[
     "life_rename",
     "setup_info",
     "set_language",
+    "dog_assets_base",
     "ai_overview",
     "ai_refresh",
     "ai_chat",
@@ -21,6 +22,10 @@ const COMMANDS: &[&str] = &[
 ];
 
 fn main() {
+    // The bundle's resource map points at `resources/dog/`, which the bake writes into
+    // (git-ignored, realistic-dog plan Task 16). The folder must exist even before the
+    // first bake, or the resource copy below fails; an empty folder is simply skipped.
+    let _ = std::fs::create_dir_all("resources/dog");
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(COMMANDS)))
         .expect("running the Tauri build step");
 }

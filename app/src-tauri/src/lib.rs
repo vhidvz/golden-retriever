@@ -6,6 +6,7 @@
 //! `life_status` (see capabilities/).
 
 mod account;
+mod assets;
 mod chat;
 mod error;
 mod life;
@@ -228,6 +229,7 @@ pub fn run() {
             life_rename,
             setup_info,
             set_language,
+            assets::dog_assets_base,
             models::ai_overview,
             models::ai_refresh,
             models::ai_chat,

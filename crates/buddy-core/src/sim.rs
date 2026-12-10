@@ -986,7 +986,7 @@ impl Sim {
                 self.out.push(journal("setting", json!({ "adult_days": self.settings.adult_days })));
             }
             Command::SetSize(px) => {
-                self.settings.size_px = px.clamp(120.0, 900.0);
+                self.settings.size_px = px.clamp(120.0, 600.0);
                 self.out.push(journal("setting", json!({ "size_px": self.settings.size_px })));
             }
             Command::Sense { source, on } => {
@@ -1652,6 +1652,13 @@ mod tests {
         let ate = events.iter().any(|e| matches!(e, Output::Behaved(r) if r.activity == Activity::Eat));
         assert!(ate && s.needs.hunger < 0.2 && !s.snapshot(901.0).food_out, "hunger {}", s.needs.hunger);
         assert!(!events.iter().any(|e| matches!(e, Output::Vocalize { .. })), "quiet mode means no sound at all");
+    }
+
+    #[test]
+    fn the_size_setting_is_capped_for_the_baked_body() {
+        let mut s = sim(0);
+        s.apply(Command::SetSize(900.0), 0.0);
+        assert_eq!(s.settings.size_px, 600.0);
     }
 
     #[test]

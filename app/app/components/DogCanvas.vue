@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { invoke } from "@tauri-apps/api/core";
+import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { BuddyEvent, LifeStatus, StateMsg } from "~/lib/api";
 import { createFrameCache } from "~/lib/dog/assets";
@@ -19,7 +19,7 @@ import { easeX, targetX } from "~/lib/frame";
 // overlay is never blank. The drawing itself is pure in lib/dog/plan.ts and assets.ts; this
 // component owns the manifest lookup, the clock and the listeners.
 
-/** The development fixture Task 9 adds under app/public/dog-fixture. */
+/** The development fixture under app/public/dog-fixture, when no installed bake answers. */
 const FIXTURE_BASE = "/dog-fixture";
 /** Awake-asleep: the breathing clips need no more than this while he is asleep. */
 const SLEEP_FPS = 15;
@@ -256,13 +256,17 @@ async function fetchManifest(url: string): Promise<Manifest> {
  */
 async function loadManifest(): Promise<void> {
   try {
-    const resolved = await invoke<string>("dog_assets_base");
+    // The command names a folder on disk, outside the web root; only the asset protocol can
+    // serve it, so the path is wrapped before the manifest and frames are fetched.
+    const resolved = convertFileSrc(await invoke<string>("dog_assets_base"));
     if (disposed) return;
-    manifest = await fetchManifest(`${resolved.replace(/\/+$/, "")}/manifest.json`);
-    base = resolved.replace(/\/+$/, "");
+    const root = resolved.replace(/\/+$/, "");
+    manifest = await fetchManifest(`${root}/manifest.json`);
+    base = root;
     return;
   } catch {
-    // The command or the installed manifest is not there yet (Task 9): try the fixture.
+    // The command or the installed manifest is not there (no bake, or a bare browser): try
+    // the development fixture.
   }
   if (disposed) return;
   try {

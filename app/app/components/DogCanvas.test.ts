@@ -9,8 +9,12 @@ import { state } from "~/lib/dog/__fixtures__/state";
 // for the IPC bridge. The pictures are stubbed at `fetch` and `createImageBitmap`, so the
 // real plan, cache and engine run.
 
-const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn() }));
-vi.mock("@tauri-apps/api/core", () => ({ Channel: class {}, invoke: tauri.invoke }));
+const tauri = vi.hoisted(() => ({ invoke: vi.fn(), listen: vi.fn(), convertFileSrc: vi.fn() }));
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class {},
+  invoke: tauri.invoke,
+  convertFileSrc: tauri.convertFileSrc,
+}));
 vi.mock("@tauri-apps/api/event", () => ({ listen: tauri.listen }));
 
 const STATUS: LifeStatus = {
@@ -83,6 +87,9 @@ beforeEach(() => {
     return Promise.reject(new Error(`unknown command ${command}`));
   });
   tauri.listen.mockImplementation(async () => vi.fn());
+  // The command answers with a filesystem path; this stand-in returns it unchanged, so the
+  // assertions below read the same URLs the real asset protocol would serve.
+  tauri.convertFileSrc.mockImplementation((path: string) => path);
 
   fetchMock = vi.fn((url: string) =>
     Promise.resolve(url.endsWith("/manifest.json") ? jsonResponse(FIXTURE) : blobResponse()),
@@ -163,9 +170,11 @@ describe("DogCanvas", () => {
     await flushPromises();
 
     // The first frame finds the manifest but not the picture: it falls back to the vector
-    // body while the load is in flight.
+    // body while the load is in flight. The installed folder is reached only through the
+    // asset protocol, so the command's path was wrapped by convertFileSrc.
     nextFrame()(performance.now());
     await flushPromises();
+    expect(tauri.convertFileSrc).toHaveBeenCalledWith("/dog");
     expect(fetchMock).toHaveBeenCalledWith("/dog/g09/stand_idle/000.webp");
 
     // The decoded picture is drawn on the next frame, at the bake's scale.
