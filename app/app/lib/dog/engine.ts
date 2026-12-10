@@ -22,7 +22,10 @@ const FADE_SECS = 0.25;
 const MAX_ANIMATION_DT = 0.25;
 
 export interface DogEngineOptions {
-  /** The deterministic seed; it picks a side for a look that names no direction. */
+  /**
+   * Reserved for renderer-local variation (not used yet). A look's side follows the core's
+   * per-instance `state.seed`, never this one.
+   */
   seed?: number;
   /** Seconds since the epoch; the wall clock by default. Injected so tests are deterministic. */
   clock?: () => number;
@@ -51,7 +54,6 @@ function playbackRate(state: StateMsg, groundSpeed: number | null): number {
 
 export class DogEngine {
   private readonly clock: () => number;
-  private readonly seed: number;
   /** Seconds since the epoch on the engine's own clock; advances by the full `dt`. */
   private now: number;
   /** The clip being played and how far into it the animation is. */
@@ -67,7 +69,6 @@ export class DogEngine {
 
   constructor(options: DogEngineOptions = {}) {
     this.clock = options.clock ?? (() => Date.now() / 1000);
-    this.seed = options.seed ?? 0;
     this.now = this.clock();
   }
 
@@ -88,7 +89,9 @@ export class DogEngine {
       const secs = args.secs;
       if (at === null || typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) continue;
       this.lookUntil = this.now + secs + LOOK_LINGER_SECS;
-      this.lookGaze = lookForEvent(at, this.seed);
+      // The core's per-instance seed picks the side when the event names no direction
+      // (selection.ts's lookForEvent contract); the constructor seed stays renderer-local.
+      this.lookGaze = lookForEvent(at, state.seed);
     }
 
     // On the first shot, seed the selector with the activity's own clip: an overlay that

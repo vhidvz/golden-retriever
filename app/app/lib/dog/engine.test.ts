@@ -49,6 +49,20 @@ describe("DogEngine", () => {
     expect(later.clip).toBe("stand_idle");
   });
 
+  it("picks a sound look's side from the core's per-instance seed", () => {
+    const left = new DogEngine({ seed: 1, clock: () => 1_000 });
+    left.advance(1 / 30, state({ activity: "stand", seed: 1 }), []);
+    const leftShot = left.advance(1 / 30, state({ activity: "stand", seed: 1 }),
+      [{ name: "look", args: { at: "sound", secs: 2 } }]);
+    expect(leftShot.clip).toBe("look_left_stand");
+
+    const right = new DogEngine({ seed: 1, clock: () => 1_000 });
+    right.advance(1 / 30, state({ activity: "stand", seed: 2 }), []);
+    const rightShot = right.advance(1 / 30, state({ activity: "stand", seed: 2 }),
+      [{ name: "look", args: { at: "sound", secs: 2 } }]);
+    expect(rightShot.clip).toBe("look_right_stand");
+  });
+
   it("mirrors when the core says he faces left", () => {
     const engine = new DogEngine({ seed: 1 });
     expect(engine.advance(1 / 30, state({ facing: -1 }), []).mirrored).toBe(true);
