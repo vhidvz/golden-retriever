@@ -6,8 +6,8 @@ use std::time::Duration;
 pub enum PaymentErrorKind {
     /// No credential for the gateway; nothing was sent.
     NotSignedIn,
-    /// The configuration lacks what this purchase needs (a plan's price, the top-up
-    /// product). Nothing was sent.
+    /// The purchase is not offered: no matching price, a switched-off one, or a different
+    /// amount or currency. Nothing was sent.
     NotOffered,
     Unreachable,
     Timeout,

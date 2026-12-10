@@ -57,6 +57,13 @@ onUnmounted(stopPolling);
 const paymentsReady = computed(() => view.value?.payments.state === "configured");
 const canBuy = computed(() => !!view.value?.signed_in && paymentsReady.value && !busy.value);
 
+/** The sentence for a known invalid reason; the raw reason code never reaches the person. */
+const paymentsInvalidDetail = computed(() => {
+  const payments = view.value?.payments;
+  if (payments?.state !== "invalid") return null;
+  return t.value.settings.setupReason[payments.reason] ?? null;
+});
+
 const age = computed(() => {
   const seen = view.value?.entitlements.age_secs;
   if (seen === null || seen === undefined) return null;
@@ -117,6 +124,7 @@ function runPurchase(run: () => Promise<unknown>): void {
       <p v-else class="warn">{{ t.account.notSignedIn }}</p>
       <p v-if="view.payments.state === 'not_configured'" class="muted">{{ t.account.paymentsNotReady }}</p>
       <p v-if="view.payments.state === 'invalid'" class="warn">{{ t.account.paymentsInvalid }}</p>
+      <p v-if="paymentsInvalidDetail" class="warn small">{{ paymentsInvalidDetail }}</p>
       <button @click="refreshAccount">{{ t.common.refresh }}</button>
     </header>
 
@@ -132,9 +140,9 @@ function runPurchase(run: () => Promise<unknown>): void {
           <div>
             {{ p.months === 1 ? t.account.planLabelOne : fill(t.account.planLabel, { months: formatNumber(lang, p.months) }) }}
           </div>
-          <div class="price">{{ formatCents(lang, p.price_cents) }}</div>
-          <button :disabled="!canBuy || !p.offered" @click="runPurchase(() => api.buyPlan(p.key))">
-            {{ p.offered || !paymentsReady ? t.account.buy : t.account.notOffered }}
+          <div v-if="p.state === 'offered'" class="price">{{ formatCents(lang, p.amount_cents) }}</div>
+          <button :disabled="!canBuy || p.state !== 'offered'" @click="runPurchase(() => api.buyPlan(p.key))">
+            {{ p.state === 'offered' || !paymentsReady ? t.account.buy : t.account.notOffered }}
           </button>
         </div>
       </div>

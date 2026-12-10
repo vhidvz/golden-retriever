@@ -113,13 +113,17 @@ The file's shape is below. Each section is optional, and unknown keys are refuse
     "success_url": "<page shown after payment>",
     "cancel_url": "<page shown after cancelling>",
     "currency": "usd",
-    "plan_prices": { "cloud_pass_1m": "<price id>", "cloud_pass_3m": "<price id>", "cloud_pass_9m": "<price id>" },
-    "top_up_product": "<product id for credit top-ups>",
     "top_up_min_cents": 500,
     "top_up_max_cents": 50000
   }
 }
 ```
+
+Prices do not live in this file. The app reads them from the payment gateway by lookup key
+(`cloud_pass_1m`, `cloud_pass_3m`, `cloud_pass_9m`, `credit_top_up`) and offers a plan only
+when the returned amount equals the owner's table in the configured currency. A file that
+still has `plan_prices` or `top_up_product` is invalid, with the reason
+`prices_moved_to_gateway`.
 
 Addresses must use `https`, or `http` to this computer only. Documentation hosts such as
 `example.com`, `*.test` and `*.invalid` are refused, so a sample file cannot pass for a real

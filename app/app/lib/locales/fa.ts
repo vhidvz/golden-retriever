@@ -158,6 +158,10 @@ export const fa: Dictionary = {
       invalid: "تنظیمات نامعتبر",
       configured: "راه‌اندازی شده",
     },
+    setupReason: {
+      prices_moved_to_gateway:
+        "قیمت‌ها اکنون از درگاه پرداخت می‌آیند. `plan_prices` و `top_up_product` را از فایل تنظیمات حذف کنید.",
+    } as Record<string, string>,
     settingsFile: "فایل تنظیمات اتصال: {path}",
     settingsFileMissing: "(هنوز ساخته نشده)",
   },

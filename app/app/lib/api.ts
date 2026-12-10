@@ -142,12 +142,16 @@ export interface EntitlementsView {
   age_secs: number | null;
 }
 
-export interface Plan {
-  key: string;
-  months: number;
-  price_cents: number;
-  offered: boolean;
-}
+/** Why the gateway does not sell a plan or a top-up (T2.1). */
+export type NotOffered = "no_price" | "inactive" | "amount_differs" | "currency_differs" | "unreachable";
+
+/**
+ * A plan and what the gateway says about it. `offered` carries the amount the gateway will
+ * charge; `not_offered` carries the reason, and the interface shows no amount for it.
+ */
+export type Plan =
+  | { key: string; months: number; state: "offered"; price_id: string; amount_cents: number }
+  | { key: string; months: number; state: "not_offered"; reason: NotOffered };
 
 export type Purchase = { kind: "time_pass"; plan: string } | { kind: "top_up"; amount_cents: number };
 export type AttemptState =

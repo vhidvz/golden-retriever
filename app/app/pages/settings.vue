@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { api, type Language, type SetupInfo } from "~/lib/api";
 import { fill } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
@@ -11,6 +11,13 @@ const LANGUAGES: Array<{ code: Language; label: string }> = [
 
 const { lang, t, setLanguage } = useI18n();
 const info = ref<SetupInfo | null>(null);
+
+/** The sentence for a known invalid reason; the raw reason code never reaches the person. */
+const paymentSetupDetail = computed(() => {
+  const setup = info.value?.payment_gateway;
+  if (setup?.state !== "invalid") return null;
+  return t.value.settings.setupReason[setup.reason] ?? null;
+});
 
 onMounted(() => {
   api
@@ -51,6 +58,7 @@ onMounted(() => {
       <dt>{{ t.settings.paymentGateway }}</dt>
       <dd>{{ t.settings.setup[info.payment_gateway.state] }}</dd>
     </dl>
+    <p v-if="paymentSetupDetail" class="warn small">{{ paymentSetupDetail }}</p>
     <p class="muted small" dir="auto">
       {{ fill(t.settings.settingsFile, { path: info.settings_file }) }}
       <template v-if="!info.settings_file_exists">{{ t.settings.settingsFileMissing }}</template>

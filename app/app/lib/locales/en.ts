@@ -156,6 +156,12 @@ export const en = {
       invalid: "Invalid settings",
       configured: "Set up",
     } as Record<string, string>,
+    // Why a setup is invalid, by the reason code the shell returns. The raw code never
+    // reaches the interface; an unknown reason shows only the generic line.
+    setupReason: {
+      prices_moved_to_gateway:
+        "Prices now come from the payment gateway. Remove `plan_prices` and `top_up_product` from the settings file.",
+    } as Record<string, string>,
     settingsFile: "Connection settings file: {path}",
     settingsFileMissing: "(not created yet)",
   },

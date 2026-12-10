@@ -10,9 +10,12 @@ use crate::AppState;
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::paths::write_atomically;
-use crate::settings::Setup;
+use crate::settings::{Connections, Setup};
 use buddy_account::{CLOUD_PASS_PLANS, CreditState, Entitlements, MicroUsd, PlanKey, TimePassState};
-use gateway_payments::{AttemptState, PaymentError, PaymentGateway, Purchase, PurchaseAttempt, safe_checkout_url};
+use gateway_payments::{
+    AttemptState, Catalogue, CheckoutLine, Offer, PaymentError, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY,
+    offer_for_plan, safe_checkout_url, top_up_product,
+};
 use serde::{Deserialize, Serialize};
 use std::io::ErrorKind;
 use std::path::PathBuf;
@@ -52,8 +55,11 @@ struct VersionOnly {
 pub struct PlanView {
     key: &'static str,
     months: u32,
-    price_cents: i64,
-    offered: bool,
+    /// `offered` with the gateway's amount, or `not_offered` with the reason. The owner's
+    /// table is only the yardstick; a plan is never shown at an amount the gateway did not
+    /// return.
+    #[serde(flatten)]
+    offer: Offer,
 }
 
 #[derive(Serialize)]
@@ -212,20 +218,20 @@ impl Account {
 
     async fn overview(&self, state: &AppState) -> AccountOverview {
         let connections = state.connections();
-        let gateway = connections.payment_gateway.as_deref();
-        let offered = |p: &Purchase| gateway.is_some_and(|g| g.offers(p));
+        // Re-read on every refresh (T2.1): an offer is what the gateway says now, not a
+        // value cached when the app started.
+        let catalogue = read_prices(&connections).await;
+        let currency = connections.payment_gateway.as_ref().map(|g| g.config().currency.clone()).unwrap_or_default();
         let plans = CLOUD_PASS_PLANS
             .iter()
             .map(|p| PlanView {
                 key: p.key.as_str(),
                 months: p.months,
-                price_cents: p.price.0,
-                offered: offered(&Purchase::TimePass { plan: p.key.as_str().to_owned() }),
+                offer: catalogue.offer(PlanPricing { lookup_key: p.key.as_str(), owner_amount_cents: p.price.0 }, &currency),
             })
             .collect();
         let limits = connections.top_up;
-        let top_up =
-            TopUpView { min_cents: limits.min.0, max_cents: limits.max.0, offered: offered(&Purchase::TopUp { amount_cents: limits.min.0 }) };
+        let top_up = TopUpView { min_cents: limits.min.0, max_cents: limits.max.0, offered: catalogue.top_up_product(&currency).is_some() };
         let e = self.entitlements();
         let now = state.mono();
         let fetched = e.server_time != 0;
@@ -297,11 +303,63 @@ fn ready(state: &AppState) -> Result<(String, Arc<PaymentGateway>), CmdError> {
     Ok((session.account_id.clone(), gateway))
 }
 
+/// The gateway lookup keys of everything the app sells: every plan's key and the top-up.
+fn lookup_keys() -> Vec<&'static str> {
+    CLOUD_PASS_PLANS.iter().map(|plan| plan.key.as_str()).chain(std::iter::once(TOP_UP_LOOKUP_KEY)).collect()
+}
+
+/// The catalogue as last read. A failed reading offers nothing: "not offered yet" is the
+/// honest state, never the owner's table used as a guessed amount.
+async fn read_prices(connections: &Connections) -> Catalogue {
+    let Some(gateway) = connections.payment_gateway.as_deref() else {
+        return Catalogue::unreadable();
+    };
+    let keys = lookup_keys();
+    match gateway.prices(&keys).await {
+        Ok(prices) => Catalogue::read(prices),
+        Err(e) => {
+            info!("prices unknown: {:?} {}", e.kind, e.detail);
+            Catalogue::unreadable()
+        }
+    }
+}
+
+/// Why a checkout line could not be built. The two cases retry differently: an unoffered
+/// purchase cannot be resumed into a checkout, a catalogue that could not be read can.
+enum CheckoutLineError {
+    NotOffered,
+    Gateway(PaymentError),
+}
+
+/// Reads the catalogue and turns the purchase into the line its checkout uses: a plan's
+/// returned price id, or the top-up's returned product and the chosen amount.
+async fn checkout_line(gateway: &PaymentGateway, purchase: &Purchase) -> Result<CheckoutLine, CheckoutLineError> {
+    let keys = lookup_keys();
+    let prices = gateway.prices(&keys).await.map_err(CheckoutLineError::Gateway)?;
+    let currency = gateway.config().currency.as_str();
+    match purchase {
+        Purchase::TimePass { plan } => {
+            let owner_amount_cents = PlanKey::parse(plan).map(|key| key.plan().price.0).ok_or(CheckoutLineError::NotOffered)?;
+            match offer_for_plan(PlanPricing { lookup_key: plan, owner_amount_cents }, &prices, currency) {
+                Offer::Offered { price_id, .. } => Ok(CheckoutLine::Price { id: price_id }),
+                Offer::NotOffered(_) => Err(CheckoutLineError::NotOffered),
+            }
+        }
+        Purchase::TopUp { amount_cents } => {
+            let product = top_up_product(&prices, currency).ok_or(CheckoutLineError::NotOffered)?;
+            Ok(CheckoutLine::Amount { product, amount_cents: *amount_cents })
+        }
+    }
+}
+
 async fn start(app: &AppHandle, state: &AppState, purchase: Purchase) -> Result<AttemptView, CmdError> {
     let (account_id, gateway) = ready(state)?;
-    if !gateway.offers(&purchase) {
-        return Err(CmdError::new("not_offered"));
-    }
+    // Re-read before every Buy: the line carries the gateway's own identifiers.
+    let line = match checkout_line(&gateway, &purchase).await {
+        Ok(line) => line,
+        Err(CheckoutLineError::NotOffered) => return Err(CmdError::new("not_offered")),
+        Err(CheckoutLineError::Gateway(e)) => return Err(failure(&e)),
+    };
     let mut attempt = PurchaseAttempt::new(purchase, account_id, crate::life::now() as i64);
     let mut attempts = state.account.attempts.lock().await;
     // Recorded before anything is sent: if the app dies mid-request, the same key is reused.
@@ -313,7 +371,7 @@ async fn start(app: &AppHandle, state: &AppState, purchase: Purchase) -> Result<
         attempts.retain(|a| a.id != attempt.id);
         return Err(CmdError::new("purchase_not_saved"));
     }
-    let result = create(&gateway, &mut attempt).await;
+    let result = create(&gateway, &line, &mut attempt).await;
     if let Some(stored) = attempts.iter_mut().find(|a| a.id == attempt.id) {
         *stored = attempt.clone();
     }
@@ -331,7 +389,17 @@ async fn advance(app: &AppHandle, state: &AppState, attempt_id: &str, reopen: bo
     let mut attempts = state.account.attempts.lock().await;
     let stored = attempts.iter_mut().find(|a| a.id == attempt_id && a.account_id == account_id).ok_or(CmdError::new("unknown_attempt"))?;
     let result = match stored.state.clone() {
-        AttemptState::Creating => create(&gateway, stored).await,
+        AttemptState::Creating => match checkout_line(&gateway, &stored.purchase).await {
+            Ok(line) => create(&gateway, &line, stored).await,
+            Err(CheckoutLineError::NotOffered) => {
+                let refused = CmdError::new("not_offered");
+                stored.refuse(refused.code);
+                Err(refused)
+            }
+            // A catalogue that could not be read leaves the attempt resumable, exactly as a
+            // transient creation failure does: the person can try again later.
+            Err(CheckoutLineError::Gateway(e)) => Err(failure(&e)),
+        },
         AttemptState::AwaitingPayment { session_id, .. } => match gateway.retrieve_checkout_session(&session_id).await {
             Ok(session) => stored.observe(&session).map_err(|e| failure(&e)),
             Err(e) => Err(failure(&e)),
@@ -355,10 +423,10 @@ async fn advance(app: &AppHandle, state: &AppState, attempt_id: &str, reopen: bo
 
 /// Creates the checkout for an attempt in `Creating`, retrying transient failures with the
 /// attempt's own idempotency key. A failure retrying cannot fix closes the attempt.
-async fn create(gateway: &PaymentGateway, attempt: &mut PurchaseAttempt) -> Result<(), CmdError> {
+async fn create(gateway: &PaymentGateway, line: &CheckoutLine, attempt: &mut PurchaseAttempt) -> Result<(), CmdError> {
     let mut last = None;
     for _ in 0..CREATE_TRIES {
-        match gateway.create_checkout_session(attempt).await {
+        match gateway.create_checkout_session(attempt, line).await {
             Ok(session) => return attempt.created(&session).map_err(|e| failure(&e)),
             Err(e) if e.is_transient() => {
                 info!("checkout creation will be retried: {:?} {}", e.kind, e.detail);
@@ -395,6 +463,43 @@ fn open_checkout(app: &AppHandle, attempt: &PurchaseAttempt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gateway_payments::{NotOffered, Price};
+
+    // A catalogue that could not be read offers nothing: the interface reads "not offered
+    // yet" and the person can refresh, rather than seeing an amount nobody gave.
+    #[test]
+    fn prices_unreachable_means_not_offered_not_guessed() {
+        let unreadable = Catalogue::unreadable();
+        let plan = PlanPricing { lookup_key: "cloud_pass_1m", owner_amount_cents: 500 };
+        assert_eq!(unreadable.offer(plan, "usd"), Offer::NotOffered(NotOffered::Unreachable));
+        assert_eq!(unreadable.top_up_product("usd"), None);
+
+        // The owner's table is not a fallback amount: only a returned price is an offer.
+        let readable = Catalogue::read(vec![Price {
+            id: "price_1".into(),
+            lookup_key: Some("cloud_pass_1m".into()),
+            unit_amount: Some(500),
+            currency: "usd".into(),
+            active: true,
+            product: None,
+        }]);
+        assert_eq!(readable.offer(plan, "usd"), Offer::Offered { price_id: "price_1".into(), amount_cents: 500 });
+    }
+
+    // The shape the Nuxt `Plan` type mirrors: the state carries the amount or the reason.
+    #[test]
+    fn a_plan_view_reads_offered_or_not_offered() {
+        let offered = PlanView { key: "cloud_pass_1m", months: 1, offer: Offer::Offered { price_id: "price_1".into(), amount_cents: 500 } };
+        assert_eq!(
+            serde_json::to_value(offered).unwrap(),
+            serde_json::json!({"key":"cloud_pass_1m","months":1,"state":"offered","price_id":"price_1","amount_cents":500})
+        );
+        let inactive = PlanView { key: "cloud_pass_3m", months: 3, offer: Offer::NotOffered(NotOffered::Inactive) };
+        assert_eq!(
+            serde_json::to_value(inactive).unwrap(),
+            serde_json::json!({"key":"cloud_pass_3m","months":3,"state":"not_offered","reason":"inactive"})
+        );
+    }
 
     #[test]
     fn the_attempt_view_hides_the_key_and_the_account() {

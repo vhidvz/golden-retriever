@@ -4,10 +4,18 @@ use crate::attempt::{Purchase, PurchaseAttempt};
 use crate::config::PaymentGatewayConfig;
 use crate::error::{PaymentError, PaymentErrorKind};
 use crate::form;
+use crate::prices::{CheckoutLine, Price};
 use crate::session::CheckoutSession;
 use reqwest::header::{AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER};
 use serde::Deserialize;
 use std::time::Duration;
+
+/// The processor's prices list: `{ "object": "list", "data": [...] }`, read leniently.
+#[derive(Deserialize)]
+struct PriceList {
+    #[serde(default)]
+    data: Vec<Price>,
+}
 
 pub struct PaymentGateway {
     cfg: PaymentGatewayConfig,
@@ -44,32 +52,41 @@ impl PaymentGateway {
         &self.cfg
     }
 
-    /// Whether this configuration can sell `purchase` at all, without sending anything.
-    pub fn offers(&self, purchase: &Purchase) -> bool {
-        self.form_for(purchase).is_ok()
+    /// The gateway's catalogue for `lookup_keys` (the processor allows at most 10).
+    /// `GET /v1/prices?lookup_keys[]=…`. The caller decides what is offered; this reads the
+    /// fields leniently and never filters by `active`, so an inactive price the gateway
+    /// returns is reported as inactive rather than as missing.
+    pub async fn prices(&self, lookup_keys: &[&str]) -> Result<Vec<Price>, PaymentError> {
+        if lookup_keys.len() > 10 {
+            return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "at most 10 lookup keys"));
+        }
+        let token = self.token()?;
+        let fields: Vec<(String, String)> = lookup_keys.iter().map(|key| ("lookup_keys[]".to_owned(), (*key).to_owned())).collect();
+        let mut url = self.cfg.endpoint("v1/prices");
+        url.set_query(Some(&form::encode(&fields)));
+        let req = self.http.get(url).header(AUTHORIZATION, format!("Bearer {token}")).header("Stripe-Version", &self.cfg.api_version);
+        let list = self.exchange::<PriceList>(req).await?;
+        Ok(list.data)
     }
 
-    /// The Checkout Session parameters for a purchase. Prices and products come from
-    /// configuration; the amount charged is always decided by the gateway.
-    fn form_for(&self, purchase: &Purchase) -> Result<Vec<(String, String)>, PaymentError> {
+    /// The Checkout Session parameters for an attempt and the line its offer produced. The
+    /// identifiers come from the gateway's catalogue; the amount charged is always decided by
+    /// the gateway.
+    fn form_for(&self, attempt: &PurchaseAttempt, line: &CheckoutLine) -> Result<Vec<(String, String)>, PaymentError> {
         let mut f: Vec<(String, String)> = vec![("line_items[0][quantity]".into(), "1".into())];
-        match purchase {
-            Purchase::TimePass { plan } => {
-                let price = self
-                    .cfg
-                    .plan_prices
-                    .get(plan)
-                    .ok_or_else(|| PaymentError::new(PaymentErrorKind::NotOffered, format!("no price configured for {plan}")))?;
-                f.push(("line_items[0][price]".into(), price.clone()));
+        match (line, &attempt.purchase) {
+            (CheckoutLine::Price { id }, Purchase::TimePass { plan }) => {
+                if id.trim().is_empty() {
+                    return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "a price id is required"));
+                }
+                f.push(("line_items[0][price]".into(), id.clone()));
                 f.push(("metadata[purchase]".into(), "time_pass".into()));
                 f.push(("metadata[plan]".into(), plan.clone()));
             }
-            Purchase::TopUp { amount_cents } => {
-                let product = self
-                    .cfg
-                    .top_up_product
-                    .as_ref()
-                    .ok_or_else(|| PaymentError::new(PaymentErrorKind::NotOffered, "no top-up product configured"))?;
+            (CheckoutLine::Amount { product, amount_cents }, Purchase::TopUp { .. }) => {
+                if product.trim().is_empty() {
+                    return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "a top-up needs a product"));
+                }
                 if *amount_cents <= 0 {
                     return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "a top-up must be positive"));
                 }
@@ -78,6 +95,9 @@ impl PaymentGateway {
                 f.push(("line_items[0][price_data][unit_amount]".into(), amount_cents.to_string()));
                 f.push(("metadata[purchase]".into(), "credit_top_up".into()));
             }
+            _ => {
+                return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "the checkout line does not match the purchase"));
+            }
         }
         Ok(f)
     }
@@ -85,9 +105,9 @@ impl PaymentGateway {
     /// `POST /v1/checkout/sessions` for an attempt in `Creating`. Safe to call again with
     /// the same attempt after any failure: the attempt's idempotency key makes the gateway
     /// return the checkout it already created.
-    pub async fn create_checkout_session(&self, attempt: &PurchaseAttempt) -> Result<CheckoutSession, PaymentError> {
+    pub async fn create_checkout_session(&self, attempt: &PurchaseAttempt, line: &CheckoutLine) -> Result<CheckoutSession, PaymentError> {
         let token = self.token()?;
-        let mut fields = self.form_for(&attempt.purchase)?;
+        let mut fields = self.form_for(attempt, line)?;
         fields.push(("mode".into(), "payment".into()));
         fields.push(("client_reference_id".into(), attempt.account_id.clone()));
         fields.push(("success_url".into(), self.cfg.success_url.to_string()));
@@ -123,7 +143,7 @@ impl PaymentGateway {
         self.cfg.token.as_deref().ok_or_else(|| PaymentError::new(PaymentErrorKind::NotSignedIn, "no credential configured"))
     }
 
-    async fn exchange(&self, req: reqwest::RequestBuilder) -> Result<CheckoutSession, PaymentError> {
+    async fn exchange<T: serde::de::DeserializeOwned>(&self, req: reqwest::RequestBuilder) -> Result<T, PaymentError> {
         let resp = req.send().await.map_err(|e| PaymentError::from_transport(&e))?;
         let status = resp.status().as_u16();
         let retry_after = resp

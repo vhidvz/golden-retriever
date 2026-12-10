@@ -1,7 +1,7 @@
 //! Connection settings for the payment gateway. No defaults for anything that names a
-//! place, a key or a price: until the real gateway is configured, payments are unavailable.
+//! place, a key or a limit: until the real gateway is configured, payments are unavailable.
+//! Prices do not live here: they come from the gateway by lookup key (D-009).
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 use thiserror::Error;
@@ -26,10 +26,6 @@ pub struct PaymentGatewayConfig {
     pub cancel_url: Url,
     /// ISO currency code, lower case.
     pub currency: String,
-    /// Plan key (`cloud_pass_1m`, …) → the gateway's price identifier.
-    pub plan_prices: BTreeMap<String, String>,
-    /// The product a free-amount top-up is sold as.
-    pub top_up_product: Option<String>,
     pub connect_timeout: Duration,
     pub request_timeout: Duration,
 }
@@ -40,7 +36,6 @@ impl fmt::Debug for PaymentGatewayConfig {
             .field("base_url", &self.base_url.as_str())
             .field("api_version", &self.api_version)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
-            .field("plans", &self.plan_prices.keys().collect::<Vec<_>>())
             .finish_non_exhaustive()
     }
 }
@@ -67,8 +62,6 @@ pub struct PaymentSettings<'a> {
     pub success_url: &'a str,
     pub cancel_url: &'a str,
     pub currency: &'a str,
-    pub plan_prices: BTreeMap<String, String>,
-    pub top_up_product: Option<String>,
 }
 
 impl PaymentGatewayConfig {
@@ -93,8 +86,6 @@ impl PaymentGatewayConfig {
             success_url,
             cancel_url,
             currency,
-            plan_prices: s.plan_prices.into_iter().filter(|(_, v)| !v.trim().is_empty()).collect(),
-            top_up_product: s.top_up_product.filter(|p| !p.trim().is_empty()),
             connect_timeout: Duration::from_secs(10),
             request_timeout: Duration::from_secs(30),
         })
@@ -160,8 +151,6 @@ pub(crate) fn test_settings(base: &str) -> PaymentSettings<'_> {
         success_url: "https://pay.buddy.app/done?session_id={CHECKOUT_SESSION_ID}",
         cancel_url: "https://pay.buddy.app/cancelled",
         currency: "USD",
-        plan_prices: BTreeMap::from([("cloud_pass_1m".to_owned(), "price_1m".to_owned())]),
-        top_up_product: Some("prod_credits".into()),
     }
 }
 

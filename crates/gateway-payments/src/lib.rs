@@ -14,6 +14,8 @@
 //! - a browser redirect proves nothing: an attempt is "confirmed" only when the session read
 //!   back from the gateway says it is paid, and access itself changes only when the server's
 //!   entitlement view does;
+//! - prices come from the gateway by lookup key, and a plan is offered only at the owner's
+//!   amount ([`prices`]);
 //! - nothing here knows about Buddy, accounts or the interface, and no secret key is ever
 //!   held by the app.
 
@@ -22,6 +24,7 @@ mod client;
 mod config;
 mod error;
 mod form;
+pub mod prices;
 mod session;
 
 pub use attempt::safe_checkout_url;
@@ -29,4 +32,5 @@ pub use attempt::{AttemptState, Purchase, PurchaseAttempt};
 pub use client::PaymentGateway;
 pub use config::{ConfigError, PaymentGatewayConfig, PaymentSettings, TESTED_API_VERSION};
 pub use error::{PaymentError, PaymentErrorKind};
+pub use prices::{Catalogue, CheckoutLine, NotOffered, Offer, PlanPricing, Price, TOP_UP_LOOKUP_KEY, offer_for_plan, top_up_product};
 pub use session::{CheckoutSession, PaymentStatus, SessionStatus};

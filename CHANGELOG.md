@@ -46,9 +46,15 @@ The foundation of the Tauri app, the successor to the Linux-only Golden Retrieve
 
 - The desktop interface is Nuxt 4 + Tailwind, statically generated into the panel and overlay
   documents; React and the Vite front-end project are gone. No user-visible feature change.
+- Plan prices now come from the payment gateway by lookup key; a plan is offered only at the
+  owner's price. A settings file that still has `plan_prices` or `top_up_product` is invalid,
+  with the reason shown in the interface in both languages.
 
 ### Verification
 
 - P1 (2026-12-10, Linux): 240 Rust tests passed (1 ignored) and 41 Nuxt tests in 7 files; type
   check, static generation and the brand check are clean. No dependency was added. Windows and
   CI have not run.
+- T2.1 (2026-12-10, Linux): 250 Rust tests passed (1 ignored) and 43 Nuxt tests in 7 files; the
+  lookup-key prices, the owner-price offer states and the old-settings reason in en/fa are
+  covered. No dependency was added; Windows and CI have not run.

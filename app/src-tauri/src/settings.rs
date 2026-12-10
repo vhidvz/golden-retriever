@@ -10,9 +10,13 @@ use buddy_account::{AccountSession, Cents, SecretToken, TopUpLimits};
 use gateway_models::{ModelGateway, ModelGatewayConfig};
 use gateway_payments::{PaymentGateway, PaymentGatewayConfig, PaymentSettings};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Why a file that still carries plan prices or the top-up product is refused (D-009). The
+/// sentence is logged; the interface words the `prices_moved_to_gateway` reason code.
+pub const PRICES_MOVED_TO_GATEWAY: &str =
+    "Prices now come from the payment gateway. Remove `plan_prices` and `top_up_product` from the settings file.";
 
 /// How far a gateway is set up, as the interface sees it. `Configured` says only that the
 /// settings are well formed; whether the service answers is reported separately.
@@ -51,10 +55,6 @@ struct PaymentSection {
     success_url: String,
     cancel_url: String,
     currency: String,
-    #[serde(default)]
-    plan_prices: BTreeMap<String, String>,
-    #[serde(default)]
-    top_up_product: Option<String>,
     #[serde(default)]
     top_up_min_cents: Option<i64>,
     #[serde(default)]
@@ -97,9 +97,17 @@ impl Connections {
             info!("no connection settings at {}", file.display());
             return out;
         }
-        let parsed =
-            std::fs::read_to_string(file).map_err(|e| e.to_string()).and_then(|text| serde_json::from_str::<File>(&text).map_err(|e| e.to_string()));
-        let parsed = match parsed {
+        let text = match std::fs::read_to_string(file) {
+            Ok(text) => text,
+            Err(e) => {
+                warning!("connection settings unreadable: {e}");
+                let reason = Setup::Invalid { reason: "file".into() };
+                out.models = reason.clone();
+                out.payments = reason;
+                return out;
+            }
+        };
+        let (parsed, old_prices) = match parse(&text) {
             Ok(parsed) => parsed,
             Err(e) => {
                 warning!("connection settings unreadable: {e}");
@@ -122,20 +130,40 @@ impl Connections {
             }
         }
         if let Some(section) = parsed.payment_gateway {
-            match payment_gateway(&section, token) {
-                Ok((client, limits)) => {
-                    out.payments = Setup::Configured;
-                    out.payment_gateway = Some(Arc::new(client));
-                    out.top_up = limits;
-                }
-                Err(reason) => {
-                    warning!("payment connection settings invalid: {reason}");
-                    out.payments = Setup::Invalid { reason };
+            if old_prices {
+                // The rest of the section may be fine, but a file that still carries prices
+                // is refused whole: silently ignoring them would sell at an unexpected price.
+                warning!("payment connection settings invalid: {PRICES_MOVED_TO_GATEWAY}");
+                out.payments = Setup::Invalid { reason: "prices_moved_to_gateway".into() };
+            } else {
+                match payment_gateway(&section, token) {
+                    Ok((client, limits)) => {
+                        out.payments = Setup::Configured;
+                        out.payment_gateway = Some(Arc::new(client));
+                        out.top_up = limits;
+                    }
+                    Err(reason) => {
+                        warning!("payment connection settings invalid: {reason}");
+                        out.payments = Setup::Invalid { reason };
+                    }
                 }
             }
         }
         out
     }
+}
+
+/// Reads the file, naming the two price keys that moved to the gateway before the strict
+/// parse. Unknown keys are still refused by `File`'s `deny_unknown_fields`.
+fn parse(text: &str) -> Result<(File, bool), String> {
+    let mut value: serde_json::Value = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let mut old_prices = false;
+    if let Some(section) = value.get_mut("payment_gateway").and_then(|section| section.as_object_mut()) {
+        old_prices = section.remove("plan_prices").is_some();
+        old_prices |= section.remove("top_up_product").is_some();
+    }
+    let parsed = serde_json::from_value(value).map_err(|e| e.to_string())?;
+    Ok((parsed, old_prices))
 }
 
 fn model_gateway(s: &ModelSection, token: Option<String>) -> Result<ModelGateway, String> {
@@ -153,8 +181,6 @@ fn payment_gateway(s: &PaymentSection, token: Option<String>) -> Result<(Payment
         success_url: &s.success_url,
         cancel_url: &s.cancel_url,
         currency: &s.currency,
-        plan_prices: s.plan_prices.clone(),
-        top_up_product: s.top_up_product.clone(),
     })
     .map_err(|e| e.to_string())?;
     let defaults = TopUpLimits::default();
@@ -205,8 +231,7 @@ mod tests {
               "payment_gateway": {
                 "base_url": "http://127.0.0.1:9", "api_version": "2026-11-18.endive",
                 "success_url": "http://127.0.0.1:9/done", "cancel_url": "http://127.0.0.1:9/cancel",
-                "currency": "USD", "plan_prices": { "cloud_pass_1m": "price_1" },
-                "top_up_product": "prod_1", "top_up_min_cents": 300
+                "currency": "USD", "top_up_min_cents": 300
               }
             }"#,
         );
@@ -215,6 +240,34 @@ mod tests {
         assert_eq!(c.payments, Setup::Configured);
         assert_eq!(c.top_up.min, Cents(300));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    // Review Focus 4: an old file is refused with a reason the interface can word, and the
+    // model section still loads.
+    #[test]
+    fn old_settings_with_plan_prices_are_invalid_with_a_reason() {
+        for (key, value) in [("plan_prices", r#"{ "cloud_pass_1m": "price_1" }"#), ("top_up_product", r#""prod_1""#)] {
+            let text = format!(
+                r#"{{
+                  "model_gateway": {{ "base_url": "http://127.0.0.1:9/api/v1", "contract": "v1" }},
+                  "payment_gateway": {{
+                    "base_url": "http://127.0.0.1:9", "api_version": "2026-11-18.endive",
+                    "success_url": "http://127.0.0.1:9/done", "cancel_url": "http://127.0.0.1:9/cancel",
+                    "currency": "USD", "{key}": {value}
+                  }}
+                }}"#
+            );
+            let (dir, file) = write(&text);
+            let c = Connections::load(&file, None);
+            assert_eq!(c.payments, Setup::Invalid { reason: "prices_moved_to_gateway".into() }, "{key}");
+            assert!(c.payment_gateway.is_none(), "{key}: nothing is built from an old file");
+            assert_eq!(c.models, Setup::Configured, "{key}: the model section is unaffected");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        assert_eq!(
+            PRICES_MOVED_TO_GATEWAY,
+            "Prices now come from the payment gateway. Remove `plan_prices` and `top_up_product` from the settings file."
+        );
     }
 
     #[test]

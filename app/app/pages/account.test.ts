@@ -52,7 +52,7 @@ const SIGNED_OUT = {
   signed_in: false,
   account_id: null,
   payments: { state: "not_configured" },
-  plans: [{ key: "month", months: 1, price_cents: 500, offered: true }],
+  plans: [{ key: "month", months: 1, state: "not_offered", reason: "unreachable" }],
   top_up: { min_cents: 500, max_cents: 10_000, offered: true },
   entitlements: {
     time_pass: { state: "unknown" },
@@ -68,8 +68,8 @@ const SIGNED_IN = {
   account_id: "acc-1",
   payments: { state: "configured" },
   plans: [
-    { key: "month", months: 1, price_cents: 500, offered: true },
-    { key: "quarter", months: 3, price_cents: 1200, offered: false },
+    { key: "month", months: 1, state: "offered", price_id: "price_month", amount_cents: 500 },
+    { key: "quarter", months: 3, state: "not_offered", reason: "amount_differs" },
   ],
   top_up: { min_cents: 500, max_cents: 10_000, offered: true },
   entitlements: {
@@ -127,7 +127,7 @@ const NO_TOP_UP = {
   ],
 };
 
-const INVALID_PAYMENTS = { ...SIGNED_IN, payments: { state: "invalid" } };
+const INVALID_PAYMENTS = { ...SIGNED_IN, payments: { state: "invalid", reason: "prices_moved_to_gateway" } };
 
 /** Replaces the window timers with a capturing stub and returns their bookkeeping. */
 function installTimers() {
@@ -212,7 +212,8 @@ describe("Account", () => {
     expect(text).toContain("1 month");
     expect(text).toContain("$5.00");
     expect(text).toContain("3 months");
-    expect(text).toContain("$12.00");
+    // SC-16: a plan whose gateway price is not the owner's shows no amount and no Buy.
+    expect(text).not.toContain("$12.00");
 
     const buy = wrapper.findAll(".plan button");
     expect(buy).toHaveLength(2);
@@ -270,18 +271,56 @@ describe("Account", () => {
     wrapper.unmount();
   });
 
-  it("says the payment settings are invalid", async () => {
+  it("says the payment settings are invalid, with the moved-prices words and no raw code", async () => {
     apiMock.accountOverview.mockImplementation(respond(INVALID_PAYMENTS));
     apiMock.accountRefresh.mockImplementation(respond(INVALID_PAYMENTS));
 
     const wrapper = await mountSuspended(App, { route: "/account" });
     await flushPromises();
 
-    expect(wrapper.text()).toContain("Payment settings are invalid.");
+    const text = wrapper.text();
+    expect(text).toContain("Payment settings are invalid.");
+    // Review Focus 4: the person is told which keys to remove.
+    expect(text).toContain(
+      "Prices now come from the payment gateway. Remove `plan_prices` and `top_up_product` from the settings file.",
+    );
+    expect(text).not.toContain("prices_moved_to_gateway");
     const buy = wrapper.findAll(".plan button");
     expect((buy[0]!.element as HTMLButtonElement).disabled).toBe(true);
 
     wrapper.unmount();
+  });
+
+  it("shows the moved-prices reason in Persian, never the raw code", async () => {
+    apiMock.setupInfo.mockResolvedValue(SETUP);
+    apiMock.accountOverview.mockImplementation(respond(INVALID_PAYMENTS));
+    apiMock.accountRefresh.mockImplementation(respond(INVALID_PAYMENTS));
+
+    // The language is shared state; switch it through the Settings page, as a person would.
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    const text = wrapper.text();
+    expect(text).toContain("قیمت‌ها اکنون از درگاه پرداخت می‌آیند. `plan_prices` و `top_up_product` را از فایل تنظیمات حذف کنید.");
+    expect(text).not.toContain("prices_moved_to_gateway");
+    wrapper.unmount();
+
+    // The language is shared state; leave it as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
   });
 
   it("polls an awaiting purchase every five seconds and stops on unmount", async () => {
