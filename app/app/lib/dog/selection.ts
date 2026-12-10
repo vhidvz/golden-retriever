@@ -85,8 +85,12 @@ function spec(name: string) {
   return clip;
 }
 
-/** The clip the core's activity asks for, and the posture it is drawn in. */
-function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
+/**
+ * The clip the core's activity asks for, and the posture it is drawn in. The engine uses it
+ * as the synthetic previous clip on its first shot, so a dog whose activity was already under
+ * way resumes that clip instead of playing a posture transition he never made.
+ */
+export function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
   // Resting activities honor the variant: lie 1 is the side lie, sleep 1 and 2 are the curl
   // and the chin (dog-motion.md 7.1). The posture argument only picks a yawn's clip.
   if (RESTING_ACTIVITIES.has(state.activity)) {

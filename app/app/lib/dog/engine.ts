@@ -8,7 +8,7 @@
 
 import type { StateMsg } from "../api";
 import { CLIPS } from "./catalog";
-import { PLAYBACK_MAX, PLAYBACK_MIN, lookForEvent, nextClip } from "./selection";
+import { PLAYBACK_MAX, PLAYBACK_MIN, lookForEvent, nextClip, targetClip } from "./selection";
 import type { LookAt } from "./selection";
 import type { DogEvent, Gaze, Shot } from "./types";
 
@@ -91,18 +91,36 @@ export class DogEngine {
       this.lookGaze = lookForEvent(at, this.seed);
     }
 
+    // On the first shot, seed the selector with the activity's own clip: an overlay that
+    // mounted mid-activity resumes that clip instead of playing a posture change he never
+    // made. The synthetic previous posture is the target's, so no transition is chosen,
+    // while an active look still applies because he is settled in it.
+    let previous = this.clip;
+    let previousElapsed = this.elapsed;
+    let resumed: number | null = null;
+    if (previous === null) {
+      const target = targetClip(state, "stand");
+      const targetSpec = CLIPS[target.clip];
+      if (!targetSpec) throw new Error(`no clip "${target.clip}" in the catalog`);
+      resumed = this.takeResume(state, targetSpec.seconds, targetSpec.loop);
+      previous = target.clip;
+      previousElapsed = targetSpec.loop ? (resumed ?? 0) : 0;
+    }
+
     const choice = nextClip({
       state,
       now: this.now,
-      previous: this.clip,
-      previousElapsed: this.elapsed,
+      previous,
+      previousElapsed,
       lookUntil: this.lookUntil,
       lookGaze: this.lookGaze,
     });
     const spec = CLIPS[choice.clip];
     if (!spec) throw new Error(`no clip "${choice.clip}" in the catalog`);
 
-    const resumed = this.takeResume(state, spec.seconds, spec.loop);
+    // A new activity instance seen while a shot is already showing is resumed onto the clip
+    // the selector chose for it.
+    if (this.clip !== null) resumed = this.takeResume(state, spec.seconds, spec.loop);
 
     if (choice.clip !== this.clip) {
       if (this.clip !== null) {

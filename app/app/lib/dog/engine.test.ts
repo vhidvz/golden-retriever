@@ -24,6 +24,14 @@ describe("DogEngine", () => {
     expect(shot.clipElapsed).toBeLessThanOrEqual(4.1);
   });
 
+  it("resumes a sit into its idle instead of a posture transition", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "sit", started: 997, planned_secs: 10 });
+    const shot = engine.advance(1 / 30, s, []);
+    expect(shot.clip).toBe("sit_idle");
+    expect(shot.clip).not.toBe("stand_to_sit");
+  });
+
   it("clamps a huge dt so a sleep-resume does not fast-forward the clip", () => {
     const engine = new DogEngine({ seed: 1 });
     engine.advance(1 / 30, state({ activity: "sit" }), []);
