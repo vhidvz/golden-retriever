@@ -3,7 +3,7 @@ import { requestStates, settlements } from "./api";
 import { dictionaries, fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
 
 // Brand names the interface must never show (requirements NFR-BRAND-1). The same list is
-// enforced over the source tree by scripts/check-ui-brands.mjs.
+// enforced over the source tree by the superrepo's .scripts/gates/check-ui-brands.mjs.
 const FORBIDDEN = [/stripe/i, /open\s*router/i, /ollama/i];
 
 function leaves(value: unknown, path = ""): Array<[string, string]> {

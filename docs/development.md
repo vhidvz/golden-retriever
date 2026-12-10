@@ -137,13 +137,23 @@ checked and shown separately. Credentials never go in this file. The superrepo's
 cargo test --workspace                        # every Rust crate, including the app shell
 cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
-(cd app && pnpm typecheck && pnpm test)       # front end: 37 tests in 7 files
+(cd app && pnpm typecheck && pnpm test)       # front end: typecheck and tests
 (cd app && pnpm generate)                     # app/dist: index.html + overlay/index.html
-node scripts/check-ui-brands.mjs              # no vendor names in the interface
 ```
 
-CI runs all of these on Windows and Linux for every push and pull request
-(`.github/workflows/ci.yml`).
+`CHANGELOG.md` follows [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/): one
+line per change under the six sections, each entry ending `. @vhidvz` and at most 132 characters,
+with the version link references at the foot. The gate is shared in the superrepo
+(`.scripts/gates/check-changelog.mjs`) and covers every Buddy and the server: from the superrepo
+root run `node .scripts/gates/check-changelog.mjs --repo golden-retriever` (or `--all`). The
+rule is in the superrepo's `.claude/rules/git-workflow.md` → *CHANGELOG*.
+
+The brand check is shared the same way: `node .scripts/gates/check-ui-brands.mjs --mount
+golden-retriever` from the superrepo root. A standalone clone of this repository does not carry
+the superrepo gates.
+
+CI runs the checks above on Windows and Linux for every push and pull request
+(`.github/workflows/ci.yml`); the shared gates run from the superrepo before `task-finish`.
 
 The gateway clients are tested against `crates/http-stub`, a scripted local HTTP server. The
 tests cover streaming cut at every byte, mid-stream errors, timeouts, retries with the same
