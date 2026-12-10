@@ -74,6 +74,7 @@ function fakeContext() {
     fillStyle: "",
     strokeStyle: "",
     lineWidth: 0,
+    globalAlpha: 1,
     setTransform: vi.fn(),
     clearRect: vi.fn(),
     save: vi.fn(),
@@ -88,6 +89,7 @@ function fakeContext() {
     stroke: vi.fn(),
     fillRect: vi.fn(),
     arc: vi.fn(),
+    drawImage: vi.fn(),
   };
 }
 
@@ -103,11 +105,21 @@ const realHeight = window.innerHeight;
 let frames: FrameRequestCallback[] = [];
 let cancelled: number[] = [];
 let contextSpy: ReturnType<typeof vi.spyOn> | null = null;
+let warnSpy: ReturnType<typeof vi.spyOn> | null = null;
 
 beforeEach(() => {
   vi.resetAllMocks();
-  tauri.invoke.mockResolvedValue(JSON.parse(JSON.stringify(STATUS)));
-  tauri.listen.mockResolvedValue(vi.fn());
+  // Only `life_status` exists in this task's core; `dog_assets_base` arrives in Task 9, so
+  // the overlay must fall back to the fixture and then to the vector body.
+  tauri.invoke.mockImplementation((command: string) => {
+    if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+    return Promise.reject(new Error(`unknown command ${command}`));
+  });
+  tauri.listen.mockImplementation(async () => vi.fn());
+  // The fixture is not built in this task either: the network path fails like an offline
+  // machine, and the vector body carries the overlay.
+  vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("offline")));
+  warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
 
   // The overlay's loop must be observable, not run: capture the callbacks and hand back a
   // fixed id. Happy-dom's 2d context is null, which is the guard under test.
@@ -136,6 +148,9 @@ beforeEach(() => {
 afterEach(() => {
   contextSpy?.mockRestore();
   contextSpy = null;
+  warnSpy?.mockRestore();
+  warnSpy = null;
+  vi.unstubAllGlobals();
   if (realDpr) Object.defineProperty(window, "devicePixelRatio", realDpr);
   if (realRaf) Object.defineProperty(window, "requestAnimationFrame", realRaf);
   if (realCancel) Object.defineProperty(window, "cancelAnimationFrame", realCancel);
@@ -144,13 +159,15 @@ afterEach(() => {
 });
 
 describe("Overlay page", () => {
-  it("asks for the initial state and follows exactly one buddy-state listener", async () => {
+  it("asks for the initial state and follows buddy-state and buddy-event", async () => {
     const wrapper = await mountSuspended(App, { route: "/overlay" });
     await flushPromises();
 
     expect(tauri.invoke).toHaveBeenCalledWith("life_status");
-    expect(tauri.listen).toHaveBeenCalledTimes(1);
+    expect(tauri.invoke).toHaveBeenCalledWith("dog_assets_base");
+    expect(tauri.listen).toHaveBeenCalledTimes(2);
     expect(tauri.listen).toHaveBeenCalledWith("buddy-state", expect.any(Function));
+    expect(tauri.listen).toHaveBeenCalledWith("buddy-event", expect.any(Function));
 
     wrapper.unmount();
   });
@@ -172,7 +189,7 @@ describe("Overlay page", () => {
     wrapper.unmount();
   });
 
-  it("unmounts cleanly: stops the listener, cancels the frame and draws without a context", async () => {
+  it("unmounts cleanly: unlistens both events, cancels the frame and draws without a context", async () => {
     const unlisten = vi.fn();
     tauri.listen.mockResolvedValue(unlisten);
 
@@ -184,7 +201,7 @@ describe("Overlay page", () => {
     expect(() => frames[0]!(performance.now())).not.toThrow();
 
     wrapper.unmount();
-    expect(unlisten).toHaveBeenCalledTimes(1);
+    expect(unlisten).toHaveBeenCalledTimes(2);
     expect(cancelled).toContain(FRAME_ID);
   });
 
@@ -197,7 +214,8 @@ describe("Overlay page", () => {
     expect(tauri.listen).toHaveBeenCalledTimes(1);
 
     // The page goes away while `listen` is still pending: the listener must not be left
-    // registered, and no frame may be started once it arrives.
+    // registered, and no frame may be started once it arrives. The second listener is
+    // never requested, because the first resolution finds the component disposed.
     wrapper.unmount();
     const unlisten = vi.fn();
     pending.resolve(unlisten);
@@ -232,7 +250,7 @@ describe("Overlay page", () => {
     }
   });
 
-  it("draws the life_status payload and follows the buddy-state payload", async () => {
+  it("draws the vector body from life_status, follows state and carries event payloads", async () => {
     const context = fakeContext();
     contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
     contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
@@ -240,22 +258,34 @@ describe("Overlay page", () => {
     const wrapper = await mountSuspended(App, { route: "/overlay" });
     await flushPromises();
 
-    // The initial snapshot reached the drawing: the body is painted, not skipped as when
-    // the state is missing. (The 2d context is fake; every drawing call is recorded.)
+    // `dog_assets_base` and the fixture both fail in this environment, so the vector body
+    // is what draws the life_status snapshot.
     const draw = frames[0]!;
     draw(performance.now());
-    expect(context.clearRect).toHaveBeenCalledTimes(1);
+    expect(context.clearRect).toHaveBeenCalled();
     expect(context.fill).toHaveBeenCalled();
 
-    // The event payload replaces the state: a hidden buddy clears the strip and draws
-    // nothing, which proves the listener's payload is what the frame reads.
-    const onEvent = tauri.listen.mock.calls[0]![1] as (event: { payload: StateMsg }) => void;
+    // The event payload replaces the state: a hidden buddy draws nothing, and the loop is
+    // stopped until a visible state wakes it.
+    const onState = tauri.listen.mock.calls.find(([name]) => name === "buddy-state")![1] as (
+      event: { payload: StateMsg },
+    ) => void;
     context.fill.mockClear();
     context.clearRect.mockClear();
-    onEvent({ payload: state({ hidden: true }) });
+    onState({ payload: state({ hidden: true }) });
     draw(performance.now() + 16);
-    expect(context.clearRect).toHaveBeenCalledTimes(1);
     expect(context.fill).not.toHaveBeenCalled();
+
+    // A one-off event payload is queued for the engine and must never throw.
+    const onEvent = tauri.listen.mock.calls.find(([name]) => name === "buddy-event")![1] as (
+      event: { payload: unknown },
+    ) => void;
+    expect(() => onEvent({ payload: { name: "vocalize", args: { kind: "bark" } } })).not.toThrow();
+
+    // A visible state starts the loop again and the body is drawn once more.
+    onState({ payload: state({ hidden: false }) });
+    frames[frames.length - 1]!(performance.now() + 32);
+    expect(context.fill).toHaveBeenCalled();
 
     wrapper.unmount();
   });

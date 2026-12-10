@@ -1,0 +1,329 @@
+<script setup lang="ts">
+import { onMounted, onUnmounted, ref } from "vue";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import type { BuddyEvent, LifeStatus, StateMsg } from "~/lib/api";
+import { createFrameCache } from "~/lib/dog/assets";
+import type { FrameCache } from "~/lib/dog/assets";
+import { DogEngine } from "~/lib/dog/engine";
+import { parseManifest } from "~/lib/dog/manifest";
+import { planDraw, setFor } from "~/lib/dog/plan";
+import type { DrawFrame } from "~/lib/dog/plan";
+import type { AssetSet, DogEvent, Manifest, Shot } from "~/lib/dog/types";
+import { drawVectorDog } from "~/lib/dog/vector";
+import { easeX, targetX } from "~/lib/frame";
+
+// The overlay renderer: a transparent, click-through strip along the bottom of the screen.
+// It plays the engine's shot as baked frames from the picture manifest, and falls back to the
+// vector body (lib/dog/vector.ts) whenever a manifest, clip or frame is not available, so the
+// overlay is never blank. The drawing itself is pure in lib/dog/plan.ts and assets.ts; this
+// component owns the manifest lookup, the clock and the listeners.
+
+/** The development fixture Task 9 adds under app/public/dog-fixture. */
+const FIXTURE_BASE = "/dog-fixture";
+/** Awake-asleep: the breathing clips need no more than this while he is asleep. */
+const SLEEP_FPS = 15;
+/** The cadence while the machine reports a high load. */
+const BUSY_FPS = 30;
+/** Above this `state.load`, the loop draws at BUSY_FPS. */
+const BUSY_LOAD = 0.7;
+
+const stage = ref<HTMLCanvasElement | null>(null);
+
+let ctx: CanvasRenderingContext2D | null = null;
+let state: StateMsg | null = null;
+/** The one-off events since the last drawn frame; handed to the engine, then cleared. */
+let events: DogEvent[] = [];
+
+/** The engine is constructed once; it owns its clock and survives across state messages. */
+const engine = new DogEngine();
+/** One decoded-frame cache for the component's life; nothing loads until a manifest exists. */
+const cache: FrameCache = createFrameCache();
+
+/** The manifest base the frame paths are relative to, e.g. `/dog-fixture`. */
+let base = "";
+let manifest: Manifest | null = null;
+/** The set being drawn, and the one fading out until the engine's fade reaches zero. */
+let set: AssetSet | null = null;
+let previousSet: AssetSet | null = null;
+let previousShot: Shot | null = null;
+/** The shot of the last drawn frame, so a change of set can fade from it. */
+let lastShot: Shot | null = null;
+/** The picture last actually drawn, kept across a frame that is missing. */
+let lastDrawn: { image: ImageBitmap; frame: DrawFrame } | null = null;
+/** One warning per missing URL, never one per frame. */
+const warned = new Set<string>();
+
+let shownX = -1;
+let lastTick = 0;
+let lastDraw = 0;
+let frame = 0;
+let disposed = false;
+let stops: Array<() => void> = [];
+
+function resize(): void {
+  const canvas = stage.value;
+  if (!canvas) return;
+  const ratio = window.devicePixelRatio || 1;
+  canvas.width = Math.round(window.innerWidth * ratio);
+  canvas.height = Math.round(window.innerHeight * ratio);
+  ctx?.setTransform(ratio, 0, 0, ratio, 0, 0);
+}
+
+function clear(): void {
+  ctx?.clearRect(0, 0, window.innerWidth, window.innerHeight);
+}
+
+/** Stop the clock. A hidden or ducked dog draws nothing until a state wakes him. */
+function stopLoop(): void {
+  if (frame !== 0) {
+    cancelAnimationFrame(frame);
+    frame = 0;
+  }
+}
+
+/** Keep the clock running. It never runs while the dog is hidden or ducked. */
+function schedule(): void {
+  if (disposed || frame !== 0) return;
+  if (!state || state.hidden || state.ducked) return;
+  frame = requestAnimationFrame(draw);
+}
+
+/** The minimum time between draws at this state's cadence (0 = every animation frame). */
+function minInterval(s: StateMsg): number {
+  if (s.activity === "sleep") return 1000 / SLEEP_FPS;
+  if (s.load > BUSY_LOAD) return 1000 / BUSY_FPS;
+  return 0;
+}
+
+/** Draw one decoded frame, mirrored around its own centre when the dog faces left. */
+function drawSprite(image: ImageBitmap, drawFrame: DrawFrame): void {
+  if (!ctx) return;
+  ctx.save();
+  ctx.globalAlpha = drawFrame.alpha;
+  if (drawFrame.mirrored) {
+    ctx.translate(drawFrame.dx + drawFrame.dw, drawFrame.dy);
+    ctx.scale(-1, 1);
+    ctx.drawImage(image, 0, 0, drawFrame.dw, drawFrame.dh);
+  } else {
+    ctx.drawImage(image, drawFrame.dx, drawFrame.dy, drawFrame.dw, drawFrame.dh);
+  }
+  ctx.restore();
+}
+
+/** Ask the cache for a frame once; a success redraws, a failure warns once per URL. */
+function request(url: string): void {
+  void cache.get(url).then(
+    () => schedule(),
+    (error: unknown) => {
+      if (warned.has(url)) return;
+      warned.add(url);
+      console.warn(`dog: cannot load ${url}; keeping the last frame`, error);
+    },
+  );
+}
+
+/**
+ * The frames of one drawn shot. The new set's frame is requested first; while it is missing
+ * the last drawn picture (or the vector body) stands in, and the previous set's frame fades
+ * out over it when a change of set coincides with a clip crossfade.
+ */
+function drawShot(s: StateMsg, shot: Shot, now: number): void {
+  if (!ctx) return;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+
+  let plan: DrawFrame[] = [];
+  if (manifest !== null && set !== null) {
+    plan = planDraw({
+      state: s,
+      shot,
+      set,
+      previousSet,
+      previousShot,
+      width,
+      height,
+      shownX,
+    });
+  }
+  lastShot = shot;
+  if (shot.fade === 0) {
+    previousSet = null;
+    previousShot = null;
+  }
+
+  if (plan.length === 0) {
+    drawVectorDog(ctx, s, now, shownX, width, height);
+    return;
+  }
+
+  const urls = plan.map((drawFrame) => `${base}/${drawFrame.url}`);
+  const primary = cache.peek(urls[0]!);
+  if (primary === undefined) {
+    request(urls[0]!);
+    if (urls.length > 1) request(urls[1]!);
+    if (lastDrawn !== null) drawSprite(lastDrawn.image, lastDrawn.frame);
+    else drawVectorDog(ctx, s, now, shownX, width, height);
+    return;
+  }
+
+  for (const [index, drawFrame] of plan.entries()) {
+    const url = urls[index]!;
+    const image = cache.peek(url);
+    if (image === undefined) {
+      request(url);
+      continue;
+    }
+    drawSprite(image, drawFrame);
+    if (index === 0) lastDrawn = { image, frame: drawFrame };
+  }
+}
+
+function draw(now: number): void {
+  frame = 0;
+  if (disposed) return;
+  schedule();
+  if (!ctx) return;
+
+  const s = state;
+  if (!s) {
+    clear();
+    return;
+  }
+  if (s.hidden || s.ducked) {
+    clear();
+    stopLoop();
+    return;
+  }
+  // The last drawn frame stays on screen between throttled draws; clearing here would blink.
+  if (now - lastDraw < minInterval(s)) return;
+
+  const dt = Math.min(0.1, (now - lastTick) / 1000);
+  lastTick = now;
+  lastDraw = now;
+  const width = window.innerWidth;
+  const target = targetX(s, width);
+  shownX = shownX < 0 ? target : easeX(shownX, target, dt);
+
+  if (manifest !== null) {
+    const next = setFor(manifest, s.growth, set);
+    if (set === null) {
+      set = next;
+    } else if (next !== set) {
+      previousSet = set;
+      previousShot = lastShot;
+      set = next;
+    }
+  }
+
+  const shot = engine.advance(dt, s, events);
+  events = [];
+  clear();
+  drawShot(s, shot, now);
+}
+
+/** Read and validate a manifest; any failure (network, HTTP, schema) rejects. */
+async function fetchManifest(url: string): Promise<Manifest> {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`${url}: HTTP ${response.status}`);
+  return parseManifest(await response.json());
+}
+
+/**
+ * Resolve the pictures: the installed base and its manifest first, then the development
+ * fixture. A failure of both leaves the vector body in charge; it never blanks the overlay.
+ */
+async function loadManifest(): Promise<void> {
+  try {
+    const resolved = await invoke<string>("dog_assets_base");
+    if (disposed) return;
+    manifest = await fetchManifest(`${resolved.replace(/\/+$/, "")}/manifest.json`);
+    base = resolved.replace(/\/+$/, "");
+    return;
+  } catch {
+    // The command or the installed manifest is not there yet (Task 9): try the fixture.
+  }
+  if (disposed) return;
+  try {
+    manifest = await fetchManifest(`${FIXTURE_BASE}/manifest.json`);
+    base = FIXTURE_BASE;
+  } catch (error) {
+    manifest = null;
+    set = null;
+    previousSet = null;
+    previousShot = null;
+    lastDrawn = null;
+    console.warn("dog: no picture manifest; drawing the vector body", error);
+  }
+}
+
+async function initialize(): Promise<void> {
+  try {
+    const status = await invoke<LifeStatus>("life_status");
+    state = status.state;
+  } catch {
+    // The core will push a state shortly; until then nothing is drawn.
+  }
+  if (disposed) return;
+
+  let stopState: (() => void) | null = null;
+  try {
+    stopState = await listen<StateMsg>("buddy-state", (event) => {
+      state = event.payload;
+      if (state.hidden || state.ducked) {
+        stopLoop();
+        clear();
+      } else {
+        schedule();
+      }
+    });
+  } catch {
+    return;
+  }
+  if (disposed) {
+    stopState();
+    return;
+  }
+
+  let stopEvent: (() => void) | null = null;
+  try {
+    stopEvent = await listen<BuddyEvent>("buddy-event", (event) => {
+      events.push(event.payload);
+    });
+  } catch {
+    stopState();
+    return;
+  }
+  if (disposed) {
+    stopState();
+    stopEvent();
+    return;
+  }
+
+  stops = [stopState, stopEvent];
+  lastTick = performance.now();
+  schedule();
+  void loadManifest();
+}
+
+onMounted(() => {
+  ctx = stage.value?.getContext("2d") ?? null;
+  lastTick = performance.now();
+  lastDraw = 0;
+  resize();
+  window.addEventListener("resize", resize);
+  void initialize();
+});
+
+onUnmounted(() => {
+  disposed = true;
+  stopLoop();
+  for (const stop of stops) stop();
+  stops = [];
+  window.removeEventListener("resize", resize);
+});
+</script>
+
+<template>
+  <canvas ref="stage" class="overlay-canvas" />
+</template>

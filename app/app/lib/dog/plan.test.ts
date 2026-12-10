@@ -1,0 +1,116 @@
+import { describe, expect, it } from "vitest";
+import type { Manifest, Shot } from "./types";
+import { SET_G00, SET_G09 } from "./__fixtures__/manifest";
+import { state } from "./__fixtures__/state";
+import { planDraw, setFor } from "./plan";
+
+const SHOT: Shot = {
+  clip: "stand_idle",
+  posture: "stand",
+  clipElapsed: 0,
+  fadeFrom: null,
+  fadeFromElapsed: 0,
+  fade: 0,
+  mirrored: false,
+};
+
+const base = {
+  state: state({ size_px: 420, scale: 1 }),
+  shot: SHOT,
+  set: SET_G09,
+  previousSet: null,
+  previousShot: null,
+  width: 800,
+  height: 500,
+  shownX: 400,
+};
+
+describe("planDraw", () => {
+  it("places the paws on the ground line and scales from the bake height", () => {
+    const frames = planDraw({
+      state: state({ size_px: 420, scale: 1 }),
+      shot: SHOT,
+      set: SET_G09,
+      previousSet: null,
+      previousShot: null,
+      width: 800,
+      height: 500,
+      shownX: 400,
+    });
+    expect(frames).toHaveLength(1);
+    expect(frames[0]!.dh).toBeCloseTo((SET_G09.frame.height * 420) / SET_G09.bake_height_px);
+    expect(frames[0]!.dy + frames[0]!.dh * SET_G09.ground).toBeCloseTo(496);
+  });
+
+  it("mirrors for a left-facing dog and does not move the anchor", () => {
+    const frames = planDraw({ ...base, state: state({ facing: -1 }), shownX: 400 });
+    expect(frames[0]!.mirrored).toBe(true);
+    expect(frames[0]!.dx + frames[0]!.dw / 2).toBeCloseTo(400);
+  });
+
+  it("draws the previous set behind the new one during a growth change", () => {
+    const frames = planDraw({
+      ...base,
+      previousSet: SET_G00,
+      previousShot: SHOT,
+      shot: { ...SHOT, fade: 0.4 },
+    });
+    expect(frames).toHaveLength(2);
+    expect(frames[1]!.alpha).toBeCloseTo(0.4);
+  });
+
+  it("scales a 600 px dog from the same bake", () => {
+    const frames = planDraw({ ...base, state: state({ size_px: 600, scale: 1 }), shownX: 400 });
+    expect(frames[0]!.dh).toBeCloseTo((SET_G09.frame.height * 600) / SET_G09.bake_height_px);
+  });
+
+  it("returns no frames for a clip the set does not have", () => {
+    const frames = planDraw({ ...base, shot: { ...SHOT, clip: "gallop" } });
+    expect(frames).toEqual([]);
+  });
+
+  it("wraps a loop's frame and clamps a one-shot to its last frame", () => {
+    const walk = { ...SHOT, clip: "walk" };
+    const loop = planDraw({ ...base, shot: { ...walk, clipElapsed: 41 / 30 } });
+    expect(loop[0]!.url).toMatch(/\/000\.webp$/);
+
+    const oneShot: Shot = { ...SHOT, clip: "greet" };
+    const set = {
+      ...SET_G09,
+      clips: [
+        ...SET_G09.clips,
+        {
+          name: "greet",
+          posture: "stand" as const,
+          fps: 30,
+          frames: 3,
+          loop: false,
+          gaze: "front" as const,
+          ground_speed: null,
+          pose_hash: "2".repeat(64),
+        },
+      ],
+    };
+    const clamped = planDraw({ ...base, set, shot: { ...oneShot, clipElapsed: 10 } });
+    expect(clamped[0]!.url).toMatch(/\/002\.webp$/);
+  });
+});
+
+describe("setFor", () => {
+  const manifest: Manifest = {
+    version: 1,
+    sets: [SET_G00, { ...SET_G00, id: "g0125", growth: 0.125 }, SET_G09],
+  };
+
+  it("keeps the current set while growth stays within the tolerance", () => {
+    expect(setFor(manifest, 0.07, SET_G00).id).toBe("g00");
+  });
+
+  it("switches to the nearest set once growth leaves the tolerance", () => {
+    expect(setFor(manifest, 0.1, SET_G00).id).toBe("g0125");
+  });
+
+  it("chooses the nearest set when there is no previous set", () => {
+    expect(setFor(manifest, 0.9, null).id).toBe("g09");
+  });
+});
