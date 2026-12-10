@@ -22,6 +22,9 @@ function state(overrides: Partial<StateMsg> = {}): StateMsg {
     activity: "walk",
     variant: 1,
     intensity: 0.5,
+    started: 0,
+    planned_secs: 0,
+    seed: 1,
     x_frac: 0.5,
     speed_px: 120,
     facing: 1,
@@ -36,10 +39,13 @@ function state(overrides: Partial<StateMsg> = {}): StateMsg {
     valence: 0.4,
     arousal: 0.3,
     sleepiness: 0.2,
+    confusion: 0,
+    being_dragged: false,
     ducked: false,
     user_here: true,
     food_out: false,
     water_out: false,
+    load: 0,
     ...overrides,
   };
 }

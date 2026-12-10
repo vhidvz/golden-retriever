@@ -1,0 +1,56 @@
+import { describe, expect, it } from "vitest";
+import { DogEngine } from "./engine";
+import { state } from "./__fixtures__/state";
+
+describe("DogEngine", () => {
+  it("is deterministic for the same state, seed and events", () => {
+    const run = () => {
+      const engine = new DogEngine({ seed: 7 });
+      const out = [];
+      for (let i = 0; i < 30; i++) {
+        out.push(engine.advance(1 / 30, state({ activity: "walk", speed_px: 231,
+          x_frac: i / 30 }), []).clip);
+      }
+      return out;
+    };
+    expect(run()).toEqual(run());
+  });
+
+  it("resumes an activity already in progress instead of restarting it", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "walk", started: 996, planned_secs: 10, speed_px: 231 });
+    const shot = engine.advance(1 / 30, s, []);
+    expect(shot.clipElapsed).toBeGreaterThan(3.5);
+    expect(shot.clipElapsed).toBeLessThanOrEqual(4.1);
+  });
+
+  it("clamps a huge dt so a sleep-resume does not fast-forward the clip", () => {
+    const engine = new DogEngine({ seed: 1 });
+    engine.advance(1 / 30, state({ activity: "sit" }), []);
+    const shot = engine.advance(600, state({ activity: "sit" }), []);
+    expect(shot.clipElapsed).toBeLessThan(1);
+  });
+
+  it("turns a look event into a look clip for its duration", () => {
+    const engine = new DogEngine({ seed: 1 });
+    engine.advance(1 / 30, state({ activity: "stand" }), []);
+    const shot = engine.advance(1 / 30, state({ activity: "stand" }),
+      [{ name: "look", args: { at: "you", secs: 2 } }]);
+    expect(shot.clip).toBe("look_front_stand");
+    const later = engine.advance(3, state({ activity: "stand" }), []);
+    expect(later.clip).toBe("stand_idle");
+  });
+
+  it("mirrors when the core says he faces left", () => {
+    const engine = new DogEngine({ seed: 1 });
+    expect(engine.advance(1 / 30, state({ facing: -1 }), []).mirrored).toBe(true);
+  });
+
+  it("keeps the locomotion rate near one at the core's walk speed", () => {
+    const engine = new DogEngine({ seed: 1 });
+    const s = state({ activity: "walk", variant: 0, speed_px: 231, size_px: 420, scale: 1 });
+    const first = engine.advance(0.1, s, []);
+    const second = engine.advance(0.1, s, []);
+    expect(second.clipElapsed - first.clipElapsed).toBeCloseTo(0.1, 1);
+  });
+});

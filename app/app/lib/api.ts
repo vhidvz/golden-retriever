@@ -10,6 +10,11 @@ export interface StateMsg {
   activity: Activity;
   variant: number;
   intensity: number;
+  /** Unix time the activity began, and how long he means to keep at it (0 = until done). */
+  started: number;
+  planned_secs: number;
+  /** Differs for every instance of an activity, so no two look identical. */
+  seed: number;
   x_frac: number;
   speed_px: number;
   facing: number;
@@ -24,10 +29,21 @@ export interface StateMsg {
   valence: number;
   arousal: number;
   sleepiness: number;
+  /** 0..1: he did not understand what was said and is trying to. */
+  confusion: number;
+  being_dragged: boolean;
   ducked: boolean;
   user_here: boolean;
   food_out: boolean;
   water_out: boolean;
+  /** How hard the machine is working, 0..1; the renderer eases off when it is high. */
+  load: number;
+}
+
+/** A one-off `buddy-event` payload from the core (`ServerMsg::Event`): a name and its args. */
+export interface BuddyEvent {
+  name: string;
+  args: Record<string, unknown>;
 }
 
 export interface Needs {
