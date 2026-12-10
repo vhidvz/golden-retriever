@@ -1,0 +1,13 @@
+[package]
+name = "buddy-usage"
+description = "The local record of remote model usage: one row per request round, with the request's state and its settlement kept apart. Never stores a prompt or an answer."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+rusqlite.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+uuid.workspace = true

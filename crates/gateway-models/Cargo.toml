@@ -1,0 +1,21 @@
+[package]
+name = "gateway-models"
+description = "Client for the model gateway: a configurable proxy that speaks the OpenRouter-compatible Chat Completions contract."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+http-stub.workspace = true
+tokio.workspace = true
+serde_json.workspace = true
