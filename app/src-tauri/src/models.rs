@@ -16,12 +16,21 @@ use gateway_models::{AccessClass, ChatMessage, ModelRecord};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Notify;
 
 /// The longest prompt the test box sends; the conversation engine will have its own limits.
 const MAX_PROMPT_CHARS: usize = 8_000;
+
+/// How long the chat's own list refresh may take. The chat has already ended; this is a side
+/// errand and must never hold the person's failure message. Unit tests shorten it so a
+/// hanging read is exercised without waiting.
+#[cfg(not(test))]
+const MODEL_GONE_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const MODEL_GONE_REFRESH_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
 struct Cache {
@@ -150,7 +159,8 @@ impl Ai {
     }
 }
 
-async fn refresh(state: &AppState) {
+/// Reads the local runtime and the remote catalogue into the cache.
+pub(crate) async fn refresh(state: &AppState) {
     let ai = &state.ai;
     let (version, models) = tokio::join!(ai.local.version(), ai.local.models());
     let connections = state.connections();
@@ -189,6 +199,31 @@ async fn refresh(state: &AppState) {
             cache.gateway_state = Some(if reachable { GatewayState::Reachable } else { GatewayState::Unreachable });
             cache.remote_models.clear();
         }
+    }
+}
+
+/// SC-66: refreshes only the remote catalogue after a chat learned its model is gone. The
+/// local runtime is neither read nor changed — the metered and local routes must stay
+/// unaffected, and a stalled runtime must not delay the failure — and the read is bounded so
+/// the failure event reaches the page promptly. A failed or slow read keeps the previous
+/// remote list rather than clearing it; the page then still shows what it knew.
+pub(crate) async fn refresh_remote_after_model_gone(state: &AppState) {
+    let Some(gateway) = state.connections().model_gateway.clone() else {
+        // No remote catalogue is configured: there is nothing to read and nothing to keep.
+        return;
+    };
+    let read = tokio::time::timeout(MODEL_GONE_REFRESH_TIMEOUT, gateway.list_models()).await;
+    let mut cache = state.ai.cache();
+    match read {
+        Ok(Ok(records)) => {
+            cache.gateway_state = Some(GatewayState::Reachable);
+            cache.remote_models = records.into_iter().filter_map(RemoteModel::from_record).collect();
+            // The page re-reads the overview after the failure; a cache marked fresh keeps
+            // that re-read from triggering another list request.
+            cache.refreshed = true;
+        }
+        Ok(Err(e)) => warning!("model list refresh after a gone model failed: {:?} {}", e.kind, e.detail),
+        Err(_) => warning!("model list refresh after a gone model timed out; keeping the last list"),
     }
 }
 
@@ -353,6 +388,19 @@ fn recent_view(state: &AppState, limit: usize, before: Option<i64>, before_id: O
         warning!("could not list usage records: {e}");
         CmdError::new("internal")
     })
+}
+
+#[cfg(test)]
+impl Ai {
+    /// The remote list as the last refresh left it, for the shell's own tests.
+    pub(crate) fn cached_remote_models(&self) -> Vec<RemoteModel> {
+        self.cache().remote_models.clone()
+    }
+
+    /// The local list as the last refresh left it, for the shell's own tests.
+    pub(crate) fn cached_local_models(&self) -> Vec<LocalModel> {
+        self.cache().local_models.clone()
+    }
 }
 
 #[cfg(test)]

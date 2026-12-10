@@ -7,6 +7,7 @@ import {
   type ActivityEntry,
   type ActivityKind,
   type ActivityRoute,
+  type Plan,
 } from "~/lib/api";
 import { fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
@@ -194,6 +195,18 @@ const balanceLine = computed(() => {
     : t.value.account.balanceUnknown;
 });
 
+/**
+ * The Buy button's words. SC-65: a plan a route does not sell because its sales are off
+ * (an inactive or missing price) reads "not offered yet"; any other reason — a changed
+ * amount, another currency, an unreadable catalogue — keeps the plain "not offered".
+ */
+function planActionWord(plan: Plan): string {
+  if (plan.state === "offered" || !paymentsReady.value) return t.value.account.buy;
+  return plan.reason === "inactive" || plan.reason === "no_price"
+    ? t.value.account.notOfferedYet
+    : t.value.account.notOffered;
+}
+
 function refreshAccount(): void {
   api
     .accountRefresh()
@@ -248,7 +261,7 @@ function runPurchase(run: () => Promise<unknown>): void {
           </div>
           <div v-if="p.state === 'offered'" class="price">{{ formatCents(lang, p.amount_cents) }}</div>
           <button :disabled="!canBuy || p.state !== 'offered'" @click="runPurchase(() => api.buyPlan(p.key))">
-            {{ p.state === 'offered' || !paymentsReady ? t.account.buy : t.account.notOffered }}
+            {{ planActionWord(p) }}
           </button>
         </div>
       </div>
@@ -260,7 +273,7 @@ function runPurchase(run: () => Promise<unknown>): void {
       <form class="inline" @submit.prevent="runPurchase(() => api.topUp(amount))">
         <input v-model="amount" inputmode="decimal" :placeholder="t.account.topUpPlaceholder" dir="ltr" />
         <button type="submit" :disabled="!canBuy || !view.top_up.offered || !amount.trim()">
-          {{ view.top_up.offered || !paymentsReady ? t.account.topUp : t.account.notOffered }}
+          {{ view.top_up.offered || !paymentsReady ? t.account.topUp : t.account.notOfferedYet }}
         </button>
       </form>
       <p class="muted small">

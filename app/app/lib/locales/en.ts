@@ -135,7 +135,10 @@ export const en = {
     topUpHint: "Between {min} and {max}",
     paymentsNotReady: "Payment is not set up yet.",
     paymentsInvalid: "Payment settings are invalid.",
-    notOffered: "Not offered yet",
+    notOffered: "Not offered",
+    // SC-65: a route whose sales are switched off (an inactive or missing price) reads
+    // "not offered yet"; every other reason keeps the plain "not offered".
+    notOfferedYet: "Not offered yet",
     independent: "The pass and credit are separate: a pass does not spend credit, and credit does not buy a pass. Local models stay free either way.",
     purchases: "Purchases",
     attempt: {
@@ -205,6 +208,8 @@ export const en = {
     amount_above_maximum: "That is above the maximum.",
     bad_name: "A name needs 1 to 40 characters.",
     unknown_model: "That model is not in the list. Refresh and choose again.",
+    // SC-66: the gateway answered 404 for this model; the refreshed list no longer has it.
+    model_gone: "This model is no longer offered",
     local_runtime_not_running: "The local runtime is not running.",
     local_model_missing: "That model is not installed on this computer.",
     gateway_not_configured: "The connection service is not set up yet.",

@@ -56,6 +56,10 @@ pub enum FailureCode {
     Refused,
     RateLimited,
     Unavailable,
+    /// The model this turn asked for is gone from the gateway (a 404 on a chat): its route's
+    /// service is switched off, or the model was withdrawn. The interface refreshes the list
+    /// and reads it as no longer offered (SC-66). Never used for a bug on this side.
+    ModelGone,
     Timeout,
     Interrupted,
     Cancelled,
@@ -77,7 +81,8 @@ impl From<&GatewayError> for FailureCode {
             ErrorKind::RateLimited => FailureCode::RateLimited,
             ErrorKind::Unavailable => FailureCode::Unavailable,
             ErrorKind::Interrupted => FailureCode::Interrupted,
-            ErrorKind::NotFound | ErrorKind::BadRequest | ErrorKind::Protocol => FailureCode::Internal,
+            ErrorKind::NotFound => FailureCode::ModelGone,
+            ErrorKind::BadRequest | ErrorKind::Protocol => FailureCode::Internal,
         }
     }
 }
@@ -98,15 +103,22 @@ impl From<&LocalError> for FailureCode {
 mod tests {
     use super::*;
 
+    fn gateway_error(kind: ErrorKind, status: Option<u16>) -> GatewayError {
+        GatewayError { kind, status, retry_after: None, required_micro_usd: None, detail: String::new() }
+    }
+
     #[test]
     fn an_allowance_refusal_maps_to_its_own_failure_code() {
-        let error = GatewayError {
-            kind: ErrorKind::AllowanceExhausted,
-            status: Some(402),
-            retry_after: None,
-            required_micro_usd: None,
-            detail: String::new(),
-        };
+        let error = gateway_error(ErrorKind::AllowanceExhausted, Some(402));
         assert_eq!(FailureCode::from(&error), FailureCode::AllowanceExhausted);
+    }
+
+    // SC-66: a 404 on a chat means the model is no longer offered. A malformed request or a
+    // broken contract is still a bug on this side and must never read as a gone model.
+    #[test]
+    fn a_404_on_a_chat_is_a_gone_model_and_a_bad_request_stays_internal() {
+        assert_eq!(FailureCode::from(&gateway_error(ErrorKind::NotFound, Some(404))), FailureCode::ModelGone);
+        assert_eq!(FailureCode::from(&gateway_error(ErrorKind::BadRequest, Some(400))), FailureCode::Internal);
+        assert_eq!(FailureCode::from(&gateway_error(ErrorKind::Protocol, Some(302))), FailureCode::Internal);
     }
 }

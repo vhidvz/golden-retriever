@@ -86,6 +86,21 @@ const SIGNED_IN = {
   attempts: [],
 };
 
+/**
+ * The pass route's sales switched off (SC-65): an inactive or missing price reads "not
+ * offered yet"; every other not-offered reason keeps the plain "not offered".
+ */
+const SALES_OFF = {
+  ...SIGNED_IN,
+  plans: [
+    { key: "inactive", months: 1, state: "not_offered", reason: "inactive" },
+    { key: "missing", months: 3, state: "not_offered", reason: "no_price" },
+    { key: "differs", months: 9, state: "not_offered", reason: "amount_differs" },
+    { key: "currency", months: 12, state: "not_offered", reason: "currency_differs" },
+    { key: "unreadable", months: 24, state: "not_offered", reason: "unreachable" },
+  ],
+};
+
 const AWAITING = {
   ...SIGNED_IN,
   attempts: [
@@ -287,7 +302,9 @@ describe("Account", () => {
     expect(buy).toHaveLength(2);
     expect((buy[0]!.element as HTMLButtonElement).disabled).toBe(false);
     expect((buy[1]!.element as HTMLButtonElement).disabled).toBe(true);
-    expect(buy[1]!.text()).toBe("Not offered yet");
+    // SC-65: only a sales switch reads "not offered yet"; a price that differs keeps the
+    // plain "not offered".
+    expect(buy[1]!.text()).toBe("Not offered");
 
     wrapper.unmount();
   });
@@ -942,5 +959,53 @@ describe("Account", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]!.text()).toContain("Usage");
     wrapper.unmount();
+  });
+
+  // SC-65: a paid route's sales switched off reads "not offered yet" on its plans (inactive
+  // or missing price); any other not-offered reason keeps the plain "not offered". The same
+  // distinction is rendered in Persian, with Persian words.
+  it("plans_of_a_route_with_sales_off_read_not_offered", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SALES_OFF));
+    apiMock.accountRefresh.mockImplementation(respond(SALES_OFF));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    expect(wrapper.findAll(".plan button").map((button) => button.text())).toEqual([
+      "Not offered yet",
+      "Not offered yet",
+      "Not offered",
+      "Not offered",
+      "Not offered",
+    ]);
+    wrapper.unmount();
+
+    // The language is shared state; switch it through the Settings page, as a person would.
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    const persian = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    expect(persian.findAll(".plan button").map((button) => button.text())).toEqual([
+      "هنوز ارائه نمی‌شود",
+      "هنوز ارائه نمی‌شود",
+      "ارائه نمی‌شود",
+      "ارائه نمی‌شود",
+      "ارائه نمی‌شود",
+    ]);
+    persian.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
   });
 });

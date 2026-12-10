@@ -94,6 +94,17 @@ function usageLine(wrapper: VueWrapper): string | undefined {
     .find((text) => text.includes("tokens") && !text.includes("per million"));
 }
 
+/** Sets the shared language through the Settings page, as a person would. */
+async function setLanguage(label: "English" | "فارسی"): Promise<void> {
+  const settings = await mountSuspended(App, { route: "/settings" });
+  await flushPromises();
+  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
+  expect(radio).toBeDefined();
+  await radio!.trigger("click");
+  await flushPromises();
+  settings.unmount();
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -456,5 +467,75 @@ describe("Models", () => {
     expect(text).not.toContain("567");
 
     wrapper.unmount();
+  });
+
+  // SC-66: a chat that answers 404 is a gone model. The shell refreshed the list before the
+  // failure arrived, so the page re-reads the cached overview: the model leaves the sections
+  // and the choices, and the person reads why.
+  it("shows a gone model as no longer offered and removes it from the list", async () => {
+    await setLanguage("English");
+    const withoutMetered = {
+      ...OVERVIEW,
+      gateway: { ...OVERVIEW.gateway, models: OVERVIEW.gateway.models.filter((m) => m.id !== "metered-x") },
+    };
+    apiMock.aiOverview.mockResolvedValueOnce(OVERVIEW).mockResolvedValue(withoutMetered);
+    apiMock.aiRefresh.mockResolvedValue(OVERVIEW);
+    apiMock.aiChat.mockImplementation((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "model_gone", required_micro_usd: null });
+      return Promise.resolve("request-gone");
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/models" });
+    await flushPromises();
+
+    await wrapper.find("select").setValue("remote:metered-x");
+    await wrapper.find("textarea").setValue("hi");
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.aiOverview).toHaveBeenCalledTimes(2);
+    expect(wrapper.find("[role='alert']").text()).toBe("This model is no longer offered");
+    expect(wrapper.text()).not.toContain("Metered X");
+    expect(wrapper.findAll("select option").map((o) => o.text())).toEqual([
+      "Choose a model",
+      "On this computer · llama3:8b",
+      "Cloud models · Cloud Large",
+    ]);
+    expect((wrapper.find("select").element as HTMLSelectElement).value, "a gone model is not left chosen").toBe("");
+
+    wrapper.unmount();
+  });
+
+  // SC-66 in Persian: the person reads the Persian words, and the page keeps its
+  // right-to-left direction.
+  it("says a model is no longer offered in Persian", async () => {
+    await setLanguage("فارسی");
+    const withoutMetered = {
+      ...OVERVIEW,
+      gateway: { ...OVERVIEW.gateway, models: OVERVIEW.gateway.models.filter((m) => m.id !== "metered-x") },
+    };
+    apiMock.aiOverview.mockResolvedValueOnce(OVERVIEW).mockResolvedValue(withoutMetered);
+    apiMock.aiRefresh.mockResolvedValue(OVERVIEW);
+    apiMock.aiChat.mockImplementation((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "model_gone", required_micro_usd: null });
+      return Promise.resolve("request-gone");
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/models" });
+    await flushPromises();
+
+    await wrapper.find("select").setValue("remote:metered-x");
+    await wrapper.find("textarea").setValue("سلام");
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(wrapper.find("[role='alert']").text()).toBe("این مدل دیگر ارائه نمی‌شود");
+    expect(wrapper.text()).not.toContain("This model is no longer offered");
+    expect(wrapper.text()).not.toContain("Metered X");
+    wrapper.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    await setLanguage("English");
   });
 });

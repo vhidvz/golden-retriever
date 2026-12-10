@@ -105,9 +105,18 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
         }
         Some(Err(error)) => {
             warning!("model turn failed: {error}");
+            let code = error.failure_code();
+            // SC-66: a 404 says the model is gone. Refresh the remote list once for the whole
+            // turn, before the interface hears the failure, so the page's re-read of the
+            // overview already shows the model removed; a turn with several rounds still
+            // refreshes once. The refresh is remote-only and bounded: it never reads the local
+            // runtime and cannot hold the failure for long.
+            if code == FailureCode::ModelGone {
+                crate::models::refresh_remote_after_model_gone(state).await;
+            }
             // SC-22: a credit refusal carries the reservation it needed, so the interface can
             // say how much the model needs rather than only that it is short.
-            send(ModelEvent::Failed { code: error.failure_code(), required_micro_usd: error.required_micro_usd() });
+            send(ModelEvent::Failed { code, required_micro_usd: error.required_micro_usd() });
         }
     }
     // The balance changed on the server; show the new one. This runs after the last record
@@ -311,7 +320,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
-    use tokio::io::AsyncReadExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// A loopback address nothing listens on, for routes a test does not use.
     const DEAD_LOCAL: &str = "http://127.0.0.1:9";
@@ -413,6 +422,29 @@ mod tests {
 
     fn records(state: &AppState) -> Vec<UsageRecord> {
         state.usage.as_ref().expect("a usage store").recent(10, None, None).unwrap()
+    }
+
+    /// A loopback local runtime answering `/api/version` and `/api/tags`. It records every
+    /// path it is asked for, so a test can prove a path never reads the local runtime.
+    async fn local_runtime(asked: Arc<Mutex<Vec<String>>>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else { return };
+                let mut request = [0u8; 4096];
+                let n = socket.read(&mut request).await.unwrap_or(0);
+                let text = String::from_utf8_lossy(&request[..n]).into_owned();
+                let path = text.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default().to_owned();
+                asked.lock().unwrap_or_else(|p| p.into_inner()).push(path.clone());
+                let body = if path.ends_with("/api/version") { r#"{"version":"0.5.0"}"# } else { r#"{"models":[{"name":"gemma4:e4b"}]}"# };
+                let reply =
+                    format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        base
     }
 
     /// A loopback gateway that accepts a request and never answers it; the connection stays
@@ -681,6 +713,122 @@ mod tests {
             Some(&ModelEvent::Failed { code: FailureCode::CreditsRequired, required_micro_usd: Some(12_340_001) }),
             "SC-22: the refusal carries the reservation the balance did not cover"
         );
+    }
+
+    /// SC-66 (contract, model gateway §10): a route whose service is switched off answers
+    /// 404. The turn fails as `ModelGone`, and the list is refreshed exactly once for the
+    /// whole turn — not once per round and not once per event — before the interface hears
+    /// the failure, so its re-read of the overview cannot show the stale list. The cache is
+    /// seeded first, so the gone model really is there before the turn.
+    #[tokio::test]
+    async fn a_404_on_chat_means_the_model_is_gone_and_the_list_refreshes() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let not_found = r#"{"error":{"code":404,"message":"not_found"}}"#;
+        let before = r#"{"data":[{"id":"vanished-model","name":"Vanishing","access":"metered"},{"id":"still-offered","name":"Still Offered","access":"metered"}]}"#;
+        let after = r#"{"data":[{"id":"still-offered","name":"Still Offered","access":"metered"}]}"#;
+        let stub = Stub::start(vec![Reply::json(200, before), Reply::json(404, not_found), Reply::json(200, after)]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        // Seed the cache through the app's own refresh, so the model is in the list first.
+        crate::models::refresh(&state).await;
+        assert!(state.ai.cached_remote_models().iter().any(|model| model.id == "vanished-model"), "the seed list holds the model the chat will lose");
+        let seeded = stub.requests().len();
+        let events = Events::default();
+
+        drive(&state, turn("req-gone", Route::Metered, "vanished-model"), &events, Arc::new(Notify::new())).await;
+
+        assert_eq!(events.failed_codes(), [FailureCode::ModelGone]);
+        assert_eq!(
+            events.all().last(),
+            Some(&ModelEvent::Failed { code: FailureCode::ModelGone, required_micro_usd: None }),
+            "a gone model carries no credit amount"
+        );
+        let requests = stub.requests();
+        let turn_requests = &requests[seeded..];
+        let chats = turn_requests.iter().filter(|request| request.path.contains("chat/completions")).count();
+        let lists = turn_requests.iter().filter(|request| request.path == "/models").count();
+        assert_eq!(chats, 1, "one chat request: {turn_requests:?}");
+        assert_eq!(lists, 1, "the model list is refreshed exactly once per failed turn: {turn_requests:?}");
+        // The refresh is what the next overview reads: the gone model is not in the list.
+        let listed = state.ai.cached_remote_models();
+        assert!(listed.iter().any(|model| model.id == "still-offered"), "{listed:?}");
+        assert!(!listed.iter().any(|model| model.id == "vanished-model"), "SC-66: the refreshed list no longer shows the gone model");
+    }
+
+    /// SC-66 on the failure path: the chat's refresh reads only the remote catalogue. A
+    /// failing remote read keeps the previous remote list (it never clears it), the local
+    /// list is neither read nor changed, and the person still gets the failure event.
+    #[tokio::test]
+    async fn a_failing_list_refresh_after_a_gone_model_keeps_the_previous_lists() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let listed = r#"{"data":[{"id":"vanished-model","name":"Vanishing","access":"metered"},{"id":"still-offered","name":"Still Offered","access":"metered"}]}"#;
+        let not_found = r#"{"error":{"code":404,"message":"not_found"}}"#;
+        let failing = r#"{"error":{"code":500,"message":"internal"}}"#;
+        let stub = Stub::start(vec![Reply::json(200, listed), Reply::json(404, not_found), Reply::json(500, failing)]).await;
+        gateway_settings(&paths, &stub.base);
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let local = local_runtime(Arc::clone(&asked)).await;
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(&local)).unwrap();
+        // Seed both lists through the app's own refresh.
+        crate::models::refresh(&state).await;
+        let local_reads = asked.lock().unwrap_or_else(|p| p.into_inner()).len();
+        assert_eq!(local_reads, 2, "the seed read the runtime's version and tags");
+        assert!(state.ai.cached_local_models().iter().any(|model| model.name == "gemma4:e4b"), "the seed local list is not empty");
+        assert!(state.ai.cached_remote_models().iter().any(|model| model.id == "vanished-model"), "the seed remote list holds the model");
+        let seeded = stub.requests().len();
+        let events = Events::default();
+
+        drive(&state, turn("req-gone-fails", Route::Metered, "vanished-model"), &events, Arc::new(Notify::new())).await;
+
+        assert_eq!(events.failed_codes(), [FailureCode::ModelGone], "the failure reaches the interface even when the list refresh fails");
+        let requests = stub.requests();
+        let turn_requests = &requests[seeded..];
+        let chats = turn_requests.iter().filter(|request| request.path.contains("chat/completions")).count();
+        let lists = turn_requests.iter().filter(|request| request.path == "/models").count();
+        assert_eq!(chats, 1, "one chat request: {turn_requests:?}");
+        assert_eq!(lists, 1, "the refresh is attempted exactly once even when it fails: {turn_requests:?}");
+        let reads_now = asked.lock().unwrap_or_else(|p| p.into_inner()).len();
+        assert_eq!(reads_now, local_reads, "the chat's refresh never reads the local runtime");
+        let local_models = state.ai.cached_local_models();
+        assert!(local_models.iter().any(|model| model.name == "gemma4:e4b"), "the local list is untouched: {local_models:?}");
+        let remote = state.ai.cached_remote_models();
+        assert!(remote.iter().any(|model| model.id == "vanished-model"), "a failed remote read keeps the previous list: {remote:?}");
+        assert!(remote.iter().any(|model| model.id == "still-offered"), "the whole previous list survives: {remote:?}");
+    }
+
+    /// SC-66 timing: the chat's remote refresh is bounded, so a list read that never answers
+    /// cannot hold the failure event. The previous list is kept.
+    #[tokio::test]
+    async fn a_gone_model_failure_arrives_even_when_the_list_refresh_hangs() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let listed = r#"{"data":[{"id":"vanished-model","name":"Vanishing","access":"metered"}]}"#;
+        let not_found = r#"{"error":{"code":404,"message":"not_found"}}"#;
+        // The body starts and then stalls far past the refresh's bound.
+        let hanging = Reply::stream("application/json", &["{\"data\":[", "{\"id\":\"never\"}]}"]).paused(Duration::from_secs(30));
+        let stub = Stub::start(vec![Reply::json(200, listed), Reply::json(404, not_found), hanging]).await;
+        gateway_settings(&paths, &stub.base);
+        let state = AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL)).unwrap();
+        crate::models::refresh(&state).await;
+        let seeded = stub.requests().len();
+        let events = Events::default();
+
+        let started = std::time::Instant::now();
+        drive(&state, turn("req-gone-hangs", Route::Metered, "vanished-model"), &events, Arc::new(Notify::new())).await;
+
+        assert!(started.elapsed() < Duration::from_secs(1), "the failure is not held by a hanging list read: {:?}", started.elapsed());
+        assert_eq!(events.failed_codes(), [FailureCode::ModelGone]);
+        let requests = stub.requests();
+        let turn_requests = &requests[seeded..];
+        assert_eq!(
+            turn_requests.iter().filter(|request| request.path == "/models").count(),
+            1,
+            "the refresh is attempted exactly once, even when it hangs: {turn_requests:?}"
+        );
+        let remote = state.ai.cached_remote_models();
+        assert!(remote.iter().any(|model| model.id == "vanished-model"), "the previous list survives the timeout: {remote:?}");
     }
 
     #[tokio::test]

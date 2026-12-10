@@ -137,7 +137,8 @@ export const fa: Dictionary = {
     topUpHint: "بین {min} و {max}",
     paymentsNotReady: "پرداخت هنوز راه‌اندازی نشده است.",
     paymentsInvalid: "تنظیمات پرداخت نامعتبر است.",
-    notOffered: "هنوز ارائه نمی‌شود",
+    notOffered: "ارائه نمی‌شود",
+    notOfferedYet: "هنوز ارائه نمی‌شود",
     independent: "اشتراک و اعتبار از هم جدا هستند: اشتراک از اعتبار کم نمی‌کند و اعتبار اشتراک نمی‌خرد. مدل‌های محلی در هر حال رایگان می‌مانند.",
     purchases: "خریدها",
     attempt: {
@@ -205,6 +206,7 @@ export const fa: Dictionary = {
     amount_above_maximum: "بیشتر از حداکثر مجاز است.",
     bad_name: "نام باید بین ۱ تا ۴۰ نویسه باشد.",
     unknown_model: "این مدل در فهرست نیست. به‌روزرسانی کنید و دوباره انتخاب کنید.",
+    model_gone: "این مدل دیگر ارائه نمی‌شود",
     local_runtime_not_running: "اجراکنندهٔ محلی اجرا نمی‌شود.",
     local_model_missing: "این مدل روی این رایانه نصب نیست.",
     gateway_not_configured: "سرویس اتصال هنوز راه‌اندازی نشده است.",

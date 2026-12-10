@@ -62,6 +62,21 @@ function refresh(): void {
   loadRecent();
 }
 
+/**
+ * SC-66: the shell refreshed the list before it sent `model_gone`, so reading the overview
+ * returns the refreshed cache without another network call. A target that is gone is no
+ * longer a choice, so it is cleared rather than left selected.
+ */
+function adoptRefreshedList(): void {
+  api
+    .aiOverview()
+    .then((value) => {
+      overview.value = value;
+      if (target.value && !targets.value.some((x) => x.key === target.value)) target.value = "";
+    })
+    .catch(() => {});
+}
+
 onMounted(() => {
   api
     .aiOverview()
@@ -142,6 +157,8 @@ function send(): void {
           failure.value = event.code;
           requiredMicroUsd.value = event.required_micro_usd ?? null;
           running.value = false;
+          // SC-66: the model answered 404 and is no longer offered; show the refreshed list.
+          if (event.code === "model_gone") adoptRefreshedList();
           // A refused, cut or stopped round still leaves a row to show.
           loadRecent();
           break;

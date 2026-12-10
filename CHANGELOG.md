@@ -27,6 +27,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Plan prices come from the payment gateway by lookup key; a plan is offered only at the owner's price. @vhidvz
 - An old settings file with `plan_prices` or `top_up_product` is invalid, with the reason in both languages. @vhidvz
 - The cloud pass shows the allowance share used and the reset date; a refusal says why, and a credit one its minimum. @vhidvz
+- A plan that is not on sale reads "not offered", and a model the gateway no longer offers says so. @vhidvz
 
 ### Removed
 

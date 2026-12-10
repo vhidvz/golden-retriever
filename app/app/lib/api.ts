@@ -89,7 +89,7 @@ export interface AiOverview {
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
   | "not_signed_in" | "unauthorized" | "time_pass_required" | "allowance_exhausted" | "credits_required" | "refused" | "rate_limited"
-  | "unavailable" | "timeout" | "interrupted" | "cancelled" | "internal";
+  | "unavailable" | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
 
 export type ModelEvent =
   | { type: "started"; route: Route; model: string }

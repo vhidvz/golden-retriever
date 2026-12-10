@@ -170,6 +170,19 @@ mod tests {
         assert_eq!(a(Route::TimePass, &credit_only), Availability::Blocked(Blocker::TimePassRequired), "credit buys no pass");
     }
 
+    // SC-65: a route whose sales are switched off (its plans read "not offered yet") changes
+    // nothing for the other routes. Availability reads the entitlement and the runtime, never
+    // the payment catalogue, so the metered route keeps its credit and the local route its
+    // runtime. This is a guard on the boundary: no sales switch may leak into another route.
+    #[test]
+    fn the_other_routes_stay_available() {
+        // The state a sales switch leaves behind: no active pass, but credit and a runtime.
+        let e = entitlements(TimePassState::Inactive { expired_at: None }, CreditState::Balance { remaining: MicroUsd(1_000) });
+        let i = inputs(&e, GatewayState::Reachable, true, LocalState::Running);
+        assert_eq!(availability(Route::Metered, &i), Availability::Ready, "a pass with no sellable plan never blocks metered models");
+        assert_eq!(availability(Route::Local, &i), Availability::Ready, "local models stay free whatever a route's sales say");
+    }
+
     #[test]
     fn an_exhausted_allowance_blocks_the_pass_route_until_reset_on_the_server_clock() {
         let mut e = entitlements(TimePassState::Active { expires_at: 2_000_000 }, CreditState::Unknown);
