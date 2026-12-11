@@ -300,10 +300,10 @@ def cut(x, y, up, down, wide, coat, tone, bones, z=0.0, square=2.0):
 def trunk():
     c, h = {"chest": 1.0}, {"hips": 1.0}
     return {"name": "trunk", "face": (0, 1, 0), "caps": (0.9, 0.8), "cuts": [
-        cut(0.300, 0.560, 0.100, 0.105, 0.078, (0.045, 0.055, 0.085), (GOLD, GOLD, LIGHT), c),
-        cut(0.240, 0.575, 0.125, 0.168, 0.106, (0.036, 0.048, 0.090), (GOLD, GOLD, LIGHT), c),
-        cut(0.170, 0.580, 0.135, 0.214, 0.122, (0.032, 0.042, 0.082), (DEEP, GOLD, LIGHT), c, square=2.15),
-        cut(0.080, 0.580, 0.128, 0.230, 0.132, (0.030, 0.044, 0.082), (DEEP, GOLD, LIGHT), {"chest": 0.6, "hips": 0.4}, square=2.2),
+        cut(0.300, 0.560, 0.100, 0.105, 0.078, (0.032, 0.040, 0.040), (GOLD, GOLD, LIGHT), c),
+        cut(0.240, 0.575, 0.125, 0.168, 0.106, (0.030, 0.036, 0.042), (GOLD, GOLD, LIGHT), c),
+        cut(0.170, 0.580, 0.135, 0.214, 0.122, (0.028, 0.034, 0.040), (DEEP, GOLD, LIGHT), c, square=2.15),
+        cut(0.080, 0.580, 0.128, 0.230, 0.132, (0.028, 0.038, 0.044), (DEEP, GOLD, LIGHT), {"chest": 0.6, "hips": 0.4}, square=2.2),
         cut(-0.020, 0.585, 0.117, 0.228, 0.134, (0.030, 0.044, 0.088), (DEEP, GOLD, LIGHT), {"chest": 0.25, "hips": 0.75}, square=2.2),
         cut(-0.120, 0.590, 0.108, 0.212, 0.134, (0.030, 0.044, 0.094), (DEEP, GOLD, LIGHT), h, square=2.1),
         cut(-0.210, 0.595, 0.100, 0.182, 0.117, (0.030, 0.044, 0.090), (DEEP, GOLD, LIGHT), h),
@@ -320,11 +320,11 @@ def neck():
     along = (top - bottom) / np.linalg.norm(top - bottom)
     at = lambda t: tuple(bottom + (top - bottom) * t)
     return {"name": "neck", "face": (-along[1], along[0], 0), "caps": (0.6, 0.6), "cuts": [
-        cut(*at(1.0), 0.078, 0.088, 0.080, (0.030, 0.040, 0.060), (GOLD, GOLD, LIGHT), {"head": 0.75, "neck": 0.25}),
-        cut(*at(0.72), 0.096, 0.110, 0.098, (0.042, 0.058, 0.095), (GOLD, GOLD, LIGHT), {"neck": 1.0}),
-        cut(*at(0.45), 0.108, 0.126, 0.106, (0.045, 0.062, 0.105), (GOLD, GOLD, LIGHT), {"neck": 1.0}),
-        cut(*at(0.20), 0.108, 0.124, 0.104, (0.040, 0.054, 0.095), (DEEP, GOLD, LIGHT), {"neck": 0.5, "chest": 0.5}),
-        cut(*at(0.0), 0.110, 0.120, 0.105, (0.036, 0.050, 0.085), (DEEP, GOLD, LIGHT), {"chest": 1.0}),
+        cut(*at(1.0), 0.078, 0.088, 0.080, (0.026, 0.034, 0.042), (GOLD, GOLD, LIGHT), {"head": 0.75, "neck": 0.25}),
+        cut(*at(0.72), 0.096, 0.110, 0.098, (0.034, 0.046, 0.058), (GOLD, GOLD, LIGHT), {"neck": 1.0}),
+        cut(*at(0.45), 0.108, 0.126, 0.106, (0.036, 0.048, 0.062), (GOLD, GOLD, LIGHT), {"neck": 1.0}),
+        cut(*at(0.20), 0.108, 0.124, 0.104, (0.032, 0.042, 0.056), (DEEP, GOLD, LIGHT), {"neck": 0.5, "chest": 0.5}),
+        cut(*at(0.0), 0.110, 0.120, 0.105, (0.030, 0.040, 0.050), (DEEP, GOLD, LIGHT), {"chest": 1.0}),
     ]}
 
 
@@ -332,10 +332,10 @@ def skull():
     m, h = {"muzzle": 1.0}, {"head": 1.0}
     short = (0.004, 0.004, 0.005)
     cuts = [
-        cut(0.662, 0.836, 0.040, 0.050, 0.050, short, (FACE, FACE, FACE), m, square=2.9),
-        cut(0.630, 0.838, 0.045, 0.057, 0.057, short, (FACE, FACE, FACE), m, square=2.8),
-        cut(0.596, 0.842, 0.048, 0.060, 0.061, (0.005, 0.005, 0.006), (FACE, FACE, FACE), m, square=2.6),
-        cut(0.566, 0.847, 0.045, 0.064, 0.067, (0.007, 0.008, 0.010), (GOLD, FACE, FACE), {"muzzle": 0.5, "head": 0.5}, square=2.4),
+        cut(0.662, 0.836, 0.044, 0.056, 0.059, short, (FACE, FACE, FACE), m, square=3.0),
+        cut(0.630, 0.838, 0.050, 0.064, 0.067, short, (FACE, FACE, FACE), m, square=2.9),
+        cut(0.596, 0.842, 0.053, 0.067, 0.072, (0.005, 0.005, 0.006), (FACE, FACE, FACE), m, square=2.7),
+        cut(0.566, 0.847, 0.050, 0.071, 0.078, (0.007, 0.008, 0.010), (GOLD, FACE, FACE), {"muzzle": 0.5, "head": 0.5}, square=2.5),
         cut(0.542, 0.853, 0.075, 0.070, 0.077, (0.010, 0.011, 0.014), (GOLD, GOLD, GOLD), h),
         cut(0.515, 0.858, 0.088, 0.080, 0.091, (0.012, 0.014, 0.018), (GOLD, GOLD, GOLD), h),
         cut(0.470, 0.860, 0.094, 0.088, 0.101, (0.016, 0.019, 0.026), (GOLD, GOLD, LIGHT), h),
@@ -349,11 +349,11 @@ def jaw():
     j = {"jaw": 1.0}
     short = (0.004, 0.006, 0.010)
     return {"name": "jaw", "face": (0, 1, 0), "caps": (0.7, 0.6), "apart": True, "tilt": True, "cuts": [
-        cut(0.645, 0.784, 0.013, 0.020, 0.038, short, (FACE, FACE, LIGHT), j),
-        cut(0.615, 0.783, 0.015, 0.025, 0.045, short, (FACE, FACE, LIGHT), j),
-        cut(0.575, 0.783, 0.016, 0.029, 0.050, short, (FACE, FACE, LIGHT), j),
-        cut(0.530, 0.787, 0.017, 0.032, 0.055, (0.004, 0.008, 0.014), (FACE, FACE, LIGHT), j),
-        cut(0.488, 0.798, 0.017, 0.032, 0.056, (0.004, 0.010, 0.016), (FACE, GOLD, LIGHT), j),
+        cut(0.645, 0.784, 0.013, 0.020, 0.045, short, (FACE, FACE, LIGHT), j),
+        cut(0.615, 0.783, 0.015, 0.025, 0.052, short, (FACE, FACE, LIGHT), j),
+        cut(0.575, 0.783, 0.016, 0.029, 0.058, short, (FACE, FACE, LIGHT), j),
+        cut(0.530, 0.787, 0.017, 0.032, 0.063, (0.004, 0.008, 0.014), (FACE, FACE, LIGHT), j),
+        cut(0.488, 0.798, 0.017, 0.032, 0.064, (0.004, 0.010, 0.016), (FACE, GOLD, LIGHT), j),
     ]}
 
 
@@ -363,11 +363,11 @@ def ear(sign):
     coat = (0.030, 0.026, 0.030)
     tone = (DEEP, DEEP, DEEP)
     return {"name": f"ear_{s}", "face": (-1, 0, 0), "caps": (0.5, 0.9), "own": True, "tilt": True, "cuts": [
-        cut(0.446, 0.930, 0.028, 0.026, 0.018, (0.016, 0.016, 0.016), tone, {"head": 0.7, f"ear_{s}": 0.3}, z=0.073 * sign),
-        cut(0.450, 0.892, 0.044, 0.040, 0.017, coat, tone, e, z=0.095 * sign),
-        cut(0.456, 0.848, 0.050, 0.046, 0.016, coat, tone, e, z=0.106 * sign),
-        cut(0.464, 0.800, 0.043, 0.038, 0.015, coat, tone, e, z=0.109 * sign),
-        cut(0.473, 0.760, 0.025, 0.022, 0.013, coat, tone, e, z=0.103 * sign),
+        cut(0.446, 0.932, 0.026, 0.024, 0.016, (0.014, 0.014, 0.014), tone, {"head": 0.7, f"ear_{s}": 0.3}, z=0.070 * sign),
+        cut(0.450, 0.892, 0.050, 0.044, 0.015, coat, tone, e, z=0.096 * sign),
+        cut(0.456, 0.846, 0.058, 0.050, 0.014, coat, tone, e, z=0.106 * sign),
+        cut(0.464, 0.798, 0.048, 0.040, 0.013, coat, tone, e, z=0.107 * sign),
+        cut(0.474, 0.755, 0.022, 0.018, 0.011, coat, tone, e, z=0.099 * sign),
     ]}
 
 
