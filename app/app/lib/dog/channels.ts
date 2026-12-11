@@ -1,0 +1,721 @@
+// The pose channels and the bake-side motion math. The authority is
+// `docs/golden-retriever/dog-motion.md` sections 2-8: this module copies the channels, their
+// neutral values, the posture dictionaries, the gait/gaze/tail/blink rules and the activity
+// recipes into deterministic functions. Plain TypeScript with relative imports only: the Node
+// recorder (`tools/dog/record.ts`) imports it, and the runtime never does. Poses are in
+// standing heights and degrees; the Blender bake maps each channel to a joint.
+
+import { CLIPS, type ClipSpec } from "./catalog";
+import type { Gaze, Posture } from "./types";
+
+/** The 20 pose channels (dog-motion.md section 2). A channel not supplied by a posture or
+ * activity stays at its neutral value. */
+export interface Channels {
+  /** Body height as a multiplier on the hip pivot's rest height (0.44 at adult). */
+  hip: number;
+  /** Whole-body vertical offset added after `hip`; positive up. */
+  lift: number;
+  /** Body pitch; positive lifts the nose. */
+  pitch: number;
+  /** Body roll about the forward axis; -80 lies on the side. */
+  roll: number;
+  /** Chest yaw relative to the hips; positive toward the viewer. */
+  spineYaw: number;
+  /** Chest pitch relative to the hips. */
+  spinePitch: number;
+  /** Foreleg swing at the shoulder; positive forward. */
+  frontL: number;
+  frontR: number;
+  /** Hind-leg swing at the hip; positive forward. */
+  hindL: number;
+  hindR: number;
+  /** Neck angle; positive raises the neck and lifts the nose. */
+  neck: number;
+  /** Head pitch at the neck joint; positive lifts the nose. */
+  head: number;
+  /** Head yaw; positive toward the viewer. */
+  headYaw: number;
+  /** Head roll, one ear toward the shoulder. */
+  headTilt: number;
+  /** Tail-base angle; positive lowers the tail from horizontal. */
+  tail: number;
+  /** Tail swing sideways; positive toward the viewer. */
+  tailYaw: number;
+  /** Mouth opening, 0..1. */
+  jaw: number;
+  /** Eyelid opening, 0..1; 0 is closed. */
+  eyes: number;
+  /** Ear set, -1 pricked to +1 laid back. */
+  ears: number;
+  /** How far the body turns from its three-quarter view toward the person, 0..1. */
+  faceViewer: number;
+}
+
+/** The neutral pose: standing, awake, tail at its 18 degree droop. Every value from section 2. */
+export const NEUTRAL: Channels = Object.freeze({
+  hip: 1.0,
+  lift: 0.0,
+  pitch: 0.0,
+  roll: 0.0,
+  spineYaw: 0.0,
+  spinePitch: 0.0,
+  frontL: 0.0,
+  frontR: 0.0,
+  hindL: 0.0,
+  hindR: 0.0,
+  neck: 0.0,
+  head: 0.0,
+  headYaw: 0.0,
+  headTilt: 0.0,
+  tail: 18.0,
+  tailYaw: 0.0,
+  jaw: 0.0,
+  eyes: 1.0,
+  ears: 0.0,
+  faceViewer: 0.0,
+});
+
+const TAU = Math.PI * 2;
+/** The walk's pace in standing heights per second; the gait unit (4.1). */
+const WALK_SPEED = 0.55;
+const WALK_STRIDE = 0.75;
+
+function clamp(value: number, lo: number, hi: number): number {
+  return value < lo ? lo : value > hi ? hi : value;
+}
+
+function lerp(a: number, b: number, t: number): number {
+  return a + (b - a) * t;
+}
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  const t = clamp((x - edge0) / (edge1 - edge0), 0, 1);
+  return t * t * (3 - 2 * t);
+}
+
+/** A deterministic PRNG: integer-only so a recording is stable across runs (and platforms). */
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+/** FNV-1a: a stable per-clip seed, so each clip's idle noise is its own but never changes. */
+export function seedForClip(name: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < name.length; i += 1) {
+    hash ^= name.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return hash >>> 0;
+}
+
+const STAND: Channels = { ...NEUTRAL };
+
+const SIT: Channels = {
+  ...NEUTRAL,
+  hip: 0.45,
+  pitch: 28.0,
+  frontL: -28.0,
+  frontR: -28.0,
+  hindL: 57.0,
+  hindR: 57.0,
+  neck: -8.0,
+  head: -20.0,
+  tail: 10.0,
+};
+
+/** The sphinx (the lie dictionary), section 3. */
+const SPHINX: Channels = {
+  ...NEUTRAL,
+  hip: 0.24,
+  frontL: 80.0,
+  frontR: 80.0,
+  hindL: 75.0,
+  hindR: 75.0,
+  neck: 6.0,
+  head: -4.0,
+  tail: 15.0,
+};
+
+/** Lying on the side, section 3: the lower legs are more bent than the upper ones. */
+const SIDE: Channels = {
+  ...NEUTRAL,
+  hip: 0.4,
+  roll: -80.0,
+  frontL: 55.0,
+  frontR: 38.0,
+  hindL: 50.0,
+  hindR: 32.0,
+  neck: 4.0,
+  head: 12.0,
+  tail: 5.0,
+};
+
+// The sleep dictionaries add to the sphinx; sleep closes the eyes in every variant (section 3).
+const SLEEP_CURL: Channels = {
+  ...SPHINX,
+  spineYaw: 50.0,
+  headYaw: 55.0,
+  neck: SPHINX.neck - 34.0,
+  head: SPHINX.head - 10.0,
+  tailYaw: 70.0,
+  eyes: 0,
+};
+
+const SLEEP_CHIN: Channels = {
+  ...SPHINX,
+  neck: SPHINX.neck - 30.0,
+  head: SPHINX.head - 12.0,
+  eyes: 0,
+};
+
+const SLEEP_SIDE: Channels = { ...SIDE, eyes: 0 };
+
+/** The posture dictionary the pose blends to (section 3). A fresh object each call. */
+export function posturePose(posture: Posture): Channels {
+  switch (posture) {
+    case "stand":
+      return { ...STAND };
+    case "sit":
+      return { ...SIT };
+    case "lie":
+      return { ...SPHINX };
+    case "sleep_side":
+      return { ...SLEEP_SIDE };
+    case "sleep_curl":
+      return { ...SLEEP_CURL };
+    case "sleep_chin":
+      return { ...SLEEP_CHIN };
+    default:
+      return { ...SPHINX };
+  }
+}
+
+const TRANSITION_NAME = /^(stand|sit|lie|sleep_side)_to_(stand|sit|lie|sleep_side)$/;
+const LOOK_NAME = /^look_(front|left|right|up|down)_(stand|sit|lie)$/;
+
+/** The look direction offsets (section 5.2); the horizontal angles are 0 and +/-60 degrees. */
+const LOOKS: Record<Gaze, { yaw: number; pitch: number }> = {
+  front: { yaw: 0, pitch: 0 },
+  left: { yaw: 60, pitch: 0 },
+  right: { yaw: -60, pitch: 0 },
+  up: { yaw: 0, pitch: 35 },
+  down: { yaw: 0, pitch: -28 },
+};
+
+/** The stepping cue's rate in rad/s for the activities that cycle their legs in place (section 2
+ * cue table, section 8). Locomotion clips get their phase from ground speed instead. */
+const STEP_RATE: Record<string, number> = {
+  tail_chase: 16,
+  tail_chase_back: 16,
+  greet: 8.25,
+  greet_turn: 8.25,
+  invite: 6,
+  invite_bow: 6,
+  invite_turn: 6,
+};
+
+function gaitFor(spec: ClipSpec): number {
+  if (spec.ground_speed === null) return 0;
+  return clamp(spec.ground_speed / WALK_SPEED, 0, 3.6);
+}
+
+/** The stride phase in radians, the swing, and the body beat (sections 4.1-4.3). */
+function stride(spec: ClipSpec, clip: string, t: number) {
+  const gait = gaitFor(spec);
+  const stepRate = STEP_RATE[clip] ?? 0;
+  const stepping = clamp(gait + (stepRate > 0 ? 1 : 0), 0, 1);
+  const galloping = smoothstep(2.4, 3.0, gait);
+  const strideLength = WALK_STRIDE * (1 + 1.2 * galloping);
+  const travelled = (spec.ground_speed ?? 0) * t;
+  const phase = (travelled * TAU) / strideLength + stepRate * t;
+  const swing = lerp(26, 44, clamp((gait - 1) / 2, 0, 1)) * stepping;
+  const beat: [number, number, number, number] = [
+    0,
+    lerp(Math.PI, 0.4, galloping),
+    Math.PI,
+    lerp(0, Math.PI + 0.4, galloping),
+  ];
+  return { gait, stepping, galloping, phase, swing, beat };
+}
+
+function applyGait(pose: Channels, spec: ClipSpec, clip: string, t: number): void {
+  const { gait, stepping, galloping, phase, swing, beat } = stride(spec, clip, t);
+  if (stepping === 0) return;
+  pose.frontL += swing * Math.sin(phase + beat[0]);
+  pose.frontR += swing * Math.sin(phase + beat[1]);
+  pose.hindL += swing * Math.sin(phase + beat[2]);
+  pose.hindR += swing * Math.sin(phase + beat[3]);
+  // Bounce peaks twice per cycle; the gallop adds one nod; the neck bobs at twice the stride.
+  pose.lift +=
+    (0.012 + 0.03 * clamp(gait - 1, 0, 1)) * stepping * Math.abs(Math.sin(phase));
+  pose.pitch += 6 * galloping * Math.sin(phase);
+  pose.neck += 3 * Math.min(gait, 1) * Math.sin(2 * phase);
+}
+
+/** The activity recipes of section 8, added on top of the starting pose. */
+function applyClipRecipe(
+  pose: Channels,
+  clip: string,
+  spec: ClipSpec,
+  t: number,
+  intensity: number,
+): void {
+  const progress = clamp(t / spec.seconds, 0, 1);
+  switch (clip) {
+    case "stand_idle":
+      pose.roll += 1.5 * Math.sin(0.7 * t);
+      pose.headYaw += 4 * Math.sin(0.31 * t + 1.2);
+      break;
+    case "sit_idle":
+      pose.roll += 1.0 * Math.sin(0.6 * t);
+      break;
+    case "lie_chin":
+      // The resting lie: the sphinx with the chin down.
+      pose.neck -= 30;
+      pose.head -= 12;
+      break;
+    case "lie_side":
+      pose.roll += 0.5 * Math.sin(0.5 * t);
+      break;
+    case "sleep_side":
+    case "sleep_curl":
+    case "sleep_chin":
+      // The sleep dictionary carries the pose; a slow roll is the breathing the channels can show.
+      pose.roll += 0.4 * Math.sin(0.35 * t);
+      break;
+    case "walk":
+      pose.neck += -6;
+      pose.head += 4;
+      pose.tail += 8;
+      break;
+    case "trot":
+      pose.neck += 4;
+      pose.head += 2;
+      pose.tail += -8;
+      pose.ears += 0.3;
+      break;
+    case "walk_sniff":
+      pose.neck += -50;
+      pose.head += -25;
+      pose.tail += 20;
+      pose.headYaw += 8 * Math.sin(1.9 * t);
+      break;
+    case "gallop":
+      // Zoomies: the run with the head up and the mouth open.
+      pose.neck += -14;
+      pose.head += 10;
+      pose.tail += -4;
+      pose.ears += 1;
+      pose.jaw += 0.3;
+      break;
+    case "eat":
+    case "drink": {
+      pose.neck += -52;
+      pose.head += -26;
+      pose.tail += 20;
+      const rate = clip === "eat" ? 14 : 20;
+      pose.head += 5 * Math.sin(rate * t);
+      pose.jaw += Math.max(0, 0.18 + 0.16 * Math.sin(rate * t));
+      break;
+    }
+    case "sniff_ground":
+      pose.neck += -55;
+      pose.head += -28;
+      pose.tail += 15;
+      pose.headYaw += 10 * Math.sin(1.3 * t) + 4 * Math.sin(3.1 * t);
+      break;
+    case "sniff_air":
+      pose.neck += 15;
+      pose.head += 24;
+      pose.ears += -0.5;
+      pose.head += 1.5 * Math.sin(19 * t);
+      break;
+    case "play_bow":
+      pose.pitch += -26;
+      pose.frontL += 104;
+      pose.frontR += 104;
+      pose.hindL += 26;
+      pose.hindR += 26;
+      pose.neck += 14;
+      pose.head += 16;
+      pose.tail += -10;
+      pose.jaw += 0.3;
+      pose.faceViewer += 0.6;
+      pose.pitch += 4 * Math.sin(9 * t);
+      pose.headTilt += 10 * Math.sin(1.7 * t);
+      break;
+    case "stretch": {
+      const reach = smoothstep(0, 0.25, progress) * (1 - smoothstep(0.8, 1, progress));
+      pose.pitch += -24;
+      pose.frontL += 100;
+      pose.frontR += 100;
+      pose.hindL += 24;
+      pose.hindR += 24;
+      pose.neck += 10;
+      pose.head += 12;
+      pose.tail += 35 - 60 * reach;
+      pose.pitch += 0.8 * Math.sin(23 * t);
+      break;
+    }
+    case "stretch_back": {
+      const reach = smoothstep(0, 0.25, progress) * (1 - smoothstep(0.8, 1, progress));
+      pose.pitch += 8;
+      pose.hindL += -38;
+      pose.hindR += -30;
+      pose.hip -= 0.1 * reach;
+      pose.neck += 18;
+      pose.head += 10;
+      pose.pitch += 0.8 * Math.sin(23 * t);
+      break;
+    }
+    case "yawn_stand":
+    case "yawn_sit":
+    case "yawn_lie": {
+      // The lie's resting posture is the chin-down lie (3, 8); a yawn uses it.
+      if (clip === "yawn_lie") {
+        pose.neck -= 30;
+        pose.head -= 12;
+      }
+      const gape = Math.pow(Math.sin(Math.PI * clamp(progress * 1.1, 0, 1)), 0.7);
+      pose.jaw += gape;
+      pose.head += 16 * gape;
+      pose.ears += 0.8 * gape;
+      pose.eyes = Math.min(pose.eyes, 1 - 0.9 * gape);
+      break;
+    }
+    case "scratch_l":
+    case "scratch_r": {
+      const left = clip === "scratch_l";
+      pose.roll += left ? 9 : -9;
+      pose.neck += -15;
+      pose.headTilt += left ? 24 : -24;
+      pose.eyes = Math.min(pose.eyes, 0.5);
+      pose.jaw += 0.12;
+      const scratch = 15 * Math.sin(36 * t);
+      // The document says the leg is *at* 150 degrees, not 150 on top of the sit dictionary.
+      if (left) pose.hindL = 150 + scratch;
+      else pose.hindR = 150 + scratch;
+      pose.head += 2 * Math.sin(36 * t);
+      break;
+    }
+    case "groom_paw":
+      pose.neck += -38;
+      pose.head += -30;
+      pose.jaw += 0.22;
+      pose.headYaw += 12 * Math.sin(6.5 * t);
+      break;
+    case "groom_flank":
+      pose.spineYaw += 32;
+      pose.neck += -22;
+      pose.jaw += 0.22;
+      pose.headYaw += 70 + 12 * Math.sin(6.5 * t);
+      break;
+    case "shake": {
+      const burst = Math.sin(Math.PI * progress) * lerp(0.7, 1, clamp(intensity, 0, 1));
+      pose.roll += 16 * Math.sin(52 * t) * burst;
+      pose.headTilt += 24 * Math.sin(52 * t) * burst;
+      pose.ears += 0.5 * burst;
+      pose.eyes = Math.min(pose.eyes, 0.3);
+      break;
+    }
+    case "roll": {
+      const over = smoothstep(0, 0.2, progress) * (1 - smoothstep(0.85, 1, progress));
+      pose.roll = -80 - 95 * over;
+      pose.hip = 0.42 + 0.3 * over;
+      pose.neck = 4 - 70 * over;
+      pose.head = 12 - 30 * over;
+      pose.jaw = 0.3 * over;
+      pose.frontL = 45;
+      pose.frontR = 45;
+      pose.hindL = 50;
+      pose.hindR = 50;
+      const wriggle = over * (0.6 + 0.4 * clamp(intensity, 0, 1));
+      pose.roll += 22 * Math.sin(4.5 * t) * wriggle;
+      pose.frontL += 20 * Math.sin(4.5 * t) * wriggle;
+      pose.frontR += 20 * Math.sin(4.5 * t + 1) * wriggle;
+      pose.hindL += 20 * Math.sin(4.5 * t + 2) * wriggle;
+      pose.hindR += 20 * Math.sin(4.5 * t + 3) * wriggle;
+      break;
+    }
+    case "tail_chase":
+    case "tail_chase_back": {
+      const sign = clip === "tail_chase_back" ? -1 : 1;
+      const osc = Math.sin(3.0 * t) * sign;
+      pose.spineYaw += 34 * osc;
+      pose.headYaw += 45 * osc;
+      pose.neck += -8;
+      pose.tailYaw += -50 * osc;
+      pose.jaw += 0.25;
+      break;
+    }
+    case "greet":
+    case "greet_turn": {
+      pose.faceViewer += 0.8;
+      pose.ears += 0.8;
+      pose.jaw += 0.3;
+      pose.neck += 6;
+      const hop = Math.sin(8 * t);
+      pose.spineYaw += 12 * hop;
+      pose.roll += 5 * hop;
+      pose.frontL += 16 * Math.max(hop, 0);
+      pose.frontR += 16 * Math.max(-hop, 0);
+      pose.lift += 0.03 * Math.max(hop, 0);
+      if (clip === "greet_turn" && progress > 0.6) {
+        // The turn-and-bow ends in a play bow.
+        const dip = smoothstep(0.6, 0.72, progress) * (1 - smoothstep(0.9, 1, progress));
+        pose.pitch += -22 * dip;
+        pose.frontL += 70 * dip;
+        pose.frontR += 70 * dip;
+        pose.hindL += 18 * dip;
+        pose.hindR += 18 * dip;
+        pose.lift += -0.05 * dip;
+      }
+      break;
+    }
+    case "invite": {
+      pose.faceViewer += 0.9;
+      pose.ears += -0.6;
+      pose.jaw += 0.25;
+      pose.neck += 8;
+      const bounce = Math.sin(6 * t);
+      const up = Math.max(bounce, 0);
+      pose.lift += 0.05 * up;
+      pose.frontL += 12 * up;
+      pose.frontR += 12 * up;
+      pose.headTilt += 14 * Math.sin(2.1 * t);
+      break;
+    }
+    case "invite_bow": {
+      applyClipRecipe(pose, "invite", spec, t, intensity);
+      const dip = Math.sin(Math.PI * progress);
+      pose.pitch += -18 * dip;
+      pose.frontL += 70 * dip;
+      pose.frontR += 70 * dip;
+      pose.hindL += 18 * dip;
+      pose.hindR += 18 * dip;
+      break;
+    }
+    case "invite_turn": {
+      // The turn is the first 30% of the activity; the rest goes on as the plain invite.
+      applyClipRecipe(pose, "invite", spec, t, intensity);
+      if (progress < 0.3) pose.spineYaw += 60 * Math.sin((Math.PI * progress) / 0.3);
+      break;
+    }
+    case "seek_attention":
+    case "seek_paw": {
+      pose.faceViewer += 1.0;
+      pose.ears += -0.5;
+      pose.headTilt += Math.floor(t / 1.7) % 2 === 0 ? 16 : -14;
+      if (clip === "seek_paw") pose.frontL += 30 + 8 * Math.sin(3 * t);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+/** A calm/curious arousal and pleasure for each clip, driving the tail and ear layers (6.3, 6.4). */
+function motionProfile(clip: string): {
+  arousal: number;
+  pleased: number;
+  wag: number;
+  attention: number;
+} {
+  switch (clip) {
+    case "gallop":
+      return { arousal: 0.9, pleased: 0.6, wag: 0.3, attention: 0 };
+    case "trot":
+      return { arousal: 0.45, pleased: 0.5, wag: 0.2, attention: 0 };
+    case "walk":
+      return { arousal: 0.3, pleased: 0.4, wag: 0.1, attention: 0 };
+    case "walk_sniff":
+      return { arousal: 0.4, pleased: 0.4, wag: 0.1, attention: 0 };
+    case "greet":
+    case "greet_turn":
+    case "invite":
+    case "invite_bow":
+    case "invite_turn":
+    case "seek_attention":
+    case "seek_paw":
+    case "play_bow":
+    case "tail_chase":
+    case "tail_chase_back":
+      return { arousal: 0.75, pleased: 0.85, wag: 1, attention: 1 };
+    case "roll":
+      return { arousal: 0.6, pleased: 0.8, wag: 0.8, attention: 0 };
+    case "eat":
+    case "drink":
+      return { arousal: 0.3, pleased: 0.6, wag: 0.2, attention: 0 };
+    case "sniff_ground":
+    case "sniff_air":
+      return { arousal: 0.5, pleased: 0.4, wag: 0.1, attention: 0 };
+    case "scratch_l":
+    case "scratch_r":
+    case "groom_paw":
+    case "groom_flank":
+      return { arousal: 0.2, pleased: 0.4, wag: 0.1, attention: 0 };
+    case "shake":
+      return { arousal: 0.6, pleased: 0.3, wag: 0.4, attention: 0 };
+    case "stretch":
+    case "stretch_back":
+    case "yawn_stand":
+    case "yawn_sit":
+    case "yawn_lie":
+      return { arousal: 0.2, pleased: 0.3, wag: 0.05, attention: 0 };
+    case "sleep_side":
+    case "sleep_curl":
+    case "sleep_chin":
+      return { arousal: 0, pleased: 0, wag: 0, attention: 0 };
+    default:
+      // The looks and the drawn transitions are calm and attentive.
+      return { arousal: 0.28, pleased: 0.35, wag: 0.05, attention: 0.5 };
+  }
+}
+
+/** 1 while a blink's 0.12 s closure covers `t`, else 0 (6.2). The first blink lands in 0.5..1.0 s
+ * and later ones every 2..6 s; the seed fixes the schedule. */
+function blinkAt(t: number, seed: number): number {
+  const next = mulberry32(seed);
+  const period = 2 + next() * 4;
+  const first = 0.5 + 0.5 * (1 - next());
+  if (t < first) return 0;
+  const k = Math.floor((t - first) / period);
+  return t - (first + k * period) < 0.12 ? 1 : 0;
+}
+
+/** The ear flick: one ear flicks every 4..15 s and decays at 5 per second (6.4). */
+function earFlick(t: number, seed: number): number {
+  const next = mulberry32((seed ^ 0x2f6e2b1) >>> 0);
+  let when = 4 + next() * 11;
+  let value = 0;
+  while (when <= t) {
+    const age = t - when;
+    if (age < 0.6) value = Math.max(value, 0.25 * Math.exp(-5 * age));
+    when += 4 + next() * 11;
+  }
+  return value;
+}
+
+/** A dream starts every 40..120 s (6.5). A 5 s sleep clip usually carries none. */
+function dreamEnvelope(t: number, seed: number): number {
+  const next = mulberry32((seed ^ 0x51ed2701) >>> 0);
+  const start = 40 + next() * 80;
+  if (t < start) return 0;
+  return Math.max(0, 1 - 0.4 * (t - start));
+}
+
+function applyQuickLayers(
+  pose: Channels,
+  clip: string,
+  spec: ClipSpec,
+  t: number,
+  seed: number,
+  phaseOffset: number,
+): void {
+  // `sleep_side_to_lie` is a waking transition, so the sleep test is the exact clip set, not a
+  // name prefix.
+  const asleep =
+    clip === "sleep_side" || clip === "sleep_curl" || clip === "sleep_chin";
+  const awake = asleep ? 0 : 1;
+
+  if (awake) {
+    pose.eyes = Math.min(pose.eyes, 1 - 0.9 * blinkAt(t, seed));
+    pose.ears += earFlick(t, seed);
+  } else {
+    const dream = dreamEnvelope(t, seed);
+    if (dream > 0) {
+      pose.frontL += 7 * Math.sin(44 * t) * dream;
+      pose.frontR += 7 * Math.sin(44 * t + 1.7) * dream;
+      pose.hindL += 7 * Math.sin(44 * t + 3.4) * dream;
+      pose.hindR += 7 * Math.sin(44 * t + 5.1) * dream;
+      pose.tailYaw += 12 * Math.sin(30 * t) * dream;
+    }
+  }
+
+  const { gait, stepping, phase } = stride(spec, clip, t);
+  const { arousal, pleased, wag, attention } = motionProfile(clip);
+  const amplitude =
+    (4 + 42 * arousal * pleased + 9 * Math.min(gait, 1) + 30 * wag + 14 * attention * pleased) *
+    awake;
+  const wagRate = 1 + 4.2 * arousal * pleased + 2 * wag;
+  pose.tail -= 30 * arousal * pleased * awake;
+  pose.tailYaw += amplitude * Math.sin(TAU * wagRate * t + phaseOffset);
+  // The ears flap with the gait and carry the shake's ear-flap cue (6.4).
+  pose.ears += 0.08 * stepping * Math.sin(2 * phase);
+
+  // Panting opens the jaw; the breath phase comes from the same curve (6.1).
+  const panting = awake === 1 && (arousal > 0.62 || gait > 1.5) ? 1 : 0;
+  if (panting) {
+    const breathRate = lerp(lerp(0.3, 0.6, awake), 2.6, panting);
+    pose.jaw += 0.32 + 0.06 * Math.sin(TAU * breathRate * t + phaseOffset);
+  }
+
+  pose.eyes = clamp(pose.eyes, 0, 1);
+  pose.jaw = clamp(pose.jaw, 0, 1);
+  pose.ears = clamp(pose.ears, -1, 1);
+  pose.faceViewer = clamp(pose.faceViewer, 0, 1);
+}
+
+function blendPose(a: Channels, b: Channels, weight: number): Channels {
+  const out = {} as Channels;
+  for (const key of Object.keys(a) as (keyof Channels)[]) {
+    out[key] = lerp(a[key], b[key], weight);
+  }
+  return out;
+}
+
+/**
+ * The pose of `clip` at elapsed time `t` seconds. `base` is the starting posture (the recorder
+ * passes `posturePose` of the clip's posture); a drawn transition ignores it and blends its two
+ * postures, and a look clip starts from its resting posture. Pure and deterministic: the same
+ * arguments always produce the same pose.
+ */
+export function applyActivity(
+  base: Channels,
+  clip: string,
+  phase: number,
+  intensity: number,
+  seed: number,
+): Channels {
+  const spec = CLIPS[clip];
+  if (!spec) throw new Error(`unknown clip "${clip}": not in the catalog`);
+  const t = phase;
+
+  const transition = TRANSITION_NAME.exec(clip);
+  const look = LOOK_NAME.exec(clip);
+
+  let pose: Channels;
+  if (transition) {
+    const progress = clamp(t / spec.seconds, 0, 1);
+    pose = blendPose(
+      posturePose(transition[1] as Posture),
+      posturePose(transition[2] as Posture),
+      smoothstep(0, 1, progress),
+    );
+  } else if (look) {
+    pose = posturePose(spec.posture);
+  } else if (clip === "lie_side" || clip === "roll") {
+    pose = { ...SIDE };
+  } else {
+    pose = { ...base };
+  }
+
+  applyClipRecipe(pose, clip, spec, t, intensity);
+  applyGait(pose, spec, clip, t);
+
+  if (look) {
+    const offset = LOOKS[look[1] as Gaze];
+    pose.headYaw += offset.yaw;
+    pose.head += offset.pitch;
+  }
+
+  const phaseOffset = mulberry32(seed)() * TAU;
+  applyQuickLayers(pose, clip, spec, t, seed, phaseOffset);
+  return pose;
+}
