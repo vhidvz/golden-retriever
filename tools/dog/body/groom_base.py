@@ -21,6 +21,8 @@ ap.add_argument("--samples", type=int, default=24)
 ap.add_argument("--elev", type=float, default=0.30)
 ap.add_argument("--zoom", type=float, default=1.0)
 ap.add_argument("--transparent", action="store_true")
+ap.add_argument("--forward", default="0,-1,0", help="the body axis toward the nose, e.g. 1,0,0")
+ap.add_argument("--up", default="0,0,1")
 a = ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:])
 
 POINTS = 8
@@ -49,8 +51,19 @@ uvs = np.array([list(uvl.data[l].uv) for l in range(len(uvl.data))])[loops]   # 
 lo = verts.min(axis=0); hi = verts.max(axis=0)
 print("MESH", len(verts), len(tris), "BOUNDS", lo.round(2), hi.round(2), flush=True)
 
-# base colour, downsampled, for the fur mask and the hair tint
-colour = bpy.data.images.load(os.path.join(os.path.dirname(a.model), "textures", "material_0_baseColor.jpeg"))
+# base colour, downsampled, for the fur mask and the hair tint: the model's own image when it
+# has one (the rigged export carries it in the material), the source texture otherwise
+colour = None
+for mat in body.data.materials:
+    if mat and mat.use_nodes:
+        for node in mat.node_tree.nodes:
+            if node.type == "TEX_IMAGE" and node.image:
+                colour = node.image
+                break
+    if colour:
+        break
+if colour is None:
+    colour = bpy.data.images.load(os.path.join(os.path.dirname(a.model), "textures", "material_0_baseColor.jpeg"))
 colour.scale(1024, 1024)
 w, h = colour.size
 buf = np.empty(w * h * 4, dtype=np.float32)
@@ -81,21 +94,34 @@ uvr = (uv[:, 0].T * wc + uv[:, 1].T * u + uv[:, 2].T * v).T
 tint = sample(uvr)
 n /= np.maximum(np.linalg.norm(n, axis=1), 1e-9)[:, None]
 
-# fur flows toward the tail (+Y) and hangs down (-Z)
-back = np.array([0.0, 1.0, 0.0])[None, :]
+# fur flows toward the tail and hangs down (-Z); the body axis is given by --forward, so the
+# same script grooms the source sculpt (facing +Y) and the rigged, re-oriented body (facing +X)
+fwd = np.array([float(c) for c in a.forward.split(",")], dtype=float)
+fwd /= np.linalg.norm(fwd)
+up = np.array([float(c) for c in a.up.split(",")], dtype=float)
+up /= np.linalg.norm(up)
+side_dir = np.cross(up, fwd)
+back = -fwd[None, :]
 f = back - n * np.sum(back * n, axis=1)[:, None]
 small = np.linalg.norm(f, axis=1) < 1e-4
-f[small] = np.array([1.0, 0.0, 0.0])
+f[small] = side_dir[None, :]
 f /= np.maximum(np.linalg.norm(f, axis=1), 1e-9)[:, None]
 
-# length by region: short on the face, long on the ears, tail and chest
-y0, y1 = lo[1], hi[1]; z0, z1 = lo[2], hi[2]
+# length by region, measured along the body axis: short on the face, long on the ears, tail
+# and chest. u runs from the tail end (0) to the nose end (1); the old fixed offsets become
+# fractions of the body length so the two orientations behave alike.
+axis = verts @ fwd
+a0, a1 = float(axis.min()), float(axis.max())
+fwd_span = max(a1 - a0, 1e-6)
+u = (root @ fwd - a0) / fwd_span
+lateral = np.abs(root @ side_dir - float(np.median(verts @ side_dir)))
+z0, z1 = lo[2], hi[2]
 length = np.full(a.strands, 0.052)
-length = np.where(root[:, 1] < y0 + 0.45, 0.030, length)              # face
-length = np.where((root[:, 1] < y0 + 0.65) & (root[:, 2] > (z0 + z1) * 0.55) & (np.abs(root[:, 0]) > 0.22), 0.105, length)  # ears
-length = np.where(root[:, 1] > y1 - 0.38, 0.120, length)              # tail
-length = np.where((root[:, 1] < y0 + 0.75) & (root[:, 2] < (z0 + z1) * 0.5), 0.095, length)  # chest
-length = np.where(root[:, 2] < z0 + 0.55, 0.060, length)              # legs
+length = np.where(u > 0.76, 0.030, length)                              # face
+length = np.where((u > 0.66) & (root[:, 2] > (z0 + z1) * 0.55) & (lateral > 0.22), 0.105, length)  # ears
+length = np.where(u < 0.20, 0.120, length)                              # tail
+length = np.where((u > 0.61) & (root[:, 2] < (z0 + z1) * 0.5), 0.095, length)  # chest
+length = np.where(root[:, 2] < z0 + 0.55, 0.060, length)                # legs
 length *= rng.uniform(0.8, 1.15, a.strands)
 
 # hair curve points
