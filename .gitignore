@@ -22,3 +22,6 @@
 # Python bytecode from the Blender bake tools
 __pycache__/
 *.pyc
+
+# The downloaded CC BY model is a build input, not repository content
+assets/dog/source/
