@@ -1,0 +1,30 @@
+{
+  "id": "fixture_broken",
+  "growth": 1,
+  "bake_height_px": 672,
+  "frame": { "width": 1075, "height": 974 },
+  "ground": 0.92,
+  "complete": false,
+  "clips": [
+    {
+      "name": "walk",
+      "posture": "stand",
+      "fps": 30,
+      "frames": 8,
+      "loop": true,
+      "gaze": "front",
+      "ground_speed": 0.55,
+      "pose_hash": "1111111111111111111111111111111111111111111111111111111111111111"
+    },
+    {
+      "name": "stand_idle",
+      "posture": "stand",
+      "fps": 30,
+      "frames": 4,
+      "loop": true,
+      "gaze": "front",
+      "ground_speed": null,
+      "pose_hash": "2222222222222222222222222222222222222222222222222222222222222222"
+    }
+  ]
+}
