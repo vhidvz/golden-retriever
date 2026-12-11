@@ -153,7 +153,8 @@ export class DogEngine {
       const progress = Math.min(1, activitySeconds / state.planned_secs);
       this.elapsed = progress * spec.seconds;
     } else if (REPEAT_CLIPS.has(this.clip) && activitySeconds !== null) {
-      // The scratch's 0.175 s wraps while the activity runs, so it scratches again and again.
+      // The scratch's 0.175 s and the tail chase's 1.0 s turn wrap while the activity runs,
+      // so each repeats instead of freezing on its last frame.
       this.elapsed = activitySeconds % spec.seconds;
     } else {
       this.elapsed += Math.min(step, MAX_ANIMATION_DT) * playbackRate(state, spec.ground_speed);

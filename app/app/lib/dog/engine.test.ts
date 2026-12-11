@@ -81,6 +81,19 @@ describe("DogEngine", () => {
     expect(second.clipElapsed).toBeCloseTo(0.045, 2);
   });
 
+  it("restarts a tail-chase turn across an activity longer than its clip", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "tail_chase", variant: 0, started: 999.1, planned_secs: 3 });
+    const first = engine.advance(0.02, s, []);
+    expect(first.clip).toBe("tail_chase");
+    expect(first.clipElapsed).toBeCloseTo(0.92, 2);
+    // 1.12 s into a 3 s tail chase: the 1.0 s turn has wrapped and starts a new one.
+    const second = engine.advance(0.2, s, []);
+    expect(second.clip).toBe("tail_chase");
+    expect(second.clipElapsed).toBeLessThan(first.clipElapsed);
+    expect(second.clipElapsed).toBeCloseTo(0.12, 2);
+  });
+
   it("spreads a one-shot stretch across the activity's planned length", () => {
     const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
     const s = state({ activity: "stretch", started: 997.52, planned_secs: 5 });

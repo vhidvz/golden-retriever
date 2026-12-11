@@ -55,9 +55,15 @@ export const PROGRESS_CLIPS: ReadonlySet<string> = new Set([
 
 /**
  * A one-shot clip much shorter than its activity restarts while the activity continues
- * (dog-motion.md 7.2): a 0.175 s scratch across a 3–8 s scratch.
+ * (dog-motion.md 7.2): a 0.175 s scratch across a 3–8 s scratch, and a one-turn tail-chase
+ * clip (1.0 s) that repeats a whole turn at a time across a longer tail chase.
  */
-export const REPEAT_CLIPS: ReadonlySet<string> = new Set(["scratch_l", "scratch_r"]);
+export const REPEAT_CLIPS: ReadonlySet<string> = new Set([
+  "scratch_l",
+  "scratch_r",
+  "tail_chase",
+  "tail_chase_back",
+]);
 
 /** The locomotion clip the core's activity and variant name (dog-motion.md 4.4). */
 export function paceClip(activity: string, variant: number): string {
