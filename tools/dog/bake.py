@@ -35,6 +35,9 @@ WORLD_Z = (0.0, 0.0, 1.0)
 # exact and independent of distance.
 AZIMUTH_DEG = 35.0   # from the dog's forward axis toward its left
 ELEVATION_DEG = 10.0
+# `face_viewer` turns the body up to 80% of the way from the baked three-quarter view toward the
+# person (dog-motion.md section 1); the rest of the angle keeps the view readable.
+FACE_VIEWER_FRACTION = 0.8
 FRAME_WIDTH_FACTOR = 1.6    # frame width = 1.6 x adult standing height
 FRAME_HEIGHT_FACTOR = 1.45  # frame height = 1.45 x adult standing height
 GROUND_FROM_TOP = 0.92      # the paw line, measured through the camera
@@ -192,7 +195,11 @@ def apply_frame(model, frame, growth):
     for name in _bone_names(channel_map, "root"):
         height = HIP_REST * unit * (get("hip", 1.0) - 1.0) + get("lift", 0.0) * unit
         _translate(armature, name, (0.0, 0.0, height))
-        _rotate(armature, name, [(WORLD_Z, get("spin", 0.0))])
+        # The body yaw: `spin` is the authored turn (cumulative, degrees), and `face_viewer`
+        # adds its documented fraction of the camera's three-quarter angle so the dog turns
+        # toward the person. It is a root turn, not a head turn (dog-motion.md section 1).
+        body_yaw = get("spin", 0.0) + get("faceViewer", 0.0) * FACE_VIEWER_FRACTION * AZIMUTH_DEG
+        _rotate(armature, name, [(WORLD_Z, body_yaw)])
 
     for name in _bone_names(channel_map, "chest"):
         _rotate(armature, name, [
@@ -212,7 +219,7 @@ def apply_frame(model, frame, growth):
     for name in _bone_names(channel_map, "head"):
         _rotate(armature, name, [
             (WORLD_X, get("head", 0.0)),
-            (WORLD_Z, get("headYaw", 0.0) + get("faceViewer", 0.0) * 25.0),
+            (WORLD_Z, get("headYaw", 0.0)),
             (WORLD_Y, get("headTilt", 0.0)),
         ])
 

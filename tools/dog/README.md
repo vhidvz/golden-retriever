@@ -227,10 +227,32 @@ development machine the fixture renders in about 0.08 s per frame at 224 × 203 
 ### The fixture versus the professional model
 
 `fixture_model.py` builds a capsule-and-ellipsoid dog bound rigidly to an armature whose bones
-carry the channels: `root` (height from `hip`, yaw from `spin`), `chest` (`pitch`, `roll`,
-`spineYaw`, `spinePitch`), `frontL/R`, `hindL/R`, `neck`, `head` (`head`, `headYaw`, `headTilt`),
-`jaw`, `earL/R` (`ears`), `tail` (`tail`, `tailYaw`), and two eye objects scaled by `eyes`. It
-exists only to prove the pipeline; it never judges the look.
+carry the channels: `root` (height from `hip`/`lift`, body yaw from `spin` and `faceViewer`),
+`chest` (`pitch`, `roll`, `spineYaw`, `spinePitch`), `frontL/R`, `hindL/R`, `neck`, `head`
+(`head`, `headYaw`, `headTilt`), `jaw`, `earL/R` (`ears`), `tail` (`tail`, `tailYaw`), and two eye
+objects scaled by `eyes`. It exists only to prove the pipeline; it never judges the look.
+
+### Channel mapping
+
+The bake applies each recorded channel to the rig through the bone map. The fixture's bone names
+are the channel keys where they map one to one; a professional rig renames them at the map. The
+fixture faces +Y, up is +Z, and the axes below are its world axes (X = side, Y = forward, Z = up).
+
+| Channel(s) | Joint / object | Applied as |
+| --- | --- | --- |
+| `hip`, `lift` | root, translation | height `0.44 × (hip − 1) + lift`, in standing heights, along the up axis |
+| `spin`, `faceViewer` | root, rotation | body yaw about the up axis: `spin` degrees **plus** `faceViewer × 0.8 × 35°` — the dog turns its body up to 80% of the way from the baked three-quarter view toward the person (`dog-motion.md` section 1) |
+| `pitch`, `roll`, `spineYaw`, `spinePitch` | chest, rotation | body pitch (nose up), side roll, chest yaw, chest pitch |
+| `frontL`, `frontR`, `hindL`, `hindR` | its leg bone, rotation | swing about the side axis; positive forward |
+| `neck` | neck, rotation | neck angle; positive raises the nose |
+| `head`, `headYaw`, `headTilt` | head, rotation | head pitch, head yaw and head roll; `faceViewer` is **not** mixed into the head |
+| `jaw` | jaw, rotation | `jaw × 30°` down |
+| `ears` | every ear bone, rotation | `ears × 25°`; positive lays the ears back |
+| `tail`, `tailYaw` | tail, rotation | tail-base droop (18° at rest) and sideways swing |
+| `eyes` | the eye objects, scale | `eyes` scales them on the up axis; 0 closes them |
+
+A channel mapped to a list drives every named bone (the ears above); a channel absent from the
+map is skipped.
 
 The professional path loads the sourced `.blend` with `--model` and maps the canonical channels
 onto its bones with `--bone-map`. The map is the contract between the bake and the rig:
