@@ -177,3 +177,105 @@ The file is a `PosesFile`:
   clip; `greet_turn` completes its turn in the first 35% and holds it, and `invite_turn` in the
   first 30%. Every other clip has `spin: 0`, so a bake that ignores the field still gets the
   other channels right.
+
+## The bake (`bake.py`)
+
+`bake.py` turns a `PosesFile` into one set directory: numbered WebP frames and a
+`manifest.json` in the shape above. It runs under Blender, from the repository root:
+
+```sh
+cd app
+pnpm exec tsx ../tools/dog/record.ts --clip stand_idle --growth 1 --out /tmp/poses.json
+cd ..
+blender -b --factory-startup --python tools/dog/bake.py -- --poses /tmp/poses.json \
+  --out /tmp/set --fixture
+node tools/dog/check.mjs /tmp/set
+```
+
+```text
+blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out <dir>
+  --fixture | --model <blend> [--clip <name>] [--stage <growth>] [--fps N] [--frames N]
+  [--adult-height N] [--samples N] [--bone-map <json>]
+```
+
+| Option | Effect |
+| --- | --- |
+| `--fixture` | Build the throwaway fixture body (`fixture_model.py`). Exactly one of `--fixture` / `--model` is required. |
+| `--model <blend>` | Load the sourced rig instead; needs a bone map that names its bones (below). |
+| `--clip <name>` | Bake only that clip from the poses file. |
+| `--stage <growth>` | Override the poses file's growth (default: the file's). |
+| `--fps N`, `--frames N` | Override each clip's recorded rate/count (the integration check keeps itself quick this way); frames are resampled from the recording by time. |
+| `--adult-height N` | The adult's standing height in pixels; default 672. The frame size and `bake_height_px` scale with it. |
+| `--samples N` | Cycles samples; default 4 for the fixture, 32 for a model. |
+| `--bone-map <json>` | The channel-to-bone map for `--model`. |
+
+The frame is 1.6 × the adult height wide and 1.45 × tall (672 → 1075 × 974), orthographic, from a
+front-left three-quarter view with a slight downward tilt. `ground` is measured through the camera
+(0.92 for this camera) and `bake_height_px` is the camera's measure of the standing height at the
+baked growth point (the adult is 672, a puppy is proportionally smaller). The background is
+transparent with a soft contact shadow under the paws.
+
+The manifest is written **before** the first frame, with `complete: false` and every clip's
+declared count, and rewritten with `complete: true` once every declared `%03d.webp` exists. Each
+clip copies `pose_hash` from the poses file. The set's `id` is `g` plus the growth as a
+zero-padded percentage (`g100` at growth 1, `g050` at 0.5). A rerun into the same directory removes
+stale numbered frames before rendering, so the checker never sees extras.
+
+Blender 5.2 writes WebP directly with alpha (`RGBA`); no conversion step is needed. On the
+development machine the fixture renders in about 0.08 s per frame at 224 × 203 with 4 samples.
+
+### The fixture versus the professional model
+
+`fixture_model.py` builds a capsule-and-ellipsoid dog bound rigidly to an armature whose bones
+carry the channels: `root` (height from `hip`, yaw from `spin`), `chest` (`pitch`, `roll`,
+`spineYaw`, `spinePitch`), `frontL/R`, `hindL/R`, `neck`, `head` (`head`, `headYaw`, `headTilt`),
+`jaw`, `earL/R` (`ears`), `tail` (`tail`, `tailYaw`), and two eye objects scaled by `eyes`. It
+exists only to prove the pipeline; it never judges the look.
+
+The professional path loads the sourced `.blend` with `--model` and maps the canonical channels
+onto its bones with `--bone-map`. The map is the contract between the bake and the rig:
+
+```json
+{
+  "armature": "DogRig",
+  "height": 1.0,
+  "ground_z": 0.0,
+  "bones": {
+    "root": "root",
+    "hips": "hips",
+    "chest": "spine_01",
+    "frontL": "foreleg.L",
+    "frontR": "foreleg.R",
+    "hindL": "hindleg.L",
+    "hindR": "hindleg.R",
+    "neck": "neck_01",
+    "head": "head",
+    "jaw": "jaw",
+    "ears": ["ear.L", "ear.R"],
+    "tail": "tail_01"
+  },
+  "eye_objects": ["eyelid.L", "eyelid.R"]
+}
+```
+
+Requirements on the model and its map:
+
+- one armature, named by `armature` (or the scene's only one), with every mapped bone present;
+- the meshes bound to it with armature modifiers and vertex groups (the bake writes no weights);
+- `height`: the model's adult standing height in world units, ground to top of the head. The
+  camera and `bake_height_px` derive from it, so it must be the real measurement;
+- `ground_z`: the z of the model's ground plane (default 0);
+- a channel mapped to a list drives every named bone (the ears above); a channel absent from the
+  map is skipped, so a partial map is legal while the rig is being fitted;
+- `eye_objects` are scaled on Z by the `eyes` channel (0..1) until the rig's own eyelid bones or
+  shape keys are wired in Task 15.
+
+Until the morph is wired, `--model` scales the rig uniformly by `growth` as a placeholder; the
+sourced model's growth morph and the final look are Task 15's. The bake sets `Standard` color
+management so a frame's colors are the material's, not a filmic transform's.
+
+## Integration check
+
+`bash tools/dog/bake.test.sh` records `stand_idle` at growth 1, bakes four frames with the fixture
+at `--adult-height 140 --samples 4`, runs `check.mjs` and prints `OK: 4 frames`. It skips with
+`SKIP: blender not installed` when Blender is absent (or pnpm is).

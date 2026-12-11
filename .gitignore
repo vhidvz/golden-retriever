@@ -18,3 +18,7 @@
 
 # Left behind by an interrupted atomic write
 *.tmp
+
+# Python bytecode from the Blender bake tools
+__pycache__/
+*.pyc
