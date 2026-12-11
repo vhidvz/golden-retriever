@@ -8,7 +8,16 @@
 
 import type { StateMsg } from "../api";
 import { CLIPS } from "./catalog";
-import { PLAYBACK_MAX, PLAYBACK_MIN, lookForEvent, nextClip, targetClip } from "./selection";
+import {
+  PLAYBACK_MAX,
+  PLAYBACK_MIN,
+  PROGRESS_CLIPS,
+  REPEAT_CLIPS,
+  activityElapsed,
+  lookForEvent,
+  nextClip,
+  targetClip,
+} from "./selection";
 import type { LookAt } from "./selection";
 import type { DogEvent, Gaze, Shot } from "./types";
 
@@ -102,7 +111,7 @@ export class DogEngine {
     let previousElapsed = this.elapsed;
     let resumed: number | null = null;
     if (previous === null) {
-      const target = targetClip(state, "stand");
+      const target = targetClip(state, "stand", this.now);
       const targetSpec = CLIPS[target.clip];
       if (!targetSpec) throw new Error(`no clip "${target.clip}" in the catalog`);
       resumed = this.takeResume(state, targetSpec.seconds, targetSpec.loop);
@@ -135,7 +144,20 @@ export class DogEngine {
       this.elapsed = 0;
     }
     if (resumed !== null) this.elapsed = resumed;
-    this.elapsed += Math.min(step, MAX_ANIMATION_DT) * playbackRate(state, spec.ground_speed);
+    // A short one-shot restarts across its activity, and a long one spreads across it: the
+    // activity's own clock, not the clip's, sets the frame (dog-motion.md 7.2).
+    const activitySeconds = activityElapsed(state, this.now);
+    if (PROGRESS_CLIPS.has(this.clip) && activitySeconds !== null && state.planned_secs > 0) {
+      // `progress` 0..1 maps onto the clip's authored seconds, so a 5 s stretch uses its
+      // whole 5 s instead of freezing at its 3 s end; the frame index follows progress.
+      const progress = Math.min(1, activitySeconds / state.planned_secs);
+      this.elapsed = progress * spec.seconds;
+    } else if (REPEAT_CLIPS.has(this.clip) && activitySeconds !== null) {
+      // The scratch's 0.175 s wraps while the activity runs, so it scratches again and again.
+      this.elapsed = activitySeconds % spec.seconds;
+    } else {
+      this.elapsed += Math.min(step, MAX_ANIMATION_DT) * playbackRate(state, spec.ground_speed);
+    }
 
     if (this.fadeFrom !== null) {
       this.fade = Math.max(0, this.fade - step / FADE_SECS);

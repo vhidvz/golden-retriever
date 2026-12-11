@@ -4,6 +4,7 @@ import DogCanvas from "./DogCanvas.vue";
 import type { LifeStatus } from "~/lib/api";
 import { FIXTURE } from "~/lib/dog/__fixtures__/manifest";
 import { state } from "~/lib/dog/__fixtures__/state";
+import type { Manifest } from "~/lib/dog/types";
 
 // The component talks to the core only through the two Tauri modules; these mocks stand in
 // for the IPC bridge. The pictures are stubbed at `fetch` and `createImageBitmap`, so the
@@ -391,6 +392,101 @@ describe("DogCanvas", () => {
     expect(voice.resume).toHaveBeenCalledTimes(1);
     listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "whine", intensity: 0.4 } } });
     expect(voice.say).toHaveBeenCalledWith("whine", 0.4, 0.9);
+
+    wrapper.unmount();
+  });
+
+  it("never loads the development fixture in a release and draws the vector body", async () => {
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+      if (command === "dog_assets_base") return Promise.reject(new Error("no bake"));
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    nextFrame()(performance.now());
+    await flushPromises();
+
+    // A release has no fixture: the component never fetches /dog-fixture and never ships
+    // four placeholder blocks. The installed failure warns once, then the vector draws.
+    const fixtureCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/dog-fixture"),
+    );
+    expect(fixtureCalls).toHaveLength(0);
+    expect(context.ellipse).toHaveBeenCalled();
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0]![0])).toContain("installed picture manifest");
+
+    wrapper.unmount();
+  });
+
+  it("drops a look that arrives while hidden, so it does not replay on wake", async () => {
+    const withLook: Manifest = {
+      version: 1,
+      sets: FIXTURE.sets.map((set) =>
+        set.id === "g09"
+          ? {
+              ...set,
+              clips: [
+                ...set.clips,
+                {
+                  name: "look_front_stand",
+                  posture: "stand" as const,
+                  fps: 30,
+                  frames: 60,
+                  loop: true,
+                  gaze: "front" as const,
+                  ground_speed: null,
+                  pose_hash: "3".repeat(64),
+                },
+              ],
+            }
+          : set,
+      ),
+    };
+    fetchMock.mockImplementation((url: string) =>
+      Promise.resolve(url.endsWith("/manifest.json") ? jsonResponse(withLook) : blobResponse()),
+    );
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+
+    // Load and draw the idle frame so the loop runs and its picture is cached.
+    const now = performance.now();
+    nextFrame()(now);
+    await flushPromises();
+    nextFrame()(now + 16);
+    await flushPromises();
+    expect(context.drawImage).toHaveBeenCalled();
+
+    // Hide him, send a look while the loop is stopped, then wake him.
+    listener("buddy-state")({ payload: state({ hidden: true }) });
+    listener("buddy-event")({ payload: { name: "look", args: { at: "you", secs: 2 } } });
+    fetchMock.mockClear();
+    context.drawImage.mockClear();
+    context.ellipse.mockClear();
+    listener("buddy-state")({ payload: state({ hidden: false }) });
+
+    nextFrame()(now + 1_000);
+    await flushPromises();
+    nextFrame()(now + 1_016);
+    await flushPromises();
+
+    // A replayed stale look would select a look clip and fetch its picture; the idle frame
+    // is drawn instead.
+    const lookCalls = fetchMock.mock.calls.filter(([url]) =>
+      String(url).includes("/look_front_stand/"),
+    );
+    expect(lookCalls).toHaveLength(0);
+    expect(context.ellipse).not.toHaveBeenCalled();
+    expect(context.drawImage).toHaveBeenCalled();
 
     wrapper.unmount();
   });

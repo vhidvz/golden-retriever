@@ -3,7 +3,7 @@
 //!
 //! The simulation runs on its own thread from start to quit, whatever the windows do. The
 //! webviews hold no secrets and reach nothing but these commands; the overlay may call only
-//! `life_status` (see capabilities/).
+//! `life_status` and `dog_assets_base` (see capabilities/).
 
 mod account;
 mod assets;

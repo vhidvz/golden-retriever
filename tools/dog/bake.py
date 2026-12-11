@@ -54,6 +54,16 @@ def die(message):
     raise SystemExit(2)
 
 
+def _plain_name(name):
+    """A clip name is a directory name; it must not escape the set directory (check.mjs)."""
+    return (
+        isinstance(name, str)
+        and name not in (".", "..")
+        and "/" not in name
+        and "\\" not in name
+    )
+
+
 def parse_args(argv):
     parser = argparse.ArgumentParser(prog="bake.py", add_help=True)
     parser.add_argument("--poses", required=True, help="the PosesFile from record.ts")
@@ -287,13 +297,14 @@ def _setup_render(scene, res_x, res_y, samples):
     scene.world = world
 
 
-def _setup_camera(scene, adult_world_height, res_x, res_y):
+def _setup_camera(scene, adult_world_height, res_x, res_y, ground_z):
     azimuth = math.radians(AZIMUTH_DEG)
     elevation = math.radians(ELEVATION_DEG)
     # Position direction from the dog (dog faces +Y; its left is -X): front-left, slightly up.
     toward_camera = Vector((-math.sin(azimuth), math.cos(azimuth), math.tan(elevation)))
     toward_camera.normalize()
-    target = Vector((0.0, 0.0, 0.5 * adult_world_height))
+    # The dog's paws rest at `ground_z`, not the world origin (a sourced model may offset it).
+    target = Vector((0.0, 0.0, ground_z + 0.5 * adult_world_height))
 
     data = bpy.data.cameras.new("BakeCamera")
     data.type = "ORTHO"
@@ -310,7 +321,7 @@ def _setup_camera(scene, adult_world_height, res_x, res_y):
     bpy.context.view_layer.update()
     view_width = data.ortho_scale
     view_height = view_width * res_y / res_x
-    ground = world_to_camera_view(scene, camera, Vector((0.0, 0.0, 0.0)))
+    ground = world_to_camera_view(scene, camera, Vector((0.0, 0.0, ground_z)))
     orientation = camera.matrix_world.to_quaternion()
     right = orientation @ Vector((1.0, 0.0, 0.0))
     up = orientation @ Vector((0.0, 1.0, 0.0))
@@ -320,7 +331,7 @@ def _setup_camera(scene, adult_world_height, res_x, res_y):
     return camera
 
 
-def _add_shadow_catcher(scene, adult_world_height):
+def _add_shadow_catcher(scene, adult_world_height, ground_z):
     mesh = bpy.data.meshes.new("ground")
     bm = bmesh.new()
     bmesh.ops.create_grid(bm, x_segments=1, y_segments=1, size=3.0 * adult_world_height)
@@ -328,6 +339,8 @@ def _add_shadow_catcher(scene, adult_world_height):
     bm.free()
     plane = bpy.data.objects.new("ground", mesh)
     scene.collection.objects.link(plane)
+    # The shadow is cast on the model's own ground plane, not the world origin.
+    plane.location = (0.0, 0.0, ground_z)
     plane.is_shadow_catcher = True
 
 
@@ -444,6 +457,10 @@ def bake(args):
             die(f"clip \"{args.clip}\" is not in {args.poses}")
     if not clips:
         die(f"poses file {args.poses} has no clips to bake")
+    # A clip name becomes a directory name; the checker's guard applies before the first write.
+    for clip in clips:
+        if not _plain_name(clip.get("name")):
+            die(f"clip name {clip.get('name')!r} is not a plain directory name")
 
     channel_map, meta = load_bone_map(args.bone_map, args.fixture)
     scene, model = _build_scene(args, growth, channel_map, meta)
@@ -455,8 +472,9 @@ def bake(args):
     _setup_render(scene, res_x, res_y, samples)
 
     adult_world_height = model["adult_height"]
-    camera = _setup_camera(scene, adult_world_height, res_x, res_y)
-    _add_shadow_catcher(scene, adult_world_height)
+    ground_z = model["ground_z"]
+    camera = _setup_camera(scene, adult_world_height, res_x, res_y, ground_z)
+    _add_shadow_catcher(scene, adult_world_height, ground_z)
     _add_light(scene, "key", (-2.5 * adult_world_height, 2.5 * adult_world_height,
                               3.2 * adult_world_height),
                260.0 * adult_world_height ** 2, 2.0 * adult_world_height)

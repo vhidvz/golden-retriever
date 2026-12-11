@@ -68,6 +68,38 @@ describe("DogEngine", () => {
     expect(engine.advance(1 / 30, state({ facing: -1 }), []).mirrored).toBe(true);
   });
 
+  it("restarts a short scratch clip across the activity", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "scratch", variant: 0, started: 999.9, planned_secs: 5 });
+    const first = engine.advance(0.02, s, []);
+    expect(first.clip).toBe("scratch_l");
+    expect(first.clipElapsed).toBeCloseTo(0.12, 2);
+    // 0.22 s into a 5 s scratch: the 0.175 s clip has wrapped and started again.
+    const second = engine.advance(0.1, s, []);
+    expect(second.clip).toBe("scratch_l");
+    expect(second.clipElapsed).toBeLessThan(first.clipElapsed);
+    expect(second.clipElapsed).toBeCloseTo(0.045, 2);
+  });
+
+  it("spreads a one-shot stretch across the activity's planned length", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "stretch", started: 997.52, planned_secs: 5 });
+    const first = engine.advance(0.02, s, []);
+    expect(first.clip).toBe("stretch");
+    // Half of a 5 s stretch maps to half of the clip's 3 s.
+    expect(first.clipElapsed).toBeCloseTo(1.5, 2);
+    const later = engine.advance(1, s, []);
+    expect(later.clipElapsed).toBeCloseTo(2.1, 2);
+  });
+
+  it("turns invite variant 2 once, then continues as invite", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "invite", variant: 2, started: 999, planned_secs: 5 });
+    expect(engine.advance(0.02, s, []).clip).toBe("invite_turn");
+    // Past the turn's 2.4 s the selector continues as variant 0's invitation.
+    expect(engine.advance(2, s, []).clip).toBe("invite");
+  });
+
   it("keeps the locomotion rate near one at the core's walk speed", () => {
     const engine = new DogEngine({ seed: 1 });
     const s = state({ activity: "walk", variant: 0, speed_px: 231, size_px: 420, scale: 1 });

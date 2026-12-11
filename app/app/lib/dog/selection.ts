@@ -30,6 +30,35 @@ export function lookForEvent(at: LookAt, seed: number): Gaze {
   }
 }
 
+/**
+ * Seconds since the core's activity started, or null when the start is absent, in the future
+ * or unusable. The engine and the selector share it so an activity's progress is read the
+ * same way in both (dog-motion.md 7.2: `progress = elapsed / planned`).
+ */
+export function activityElapsed(state: StateMsg, now: number): number | null {
+  if (!Number.isFinite(state.started) || state.started <= 0 || state.started > now) return null;
+  return Math.max(0, now - state.started);
+}
+
+/**
+ * One-shot clips whose frames follow the activity's progress over `planned_secs`, so the
+ * movement takes the activity's whole planned length instead of freezing at its authored end
+ * (dog-motion.md 7.2). `stretch_back` is variant 1's stretch.
+ */
+export const PROGRESS_CLIPS: ReadonlySet<string> = new Set([
+  "stretch",
+  "stretch_back",
+  "shake",
+  "roll",
+  "greet_turn",
+]);
+
+/**
+ * A one-shot clip much shorter than its activity restarts while the activity continues
+ * (dog-motion.md 7.2): a 0.175 s scratch across a 3–8 s scratch.
+ */
+export const REPEAT_CLIPS: ReadonlySet<string> = new Set(["scratch_l", "scratch_r"]);
+
 /** The locomotion clip the core's activity and variant name (dog-motion.md 4.4). */
 export function paceClip(activity: string, variant: number): string {
   if (activity === "zoomies") return "gallop";
@@ -88,9 +117,11 @@ function spec(name: string) {
 /**
  * The clip the core's activity asks for, and the posture it is drawn in. The engine uses it
  * as the synthetic previous clip on its first shot, so a dog whose activity was already under
- * way resumes that clip instead of playing a posture transition he never made.
+ * way resumes that clip instead of playing a posture transition he never made. `now` places
+ * `invite` variant 2, whose turn gives way to variant 0's invitation once its turn is over
+ * (dog-motion.md 7.1/7.2).
  */
-export function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice {
+export function targetClip(state: StateMsg, restingPosture: Posture, now: number): ClipChoice {
   // Resting activities honor the variant: lie 1 is the side lie, sleep 1 and 2 are the curl
   // and the chin (dog-motion.md 7.1). The posture argument only picks a yawn's clip.
   if (RESTING_ACTIVITIES.has(state.activity)) {
@@ -99,6 +130,14 @@ export function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice
   }
   if (state.activity === "walk" || state.activity === "zoomies") {
     const clip = paceClip(state.activity, state.variant);
+    return { clip, posture: spec(clip).posture };
+  }
+  // Invite variant 2 turns once, then continues as variant 0's invitation (7.1/7.2).
+  if (state.activity === "invite" && state.variant === 2) {
+    const elapsed = activityElapsed(state, now);
+    const clip = elapsed !== null && elapsed >= spec("invite_turn").seconds
+      ? "invite"
+      : "invite_turn";
     return { clip, posture: spec(clip).posture };
   }
   // A one-shot clip takes the resting posture for the clips the posture picks (a yawn).
@@ -115,7 +154,7 @@ export function targetClip(state: StateMsg, restingPosture: Posture): ClipChoice
 export function nextClip(input: NextClipInput): ClipChoice {
   const { state, now, previous, previousElapsed, lookUntil, lookGaze } = input;
   const previousPosture = previous === null ? "stand" : spec(previous).posture;
-  const target = targetClip(state, previousPosture);
+  const target = targetClip(state, previousPosture, now);
   const targetSpec = spec(target.clip);
 
   // A one-shot clip is played to its authored end; a look never cuts it short (7.2, 5.3).

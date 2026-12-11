@@ -10,6 +10,7 @@ import { createSoundLoader, DogVoice } from "./voice";
 interface Played {
   name: string;
   gain: number;
+  rate: number;
 }
 
 interface FakeGain {
@@ -23,6 +24,7 @@ interface FakeSource {
   onended: (() => void) | null;
   playing: boolean;
   gain: FakeGain | null;
+  playbackRate: { value: number };
   connect: (target: FakeGain) => FakeSource;
   start: () => void;
   stop: () => void;
@@ -51,13 +53,18 @@ const audio = {
       onended: null,
       playing: false,
       gain: null,
+      playbackRate: { value: 1 },
       connect(target) {
         source.gain = target;
         return source;
       },
       start() {
         source.playing = true;
-        audio.played.push({ name: source.buffer!.name, gain: source.gain!.gain.value });
+        audio.played.push({
+          name: source.buffer!.name,
+          gain: source.gain!.gain.value,
+          rate: source.playbackRate.value,
+        });
       },
       stop() {
         source.playing = false;
@@ -155,6 +162,19 @@ describe("DogVoice", () => {
     voice.say("bark", 0.5, 1);
     await settle();
     expect(audio.played).toHaveLength(1);
+  });
+
+  it("varies an adult take's pitch with intensity and leaves a puppy take as recorded", async () => {
+    const voice = new DogVoice(fakeLoader(["bark_1", "whine_pup_1"]), fakeAudio());
+    voice.say("bark", 0, 1);
+    await settle();
+    voice.say("bark", 1, 1);
+    await settle();
+    voice.say("whine", 1, 0.2);
+    await settle();
+    expect(audio.played[0]!.rate).toBeCloseTo(0.96, 5);
+    expect(audio.played[1]!.rate).toBeCloseTo(1.04, 5);
+    expect(audio.played[2]!.rate).toBe(1);
   });
 
   it("maps intensity onto a gain between −24 dB and −9 dB", async () => {

@@ -1,7 +1,8 @@
-// The voice: recorded dog sounds, never a human voice. `index.json` is generated from the
-// recordings' filenames at copy time and names every take of each kind; a take is fetched and
-// decoded once, then played through a gain set by the event's intensity. The recorded puppy
-// takes (`<kind>_pup`) stand in while he is young, exactly as recorded, without a pitch rise.
+// The voice: recorded dog sounds, never a human voice. `index.json` is committed and names
+// every take of each kind (regenerate it with `node tools/sounds/index.mjs`); a take is
+// fetched and decoded once, then played through a gain and a slight playback-rate rise set by
+// the event's intensity. The recorded puppy takes (`<kind>_pup`) stand in while he is young,
+// exactly as recorded, without a pitch rise.
 //
 // The player owns no clock and no loop: it is called from the overlay's event listener and
 // never blocks the drawing. A context the browser keeps suspended is simply silent.
@@ -21,10 +22,20 @@ const LOUDEST_DB = -9;
 /** Below this growth he is a puppy, and the recorded puppy takes are used when there are any. */
 const PUP_GROWTH = 0.4;
 
+/** The playback-rate swing across intensity for an adult take: ±4% (0.96 to 1.04). */
+const PITCH_SPAN = 0.08;
+
 /** An intensity clamped to 0..1 as a linear gain between `SOFTEST_DB` and `LOUDEST_DB`. */
 function gainOf(intensity: number): number {
   const level = Number.isFinite(intensity) ? Math.min(1, Math.max(0, intensity)) : 0.5;
   return 10 ** ((SOFTEST_DB + (LOUDEST_DB - SOFTEST_DB) * level) / 20);
+}
+
+/** The playback rate for a take: a slight rise with intensity, exactly 1.0 for a puppy take. */
+function rateOf(intensity: number, pup: boolean): number {
+  if (pup) return 1;
+  const level = Number.isFinite(intensity) ? Math.min(1, Math.max(0, intensity)) : 0.5;
+  return 1 + (level - 0.5) * PITCH_SPAN;
 }
 
 /** A shuffled copy (Fisher–Yates); the caller's array is left alone. */
@@ -122,7 +133,7 @@ export class DogVoice {
       }
       if (this.silenced) return;
       try {
-        this.start(buffer, intensity);
+        this.start(buffer, intensity, group);
       } catch {
         // A context closed with the window (or an engine refusing a source): stay silent.
         return;
@@ -134,9 +145,12 @@ export class DogVoice {
     if (this.last.get(group) === order[0]) this.last.delete(group);
   }
 
-  private start(buffer: AudioBuffer, intensity: number): void {
+  private start(buffer: AudioBuffer, intensity: number, group: string): void {
     const source = this.audio.createBufferSource();
     source.buffer = buffer;
+    // An adult take rises a little in pitch with intensity (the previous player did); a
+    // recorded puppy take stands exactly as recorded, without the rise.
+    source.playbackRate.value = rateOf(intensity, group.endsWith("_pup"));
     const gain = this.audio.createGain();
     gain.gain.value = gainOf(intensity);
     source.connect(gain);

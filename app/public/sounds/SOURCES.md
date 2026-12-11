@@ -25,14 +25,21 @@ The "80 CC0 creature SFX" pack was considered and left out: its sounds are voice
 | `eat_3.ogg` (2.6 s from 0.65 s of "Dog eats") | https://freesound.org/people/16FVolejnikovaA/sounds/498396/ | 16FVolejnikovaA | CC0 |
 | `eat_pup_1.ogg` (2.6 s from 0.0 s of "Small dog eating crackers"; a miniature poodle, standing in for a puppy) | https://freesound.org/people/mewpudding101/sounds/265637/ | mewpudding101 | CC0 |
 
-The Freesound recordings were found with `tools/freesound_fetch.py` (Freesound's API, only
-sounds marked CC0 and tagged "dog"), chosen by what their uploaders wrote about them,
-and checked by measurement: each one kept stands at least 12 dB above its background
-noise. Long recordings were cut to their busiest stretch; all were levelled to the same
-loudness and given soft edges.
+The Freesound recordings were found through Freesound's API and search, keeping only sounds
+marked CC0 and tagged "dog", chosen by what their uploaders wrote about them, and checked by
+measurement: each one kept stands at least 12 dB above its background noise. Long recordings
+were cut to their busiest stretch; all were levelled to the same loudness and given soft
+edges.
 
-To add a recording, drop a file named `<kind>_<anything>.ogg` or `.wav` here or in
-`~/.local/share/buddy/sounds/`.
+`index.json` is committed and is what the app reads: the loader fetches a take named by the
+index and never scans this folder, so a recording added without regenerating the index is
+never played. To add a recording, place a file named `<kind>_<anything>.ogg` or `.wav` here,
+regenerate the index, and commit both:
+
+```sh
+node tools/sounds/index.mjs          # rewrite index.json from the files here
+node tools/sounds/index.mjs --check  # fail when the committed index is stale
+```
 
 Recordings named `<kind>_pup_<anything>` are used instead while he is young: of a real puppy
 (the whimpers, the drinking) or of a small dog standing in for one (the eating).

@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A plan that is not on sale reads "not offered", and a model the gateway no longer offers says so. @vhidvz
 - A negative credit balance reads with its minus and a top-up hint; only metered models are blocked. @vhidvz
 - A failed delayed payment is recognised, and pressing Buy again resumes the open checkout. @vhidvz
+- Dog sounds rise slightly in pitch with intensity; puppy recordings stay as recorded. @vhidvz
 
 ### Removed
 
@@ -38,5 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - The overlay window loads its own generated document, so the canvas opens on first load. @vhidvz
+- One-shot dog clips restart and stretch across the activity instead of freezing on one frame. @vhidvz
+- A release without baked pictures draws the vector dog; the development fixture never ships. @vhidvz
+- Stale look events no longer replay after the overlay wakes from hidden or ducked. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main

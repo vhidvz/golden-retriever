@@ -14,6 +14,13 @@ import { drawVectorDog } from "~/lib/dog/vector";
 import { createSoundLoader, DogVoice } from "~/lib/dog/voice";
 import { easeX, targetX } from "~/lib/frame";
 
+/**
+ * `devFixture` lets a development build fall back to `app/public/dog-fixture` while the
+ * installed bake is absent; a release leaves it false, so the vector body is the only
+ * fallback and the fixture is never shipped or fetched.
+ */
+const props = withDefaults(defineProps<{ devFixture?: boolean }>(), { devFixture: false });
+
 // The overlay renderer: a transparent, click-through strip along the bottom of the screen.
 // It plays the engine's shot as baked frames from the picture manifest, and falls back to the
 // vector body (lib/dog/vector.ts) whenever a manifest, clip or frame is not available, so the
@@ -311,8 +318,9 @@ async function fetchManifest(url: string): Promise<Manifest> {
 }
 
 /**
- * Resolve the pictures: the installed base and its manifest first, then the development
- * fixture. A failure of both leaves the vector body in charge; it never blanks the overlay.
+ * Resolve the pictures: the installed base and its manifest first. Only a development build
+ * may then try the fixture; a release without a bake draws the vector body, which never
+ * blanks the overlay. The installed-manifest failure is warned once.
  */
 async function loadManifest(): Promise<void> {
   try {
@@ -324,22 +332,25 @@ async function loadManifest(): Promise<void> {
     manifest = await fetchManifest(`${root}/manifest.json`);
     base = root;
     return;
-  } catch {
-    // The command or the installed manifest is not there (no bake, or a bare browser): try
-    // the development fixture.
+  } catch (error) {
+    // No bake, or a bare browser. A release stops here: the vector body is its fallback.
+    console.warn("dog: no installed picture manifest; drawing the vector body", error);
   }
   if (disposed) return;
-  try {
-    manifest = await fetchManifest(`${FIXTURE_BASE}/manifest.json`);
-    base = FIXTURE_BASE;
-  } catch (error) {
-    manifest = null;
-    set = null;
-    previousSet = null;
-    previousShot = null;
-    lastDrawn = null;
-    console.warn("dog: no picture manifest; drawing the vector body", error);
+  if (props.devFixture) {
+    try {
+      manifest = await fetchManifest(`${FIXTURE_BASE}/manifest.json`);
+      base = FIXTURE_BASE;
+      return;
+    } catch {
+      // The development fixture is optional; fall through to the vector body.
+    }
   }
+  manifest = null;
+  set = null;
+  previousSet = null;
+  previousShot = null;
+  lastDrawn = null;
 }
 
 async function initialize(): Promise<void> {
@@ -363,6 +374,9 @@ async function initialize(): Promise<void> {
         voice?.resume();
       }
       if (state.hidden || state.ducked) {
+        // Nothing queued while the loop is stopped may fire on wake: a look from before the
+        // hide is stale, and the engine would replay it as if it had just happened.
+        events = [];
         stopLoop();
         clear();
       } else {
@@ -380,9 +394,13 @@ async function initialize(): Promise<void> {
   let stopEvent: (() => void) | null = null;
   try {
     stopEvent = await listen<BuddyEvent>("buddy-event", (event) => {
-      events.push(event.payload);
+      const payload = event.payload;
+      // A look that arrives while he is hidden or ducked would only replay on wake; it is
+      // stale by then, so it is dropped rather than queued.
+      if (payload.name === "look" && state !== null && (state.hidden || state.ducked)) return;
+      events.push(payload);
       // The engine ignores `vocalize`; its recording is consumed here, without waiting.
-      playVocalize(event.payload);
+      playVocalize(payload);
     });
   } catch {
     stopState();
