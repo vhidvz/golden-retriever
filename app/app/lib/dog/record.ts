@@ -22,7 +22,9 @@ export interface PoseClip {
   pose_hash: string;
 }
 
-/** The file `tools/dog/record.ts` writes and `bake.py` consumes. */
+/** The file `tools/dog/record.ts` writes and `bake.py` consumes. Each frame carries the 20 pose
+ * channels plus `spin` (body yaw in degrees); the bake applies `spin` to the rig root's Y axis,
+ * which is how the tail chase and the turn clips draw a whole turn. */
 export interface PosesFile {
   version: 1;
   growth: number;

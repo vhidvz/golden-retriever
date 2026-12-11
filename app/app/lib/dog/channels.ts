@@ -49,6 +49,10 @@ export interface Channels {
   ears: number;
   /** How far the body turns from its three-quarter view toward the person, 0..1. */
   faceViewer: number;
+  /** Body yaw (degrees) the bake applies to the rig root's Y axis, for the turn clips. Unlike
+   * the other channels it is cumulative: the tail chase accumulates a whole turn over its span,
+   * and a turn clip holds the turn after it finishes. */
+  spin: number;
 }
 
 /** The neutral pose: standing, awake, tail at its 18 degree droop. Every value from section 2. */
@@ -73,6 +77,7 @@ export const NEUTRAL: Channels = Object.freeze({
   eyes: 1.0,
   ears: 0.0,
   faceViewer: 0.0,
+  spin: 0.0,
 });
 
 const TAU = Math.PI * 2;
@@ -256,6 +261,26 @@ function applyGait(pose: Channels, spec: ClipSpec, clip: string, t: number): voi
     (0.012 + 0.03 * clamp(gait - 1, 0, 1)) * stepping * Math.abs(Math.sin(phase));
   pose.pitch += 6 * galloping * Math.sin(phase);
   pose.neck += 3 * Math.min(gait, 1) * Math.sin(2 * phase);
+}
+
+/**
+ * The cumulative body yaw in degrees, applied by the bake to the rig root's Y axis (7.2, 8).
+ * The tail chase integrates the documented spin-rate shape (`0.4 + 0.6 * sin(pi * progress)`)
+ * and normalizes it to one whole turn over the clip; `greet_turn` turns a full circle in its
+ * first 35%, and `invite_turn` in its first 30%. The other clips do not turn.
+ */
+function spinAt(clip: string, spec: ClipSpec, t: number): number {
+  const progress = clamp(t / spec.seconds, 0, 1);
+  if (clip === "tail_chase" || clip === "tail_chase_back") {
+    const total = 0.4 + 1.2 / Math.PI;
+    const integral = 0.4 * progress + (0.6 * (1 - Math.cos(Math.PI * progress))) / Math.PI;
+    // The document's chase spins one way; the `_back` variant turns the other.
+    const sign = clip === "tail_chase" ? -1 : 1;
+    return sign * 360 * (integral / total);
+  }
+  if (clip === "greet_turn") return 360 * smoothstep(0, 0.35, progress);
+  if (clip === "invite_turn") return 360 * smoothstep(0, 0.3, progress);
+  return 0;
 }
 
 /** The activity recipes of section 8, added on top of the starting pose. */
@@ -501,12 +526,10 @@ function applyClipRecipe(
       pose.hindR += 18 * dip;
       break;
     }
-    case "invite_turn": {
-      // The turn is the first 30% of the activity; the rest goes on as the plain invite.
+    case "invite_turn":
+      // The turn is carried by `spin` (see spinAt); the pose goes on as the plain invite.
       applyClipRecipe(pose, "invite", spec, t, intensity);
-      if (progress < 0.3) pose.spineYaw += 60 * Math.sin((Math.PI * progress) / 0.3);
       break;
-    }
     case "seek_attention":
     case "seek_paw": {
       pose.faceViewer += 1.0;
@@ -626,7 +649,6 @@ function applyQuickLayers(
 
   if (awake) {
     pose.eyes = Math.min(pose.eyes, 1 - 0.9 * blinkAt(t, seed));
-    pose.ears += earFlick(t, seed);
   } else {
     const dream = dreamEnvelope(t, seed);
     if (dream > 0) {
@@ -646,7 +668,19 @@ function applyQuickLayers(
   const wagRate = 1 + 4.2 * arousal * pleased + 2 * wag;
   pose.tail -= 30 * arousal * pleased * awake;
   pose.tailYaw += amplitude * Math.sin(TAU * wagRate * t + phaseOffset);
-  // The ears flap with the gait and carry the shake's ear-flap cue (6.4).
+
+  // The effective ear set (6.4): sleep lays them back, attention pricks them, high arousal
+  // pricks them a little. The flick and the gait flap ride on top.
+  const sleepiness = asleep ? 1 : 0;
+  pose.ears = clamp(
+    pose.ears +
+      0.4 * sleepiness -
+      0.5 * attention * (1 - pleased) -
+      0.3 * clamp(arousal - 0.5, 0, 0.5),
+    -1,
+    1,
+  );
+  if (awake) pose.ears += earFlick(t, seed);
   pose.ears += 0.08 * stepping * Math.sin(2 * phase);
 
   // Panting opens the jaw; the breath phase comes from the same curve (6.1).
@@ -708,6 +742,8 @@ export function applyActivity(
 
   applyClipRecipe(pose, clip, spec, t, intensity);
   applyGait(pose, spec, clip, t);
+  // The body turn is root motion, not a joint channel; the bake applies it to the rig root.
+  pose.spin = spinAt(clip, spec, t);
 
   if (look) {
     const offset = LOOKS[look[1] as Gaze];

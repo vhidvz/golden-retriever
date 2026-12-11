@@ -129,3 +129,51 @@ Run the tests from the repository root:
 ```sh
 node --test tools/dog/check.test.mjs
 ```
+
+## The pose recorder (`record.ts`)
+
+`record.ts` runs the app's pure motion math (`app/app/lib/dog/channels.ts`) and writes the poses
+the bake consumes. It is run through `tsx` from the app directory (the app's `devDependencies`
+carry it):
+
+```sh
+cd app
+pnpm exec tsx ../tools/dog/record.ts --clip walk --growth 1 --out /tmp/poses-walk.json
+pnpm exec tsx ../tools/dog/record.ts --all --growth 1 --out /tmp/poses-all.json
+```
+
+`--clip <name>` records one catalog clip; `--all` records every clip in catalog order into one
+file. `--growth` is 0..1 and is stamped on the file for the bake.
+
+The file is a `PosesFile`:
+
+```json
+{
+  "version": 1,
+  "growth": 1,
+  "fps": 30,
+  "clips": [
+    {
+      "name": "walk",
+      "posture": "stand",
+      "gaze": "front",
+      "loop": true,
+      "ground_speed": 0.55,
+      "fps": 30,
+      "frames": [{ "hip": 1, "lift": 0, "...": 0, "spin": 0 }],
+      "pose_hash": "c6f7…"
+    }
+  ]
+}
+```
+
+- `frames` has `round(seconds × fps)` entries, sampled at the clip's own `fps` (30 baseline, 60
+  for the fast clips). The per-clip `fps` is authoritative; the top-level `fps` is nominal (the
+  clip's rate for `--clip`, the 30 baseline for `--all`).
+- `pose_hash` is the SHA-256 of exactly the frames JSON, so a repeat run gives the same hash.
+- Each frame carries the 20 pose channels (degrees, or the documented fractions) **plus `spin`**:
+  the body yaw in degrees that the bake applies to the rig root's Y axis. It is cumulative, not
+  a rate. `tail_chase` and `tail_chase_back` accumulate one whole turn (+/-360 degrees) over the
+  clip; `greet_turn` completes its turn in the first 35% and holds it, and `invite_turn` in the
+  first 30%. Every other clip has `spin: 0`, so a bake that ignores the field still gets the
+  other channels right.
