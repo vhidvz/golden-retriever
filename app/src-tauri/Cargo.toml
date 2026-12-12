@@ -43,5 +43,8 @@ path = "tests/scenarios/main.rs"
 required-features = ["scenarios"]
 
 [dev-dependencies]
+gateway-sim.workspace = true
 http-stub.workspace = true
+reqwest.workspace = true
+serde_json.workspace = true
 tokio.workspace = true

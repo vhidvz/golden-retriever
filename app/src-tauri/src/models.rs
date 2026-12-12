@@ -396,13 +396,16 @@ fn recent_view(state: &AppState, limit: usize, before: Option<i64>, before_id: O
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scenarios"))]
 impl Ai {
-    /// The remote list as the last refresh left it, for the shell's own tests.
+    /// The remote list as the last refresh left it, for the shell's own tests and scenarios.
     pub(crate) fn cached_remote_models(&self) -> Vec<RemoteModel> {
         self.cache().remote_models.clone()
     }
+}
 
+#[cfg(test)]
+impl Ai {
     /// The local list as the last refresh left it, for the shell's own tests.
     pub(crate) fn cached_local_models(&self) -> Vec<LocalModel> {
         self.cache().local_models.clone()

@@ -268,20 +268,33 @@ pub mod testing {
 
     pub use crate::AppState;
     pub use crate::chat::{ChatTurn, run_turn};
-    pub use crate::models::Ai;
+    pub use crate::log::init as init_log;
+    pub use crate::models::{Ai, RemoteModel};
     pub use crate::paths::Paths;
-    pub use crate::ports::{Clock, FakeClock, Opener, SystemClock};
+    pub use crate::ports::{Clock, FakeClock, Opener, SystemClock, TestOpener};
     pub use crate::purchase::{advance_purchase, start_purchase};
     pub use crate::reconcile::reconcile_due;
     // The functions above take these types; re-exporting them keeps a scenario free of extra
     // crates of its own.
-    pub use buddy_account::AccountSession;
-    pub use buddy_ai::{ModelEvent, Route};
+    pub use buddy_account::{AccountSession, CreditState, MicroUsd, PassAllowance, SecretToken, TimePassState};
+    pub use buddy_ai::{FailureCode, ModelEvent, Route};
+    pub use buddy_usage::{CheckResult, NewRecord, Observed, RequestState, Settlement, UsageRecord, UsageRoute};
     pub use gateway_models::ChatMessage;
     pub use gateway_payments::Purchase;
 
     use std::path::Path;
     use std::sync::Arc;
+
+    /// Refreshes the model lists (the local runtime and the remote catalogue), as the
+    /// overview command does. A scenario reads the cached lists through [`remote_models`].
+    pub async fn refresh_models(state: &AppState) {
+        crate::models::refresh(state).await;
+    }
+
+    /// The remote catalogue as the last refresh left it.
+    pub fn remote_models(state: &AppState) -> Vec<RemoteModel> {
+        state.ai.cached_remote_models()
+    }
 
     /// `Paths` under `root`, with an explicit settings file so a scenario never reads the
     /// machine's own gateways file.

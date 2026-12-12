@@ -104,23 +104,30 @@ impl Opener for AppOpener {
 }
 
 /// A test opener that records every page the flow would open, in order.
-#[cfg(test)]
-pub(crate) struct TestOpener {
+#[cfg(any(test, feature = "scenarios"))]
+pub struct TestOpener {
     opened: std::sync::Mutex<Vec<Url>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scenarios"))]
+impl Default for TestOpener {
+    fn default() -> TestOpener {
+        TestOpener::new()
+    }
+}
+
+#[cfg(any(test, feature = "scenarios"))]
 impl TestOpener {
-    pub(crate) fn new() -> TestOpener {
+    pub fn new() -> TestOpener {
         TestOpener { opened: std::sync::Mutex::new(Vec::new()) }
     }
 
-    pub(crate) fn opened(&self) -> Vec<Url> {
+    pub fn opened(&self) -> Vec<Url> {
         self.opened.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "scenarios"))]
 impl Opener for TestOpener {
     fn open_url(&self, url: &Url) -> Result<(), String> {
         self.opened.lock().unwrap_or_else(|p| p.into_inner()).push(url.clone());
