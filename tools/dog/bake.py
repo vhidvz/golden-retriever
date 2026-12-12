@@ -25,6 +25,7 @@ from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Quaternion, Vector
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "body"))
 import fixture_model  # noqa: E402  (after the sys.path insertion)
 
 WORLD_X = (1.0, 0.0, 0.0)
@@ -47,6 +48,10 @@ GROUND_FROM_TOP = 0.92      # the paw line, measured through the camera
 HIP_REST = 0.44
 
 FRAME_FILE = re.compile(r"^\d{3}\.webp$")
+
+# The model-mode coat's body axis: bake.py's convention puts the dog facing +Y, its left at -X.
+COAT_FORWARD = (0.0, 1.0, 0.0)
+COAT_UP = (0.0, 0.0, 1.0)
 
 
 def die(message):
@@ -78,10 +83,14 @@ def parse_args(argv):
     parser.add_argument("--samples", type=int, default=None, help="Cycles samples")
     parser.add_argument("--bone-map", default=None, help="JSON channel -> bone map")
     parser.add_argument("--model", default=None, help="a .blend with the sourced rig")
+    parser.add_argument("--coat", type=int, default=0,
+                        help="grow a curve coat of N strands on each posed frame (model mode)")
     args = parser.parse_args(argv)
 
     if args.fixture == (args.model is not None):
         die("pass exactly one of --fixture or --model <blend>")
+    if args.coat and args.fixture:
+        die("--coat grows a curve coat on a --model blend; the fixture grows its own")
     if args.adult_height <= 0:
         die("--adult-height must be positive")
     if args.frames is not None and args.frames <= 0:
@@ -364,9 +373,12 @@ def _build_scene(args, growth, channel_map, meta):
                     ob.scale = (growth, growth, growth)
         eyes = [bpy.data.objects.get(name) for name in meta["eye_objects"]]
         eyes = [eye for eye in eyes if eye is not None]
+        body = max((ob for ob in bpy.data.objects if ob.type == "MESH"),
+                   key=lambda ob: len(ob.data.vertices), default=None)
         model = {
             "armature": armature,
             "eyes": eyes,
+            "body": body,
             "bone_map": channel_map,
             "adult_height": meta["height"],
             "ground_z": meta["ground_z"],
@@ -491,6 +503,7 @@ def bake(args):
     )
     ground = 1.0 - ground_projection.y
     bake_height_px = (top_projection.y - ground_projection.y) * res_y
+    px_per_unit = bake_height_px / max(stage_height, 1e-6)
 
     os.makedirs(args.out, exist_ok=True)
     manifest_clips = []
@@ -523,8 +536,16 @@ def bake(args):
         for index in range(entry["frames"]):
             apply_frame(model, _source_frame(clip, index, fps), growth)
             bpy.context.view_layer.update()
+            hair = temporary = None
+            if args.coat:
+                hair, temporary = _frame_coat(scene, model, args.coat, px_per_unit)
             scene.render.filepath = os.path.join(clip_dir, f"{index:03d}.webp")
             bpy.ops.render.render(write_still=True)
+            if hair is not None:
+                bpy.data.objects.remove(hair, do_unlink=True)
+                mesh_data = temporary.data
+                bpy.data.objects.remove(temporary, do_unlink=True)
+                bpy.data.meshes.remove(mesh_data)
         timings.append((clip["name"], entry["frames"], fps))
 
     manifest["complete"] = _frames_whole(args.out, manifest_clips)
@@ -536,6 +557,27 @@ def bake(args):
     )
     for name, frames, fps in timings:
         print(f"bake: {name}: {frames} frame(s) @ {fps:g} fps")
+
+
+def _frame_coat(scene, model, strands, px_per_unit):
+    """Grow the curve coat on the frame's already-posed body.
+
+    A curve set cannot carry modifiers, so it is rebuilt from the evaluated (armature-deformed)
+    mesh each frame; the temporary mesh never renders, only the curves it grows.
+    """
+    import coat
+    body = model["body"]
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    mesh = bpy.data.meshes.new_from_object(
+        body.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
+    )
+    temporary = bpy.data.objects.new("coat_frame", mesh)
+    scene.collection.objects.link(temporary)
+    temporary.matrix_world = body.matrix_world
+    temporary.hide_render = True
+    hair = coat.grow_coat(temporary, strands=strands, px_per_unit=px_per_unit,
+                          forward=COAT_FORWARD, up=COAT_UP)
+    return hair, temporary
 
 
 def main():

@@ -195,7 +195,7 @@ node tools/dog/check.mjs /tmp/set
 ```text
 blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out <dir>
   --fixture | --model <blend> [--clip <name>] [--stage <growth>] [--fps N] [--frames N]
-  [--adult-height N] [--samples N] [--bone-map <json>]
+  [--adult-height N] [--samples N] [--bone-map <json>] [--coat N]
 ```
 
 | Option | Effect |
@@ -208,6 +208,7 @@ blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out 
 | `--adult-height N` | The adult's standing height in pixels; default 672. The frame size and `bake_height_px` scale with it. |
 | `--samples N` | Cycles samples; default 4 for the fixture, 32 for a model. |
 | `--bone-map <json>` | The channel-to-bone map for `--model`. |
+| `--coat N` | For `--model`: grow a curve coat of N strands on every posed frame (`body/coat.py`). The sculpt's painted fur is the skin; the coat is what makes the silhouette fluffy. Each frame rebuilds it from the armature-deformed mesh, because hair curves cannot carry a deform modifier. |
 
 The frame is 1.6 × the adult height wide and 1.45 × tall (672 → 1075 × 974), orthographic, from a
 front-left three-quarter view with a slight downward tilt. `ground` is measured through the camera
@@ -295,6 +296,37 @@ Requirements on the model and its map:
 Until the morph is wired, `--model` scales the rig uniformly by `growth` as a placeholder; the
 sourced model's growth morph and the final look are Task 15's. The bake sets `Standard` color
 management so a frame's colors are the material's, not a filmic transform's.
+
+### The free CC BY base (D-034)
+
+The current body is the free EllX6 sculpt (licence in `assets/dog/MODEL-LICENSE.md`). Three
+steps, from the repository root:
+
+```sh
+# 1. rig it on the canonical bone set (writes a pose test beside the blend)
+blender -b --factory-startup --python tools/dog/body/rig_base.py -- \
+  --model assets/dog/source/scene.gltf --out /tmp/base_rigged.blend --render /tmp/pose
+
+# 2. face it +Y for the bake and write the bone map
+blender -b --factory-startup --python tools/dog/body/prep_bake.py -- \
+  --blend /tmp/base_rigged.blend --out /tmp/base_bake.blend --bone-map /tmp/base_bone_map.json
+
+# 3. bake, growing the coat on every posed frame
+blender -b --factory-startup --python tools/dog/bake.py -- \
+  --poses /tmp/poses.json --out /tmp/set --model /tmp/base_bake.blend \
+  --bone-map /tmp/base_bone_map.json --coat 120000 --adult-height 336
+```
+
+`body/rig_base.py` joins the sculpt, turns it so the paws-to-nose axis is +X and the paws rest on
+z=0, builds the same 25 bones the in-house body uses, and skins them by a distance falloff (top
+four bones per vertex). `body/prep_bake.py` adds the quarter turn to +Y and measures the height
+for the map. `body/coat.py` is the groom, shared with `groom_base.py`: roots by area, only on
+golden fur, flowing toward the tail, short on the face and legs, long on the ears, tail and chest.
+
+The bake rebuilds the coat per frame from the armature-deformed mesh: at 531k vertices a frame
+costs roughly 20 s of coat growth at 120k strands, plus the render. The particle-hair route was
+tested and rejected: the strands grow along the normals, so at this strand count they read as
+noise rather than a combed coat.
 
 ## Integration check
 

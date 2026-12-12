@@ -28,6 +28,28 @@ The bake writes `<out>/<clip>/NNN.webp` and a manifest, as `tools/dog/check.mjs`
 - Still open for the next pass: the muzzle is a little narrow, the chest coat is heavy, and the
   ears could be shaped closer to a Golden's; the blind gate is not run.
 
+## The free CC BY base (D-034)
+
+The production body is now the free EllX6 sculpt in `assets/dog/source/` (licence:
+`assets/dog/MODEL-LICENSE.md`), not the in-house model above. It is rigged and groomed by:
+
+- `rig_base.py` — join the sculpt, turn it to face +X with the paws on z=0, build the canonical
+  25 bones, skin by a distance falloff, and (with `--render`) draw a pose test.
+- `coat.py` — the groom: roots by triangle area on golden fur only, flowing toward the tail,
+  short on the face and legs, long on the ears, tail and chest. Shared by `groom_base.py` (gate
+  stills) and `bake.py --coat` (animated frames).
+- `prep_bake.py` — turn the rigged blend to face +Y (the bake's convention) and write the bone
+  map that `tools/dog/bake.py --model` reads.
+
+```sh
+blender -b --factory-startup --python tools/dog/body/rig_base.py -- \
+  --model assets/dog/source/scene.gltf --out /tmp/base_rigged.blend --render /tmp/pose
+blender -b --factory-startup --python tools/dog/body/prep_bake.py -- \
+  --blend /tmp/base_rigged.blend --out /tmp/base_bake.blend --bone-map /tmp/base_bone_map.json
+```
+
+The in-house tools above stay for the record and the earlier gate stills; new work uses the base.
+
 ## Provenance
 
 The two scripts are from the owner's previous MIT project (`tools/build_dog.py`,
