@@ -2081,6 +2081,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_sales_switches_deactivate_their_own_prices() {
+        let sim = start(&["secret-a"]).await;
+        sim.control()
+            .set_fault(Fault::RouteSwitch { route: "time_pass".to_owned(), sales: false, service: true })
+            .await
+            .expect("switch the pass sales off");
+        let (_, prices) = get_json(&sim, Some(TOKEN), "pay/v1/prices?lookup_keys%5B%5D=cloud_pass_1m&lookup_keys%5B%5D=credit_top_up").await;
+        let listed = prices["data"].as_array().expect("a price list");
+        assert!(listed.iter().any(|price| price["lookup_key"] == "cloud_pass_1m" && price["active"] == false), "the pass price is inactive");
+        assert!(listed.iter().any(|price| price["lookup_key"] == "credit_top_up" && price["active"] == true), "the other route is untouched");
+        let fields = pass_fields(ACCOUNT, "cloud_pass_1m", "attempt-off");
+        let refused = create(&sim, Some(TOKEN), Some("key-off"), &fields).await;
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST, "a checkout that bypasses the catalogue is refused");
+        sim.control().clear_faults().await.expect("clear the faults");
+
+        sim.control()
+            .set_fault(Fault::RouteSwitch { route: "metered".to_owned(), sales: false, service: true })
+            .await
+            .expect("switch the credit sales off");
+        let (_, prices) = get_json(&sim, Some(TOKEN), "pay/v1/prices?lookup_keys%5B%5D=credit_top_up").await;
+        let listed = prices["data"].as_array().expect("a price list");
+        assert!(listed.iter().any(|price| price["lookup_key"] == "credit_top_up" && price["active"] == false));
+        let fields = top_up_fields(ACCOUNT, 1000, "attempt-off");
+        let refused = create(&sim, Some(TOKEN), Some("key-off-credit"), &fields).await;
+        assert_eq!(refused.status(), reqwest::StatusCode::BAD_REQUEST);
+        assert!(sim.state().payments().purchases().is_empty(), "a refused checkout creates no purchase");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_failed_delayed_payment_records_the_failure_without_access() {
         let sim = start(&["secret-a"]).await;
         let session = create_top_up(&sim, 1000, "key-async-fail").await;
