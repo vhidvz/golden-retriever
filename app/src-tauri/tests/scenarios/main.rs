@@ -1,48 +1,40 @@
-//! The scenario seam: the app driven end to end with no Tauri handle and no window (D-020).
+//! The scenario suite: the app driven end to end against the in-process sim (D-020).
 //!
-//! Every scenario in this directory builds its `AppState` through [`testing`], points the local
-//! runtime at a stub, and moves time by hand. This first test proves that seam exists: the
-//! state is built from folders and clients alone, its clock is the test's own, and the local
-//! model list comes from a scripted runtime, all without a window or a Tauri application.
+//! Each file owns its SC- ids (verification.md): `purchases` SC-01 to SC-17, `usage` SC-20 to
+//! SC-29, `pass` SC-30 to SC-34, `tools` SC-40 to SC-44, `outages` SC-60, SC-61 and SC-63 to
+//! SC-66, `local` SC-70 to SC-72. `support` is the one place the sim, the stub local runtime,
+//! `gateways.json` and the app's `AppState` are set up.
+//!
+//! Every scenario that runs against the sim ends by asserting `check_invariants()` is empty.
 
-use golden_retriever_lib::testing::{self, FakeClock};
+mod local;
+mod outages;
+mod pass;
+mod purchases;
+mod support;
+mod tools;
+mod usage;
+
+use golden_retriever_lib::testing;
 use http_stub::{Reply, Stub};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
 
-/// A unique directory under the system temp dir, removed when the test ends.
-struct TempDir(std::path::PathBuf);
-
-impl TempDir {
-    fn new() -> TempDir {
-        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let path = std::env::temp_dir().join(format!("gr-scenario-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&path).unwrap();
-        TempDir(path)
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// `GET /api/tags` as the local runtime answers it: one installed model and one cloud entry.
-const LOCAL_TAGS: &str = r#"{"models":[
-    {"name":"llama3.2:3b","size":2019393189,
-     "details":{"family":"llama","parameter_size":"3.2B","quantization_level":"Q4_K_M"}},
-    {"name":"gpt-oss:120b-cloud","size":0,"remote_host":"cloud.example"}
-]}"#;
-
+/// The T3.1 seam proof: the state is built from folders, clients and a clock alone, with no
+/// Tauri handle and no window anywhere.
 #[tokio::test]
 async fn the_app_runs_without_tauri() {
-    let runtime = Stub::start(vec![Reply::json(200, LOCAL_TAGS)]).await;
-    let dir = TempDir::new();
-    let clock = Arc::new(FakeClock::new(1_700_000_000, 0.0));
+    let runtime = Stub::start(vec![Reply::json(
+        200,
+        r#"{"models":[
+            {"name":"llama3.2:3b","size":2019393189,
+             "details":{"family":"llama","parameter_size":"3.2B","quantization_level":"Q4_K_M"}},
+            {"name":"gpt-oss:120b-cloud","size":0,"remote_host":"cloud.example"}
+        ]}"#,
+    )])
+    .await;
+    let dir = support::TempDir::new("seam");
+    let clock = Arc::new(testing::FakeClock::new(1_700_000_000, 0.0));
 
-    // No Tauri handle exists in this test: the state is built from folders, the stub runtime
-    // and the test's clock (D-020).
     let state = testing::state_with(testing::paths_in(&dir.0).unwrap(), None, testing::ai_at(&runtime.base), clock.clone()).unwrap();
 
     let models = state.ai.local.models().await.unwrap();
