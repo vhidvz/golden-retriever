@@ -158,6 +158,9 @@ pub(crate) struct DisputeRecord {
     pub withdrawn: bool,
     /// Whether a win reinstated them.
     pub reinstated: bool,
+    /// A win arrived before its withdrawal (a reordered pair); it is applied with the
+    /// withdrawal so the net movement is zero and the win stands.
+    pub pending_reinstatement: bool,
     pub at: i64,
 }
 
@@ -330,11 +333,13 @@ impl PaymentsBook {
         let _ = self.fulfil(index, ledger, models, now);
     }
 
-    /// Every paid session whose purchase has not been fulfilled, for reconciliation.
+    /// Every paid session whose purchase has not been fulfilled, for reconciliation. An
+    /// expired or failed purchase whose session later reads paid is included: paid wins, and
+    /// `mark_paid` revives both states (SC-09).
     pub(crate) fn unfulfilled_paid(&self, processor: &ProcessorBook) -> Vec<String> {
         self.purchases
             .iter()
-            .filter(|purchase| !purchase.state.is_fulfilled() && purchase.state != PurchaseState::Failed && purchase.state != PurchaseState::Expired)
+            .filter(|purchase| !purchase.state.is_fulfilled())
             .filter(|purchase| processor.session(&purchase.session_id).is_some_and(|session| session.payment_status == PaymentStatus::Paid))
             .map(|purchase| purchase.id.clone())
             .collect()
@@ -450,11 +455,14 @@ impl PaymentsBook {
             return Err("the refund exceeds the payment");
         }
         let fee_share = share(purchase.fee_cents, amount_cents, purchase.amount_cents);
-        self.refunds.push(RefundRecord { id: refund_id.to_owned(), purchase_id: purchase.id.clone(), amount_cents, at: now });
-        self.purchases[index].amount_reversed_cents = purchase.amount_reversed_cents.saturating_add(amount_cents);
-        let full = self.purchases[index].amount_reversed_cents == purchase.amount_cents;
+        let reversed_after = purchase.amount_reversed_cents.saturating_add(amount_cents);
+        let full = reversed_after == purchase.amount_cents;
+        // Post before recording: a failed money write leaves no refund row that a retry would
+        // then treat as a duplicate (the settlement's rule).
         reverse_money(&purchase, amount_cents, fee_share, refund_id, "refund", "refund", EntryKind::Refund, ledger, models, full, now)
             .map_err(|_| "the refund could not be posted")?;
+        self.refunds.push(RefundRecord { id: refund_id.to_owned(), purchase_id: purchase.id.clone(), amount_cents, at: now });
+        self.purchases[index].amount_reversed_cents = reversed_after;
         let disputed = self.disputes.iter().any(|dispute| dispute.purchase_id == purchase.id && dispute.state == DisputeState::Opened);
         self.purchases[index].state = if disputed {
             PurchaseState::Disputed
@@ -470,6 +478,8 @@ impl PaymentsBook {
         let Some(index) = self.purchase_index_for_intent(object) else { return Ok(EventOutcome::Ignored) };
         let dispute_id = object["id"].as_str().filter(|id| !id.is_empty()).ok_or("the dispute names no dispute")?;
         if self.disputes.iter().any(|dispute| dispute.id == dispute_id) {
+            // The record already exists, possibly because its withdrawal arrived first; its
+            // creation never moves a dispute backwards.
             self.duplicate_deliveries = self.duplicate_deliveries.saturating_add(1);
             return Ok(EventOutcome::Duplicate);
         }
@@ -488,12 +498,45 @@ impl PaymentsBook {
             state: DisputeState::Opened,
             withdrawn: false,
             reinstated: false,
+            pending_reinstatement: false,
             at: now,
         });
         if self.purchases[index].state.is_fulfilled() {
             self.purchases[index].state = PurchaseState::Disputed;
         }
         Ok(EventOutcome::DisputeOpened)
+    }
+
+    /// Records a dispute whose withdrawal or reinstatement arrived before its creation event,
+    /// so a reordered pair still applies its money movement; the later creation event reads
+    /// as a duplicate.
+    fn dispute_from_event(&mut self, object: &Value, index: usize, now: i64) -> Result<usize, &'static str> {
+        let dispute_id = object["id"].as_str().filter(|id| !id.is_empty()).ok_or("the dispute names no dispute")?;
+        let amount_cents = object["amount"].as_i64().unwrap_or(0);
+        let purchase = &self.purchases[index];
+        if amount_cents <= 0 || purchase.amount_reversed_cents.saturating_add(amount_cents) > purchase.amount_cents {
+            return Err("the dispute exceeds the payment");
+        }
+        let purchase_id = purchase.id.clone();
+        self.disputes.push(DisputeRecord {
+            id: dispute_id.to_owned(),
+            purchase_id,
+            amount_cents,
+            state: DisputeState::Opened,
+            withdrawn: false,
+            reinstated: false,
+            pending_reinstatement: false,
+            at: now,
+        });
+        Ok(self.disputes.len() - 1)
+    }
+
+    fn dispute_position(&mut self, object: &Value, index: usize, now: i64) -> Result<usize, &'static str> {
+        let dispute_id = object["id"].as_str().filter(|id| !id.is_empty()).ok_or("the dispute names no dispute")?;
+        match self.disputes.iter().position(|dispute| dispute.id == dispute_id) {
+            Some(position) => Ok(position),
+            None => self.dispute_from_event(object, index, now),
+        }
     }
 
     fn apply_dispute_withdrawn(
@@ -503,9 +546,21 @@ impl PaymentsBook {
         models: &mut ModelBook,
         now: i64,
     ) -> Result<EventOutcome, &'static str> {
-        let dispute_id = object["id"].as_str().filter(|id| !id.is_empty()).ok_or("the dispute names no dispute")?;
-        let Some(position) = self.disputes.iter().position(|dispute| dispute.id == dispute_id) else { return Ok(EventOutcome::Ignored) };
+        let Some(purchase_index) = self.purchase_index_for_intent(object) else { return Ok(EventOutcome::Ignored) };
+        let position = self.dispute_position(object, purchase_index, now)?;
+        if self.disputes[position].reinstated || self.disputes[position].state == DisputeState::Won {
+            // The dispute was already won and its funds reinstated. A withdrawal that
+            // arrives now must not debit them again, and the state never moves backwards.
+            self.duplicate_deliveries = self.duplicate_deliveries.saturating_add(1);
+            return Ok(EventOutcome::Duplicate);
+        }
         if self.disputes[position].withdrawn {
+            // The withdrawal already posted. A held reinstatement whose posting failed is
+            // finished on the retry; the state only ever moves forward.
+            if self.disputes[position].pending_reinstatement && !self.disputes[position].reinstated {
+                let dispute = self.disputes[position].clone();
+                self.apply_held_reinstatement(position, &dispute, ledger, models, now)?;
+            }
             self.duplicate_deliveries = self.duplicate_deliveries.saturating_add(1);
             return Ok(EventOutcome::Duplicate);
         }
@@ -515,6 +570,10 @@ impl PaymentsBook {
         };
         self.ensure_fulfilled(index, ledger, models, now).map_err(|_| "the payment could not be fulfilled before the dispute")?;
         let purchase = self.purchases[index].clone();
+        // Reversals on one payment never exceed the charge: a refund already took its share.
+        if purchase.amount_reversed_cents.saturating_add(dispute.amount_cents) > purchase.amount_cents {
+            return Err("the dispute exceeds the payment");
+        }
         let fee_share = share(purchase.fee_cents, dispute.amount_cents, purchase.amount_cents);
         reverse_money(
             &purchase,
@@ -533,9 +592,39 @@ impl PaymentsBook {
         self.purchases[index].amount_reversed_cents = purchase.amount_reversed_cents.saturating_add(dispute.amount_cents);
         self.purchases[index].state = PurchaseState::Disputed;
         self.disputes[position].withdrawn = true;
-        self.disputes[position].reinstated = false;
         self.disputes[position].state = DisputeState::FundsWithdrawn;
+        if self.disputes[position].pending_reinstatement {
+            // The win arrived before the withdrawal (a reordered pair); apply it with the
+            // withdrawal so the net movement is zero and the win stands.
+            let dispute = self.disputes[position].clone();
+            self.apply_held_reinstatement(position, &dispute, ledger, models, now)?;
+        }
         Ok(EventOutcome::DisputeWithdrawn)
+    }
+
+    /// Applies a reinstatement that a reordered pair held before its withdrawal: the credit
+    /// is posted, the reversal total falls back, and the dispute ends won.
+    fn apply_held_reinstatement(
+        &mut self,
+        position: usize,
+        dispute: &DisputeRecord,
+        ledger: &mut Ledger,
+        models: &mut ModelBook,
+        now: i64,
+    ) -> Result<(), &'static str> {
+        let Some(index) = self.purchases.iter().position(|purchase| purchase.id == dispute.purchase_id) else {
+            return Err("the dispute names no purchase");
+        };
+        let purchase = self.purchases[index].clone();
+        let fee_share = share(purchase.fee_cents, dispute.amount_cents, purchase.amount_cents);
+        reinstate_money(&purchase, dispute.amount_cents, fee_share, &dispute.id, ledger, models, now)
+            .map_err(|_| "the dispute reinstatement could not be posted")?;
+        self.purchases[index].amount_reversed_cents = purchase.amount_reversed_cents.saturating_sub(dispute.amount_cents);
+        self.purchases[index].state = self.state_after_refunds(&purchase);
+        self.disputes[position].reinstated = true;
+        self.disputes[position].pending_reinstatement = false;
+        self.disputes[position].state = DisputeState::Won;
+        Ok(())
     }
 
     fn apply_dispute_reinstated(
@@ -545,34 +634,32 @@ impl PaymentsBook {
         models: &mut ModelBook,
         now: i64,
     ) -> Result<EventOutcome, &'static str> {
-        let dispute_id = object["id"].as_str().filter(|id| !id.is_empty()).ok_or("the dispute names no dispute")?;
-        let Some(position) = self.disputes.iter().position(|dispute| dispute.id == dispute_id) else { return Ok(EventOutcome::Ignored) };
-        if self.disputes[position].state == DisputeState::Won {
+        let Some(purchase_index) = self.purchase_index_for_intent(object) else { return Ok(EventOutcome::Ignored) };
+        let position = self.dispute_position(object, purchase_index, now)?;
+        if self.disputes[position].reinstated || self.disputes[position].state == DisputeState::Won {
             self.duplicate_deliveries = self.duplicate_deliveries.saturating_add(1);
             return Ok(EventOutcome::Duplicate);
         }
         let dispute = self.disputes[position].clone();
-        let Some(index) = self.purchases.iter().position(|purchase| purchase.id == dispute.purchase_id) else {
-            return Err("the dispute names no purchase");
-        };
-        let purchase = self.purchases[index].clone();
-        if dispute.withdrawn {
-            let fee_share = share(purchase.fee_cents, dispute.amount_cents, purchase.amount_cents);
-            reinstate_money(&purchase, dispute.amount_cents, fee_share, &dispute.id, ledger, models, now)
-                .map_err(|_| "the dispute reinstatement could not be posted")?;
-            self.purchases[index].amount_reversed_cents = purchase.amount_reversed_cents.saturating_sub(dispute.amount_cents);
-            let refunded: i64 = self.refunds.iter().filter(|refund| refund.purchase_id == purchase.id).map(|refund| refund.amount_cents).sum();
-            self.purchases[index].state = if refunded == 0 {
-                PurchaseState::Fulfilled
-            } else if refunded >= purchase.amount_cents {
-                PurchaseState::Refunded
-            } else {
-                PurchaseState::PartiallyRefunded
-            };
+        if !dispute.withdrawn {
+            // The win arrived before its withdrawal: hold it until the withdrawal applies.
+            self.disputes[position].pending_reinstatement = true;
+            return Ok(EventOutcome::DisputeReinstated);
         }
-        self.disputes[position].reinstated = true;
-        self.disputes[position].state = DisputeState::Won;
+        self.apply_held_reinstatement(position, &dispute, ledger, models, now)?;
         Ok(EventOutcome::DisputeReinstated)
+    }
+
+    /// The purchase's state after a reinstatement: a refund may also stand on it.
+    fn state_after_refunds(&self, purchase: &Purchase) -> PurchaseState {
+        let refunded: i64 = self.refunds.iter().filter(|refund| refund.purchase_id == purchase.id).map(|refund| refund.amount_cents).sum();
+        if refunded == 0 {
+            PurchaseState::Fulfilled
+        } else if refunded >= purchase.amount_cents {
+            PurchaseState::Refunded
+        } else {
+            PurchaseState::PartiallyRefunded
+        }
     }
 }
 
@@ -1172,7 +1259,8 @@ fn verify_signature(headers: &HeaderMap, body: &[u8], secrets: &[String], now: i
         }
     }
     let timestamp = timestamp.ok_or("the signature timestamp is missing or not a time")?;
-    if now.saturating_sub(timestamp).abs() > tolerance_secs {
+    let skew = now.saturating_sub(timestamp).unsigned_abs();
+    if skew > u64::try_from(tolerance_secs.max(0)).unwrap_or(0) {
         return Err("the signature timestamp is outside the tolerance");
     }
     if signatures.is_empty() {
@@ -1231,7 +1319,7 @@ async fn webhook(State(state): State<Arc<SimState>>, headers: HeaderMap, body: B
 fn refusal_status(error: ActionError) -> StatusCode {
     match error {
         ActionError::UnknownSession | ActionError::UnknownDispute => StatusCode::NOT_FOUND,
-        ActionError::NotPaid | ActionError::RefundTooLarge => StatusCode::BAD_REQUEST,
+        ActionError::NotPaid | ActionError::RefundTooLarge | ActionError::DisputeOpen => StatusCode::BAD_REQUEST,
     }
 }
 
@@ -1412,7 +1500,7 @@ impl PaymentsBook {
                     format!("purchase {} reversed {}, its records say {expected}", purchase.id, purchase.amount_reversed_cents),
                 ));
             }
-            if refunded.saturating_add(withdrawn) > purchase.amount_cents {
+            if refunded.saturating_add(withdrawn).saturating_sub(reinstated) > purchase.amount_cents {
                 violations.push(Violation::new("SRV-4", format!("purchase {} over-reversed", purchase.id)));
             }
         }
@@ -1790,6 +1878,20 @@ mod tests {
         assert_eq!(balance(&sim), 15_000_000, "an unknown secret fulfils nothing");
         sim.control().reconcile().await.expect("the reconciliation run");
         assert_eq!(balance(&sim), 27_000_000, "reconciliation fulfils the paid session the refusal missed");
+
+        // A rotation window carries one v1 per active secret in one header; either verifies.
+        let rotated = create_top_up(&sim, 500, "key-two-tags").await;
+        let rotated_id = session_id(&rotated);
+        let now = sim.state().now_unix();
+        let event = completed_event("evt-two-tags", &rotated, now);
+        let tag_a = sign_payload("secret-a", now, event.as_bytes());
+        let tag_b = sign_payload("secret-b", now, event.as_bytes());
+        let header =
+            format!("t={now},v1={},v1={}", tag_a.split("v1=").nth(1).expect("a first v1 tag"), tag_b.split("v1=").nth(1).expect("a second v1 tag"));
+        let response = post_webhook(&sim, &event, &header).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "either active secret in one header verifies");
+        assert_eq!(purchase_state(&sim, &rotated_id), PurchaseState::Fulfilled);
+        assert_eq!(balance(&sim), 32_000_000);
         assert!(sim.check_invariants().is_empty());
     }
 
@@ -2057,6 +2159,24 @@ mod tests {
         assert_eq!(balance(&sim), 15_000_000);
         sim.control().reconcile().await.expect("the reconciliation run");
         assert_eq!(balance(&sim), 20_000_000, "the lost delivery is repaired");
+        sim.control().clear_faults().await.expect("clear the faults");
+
+        // A late payment after an expiry, whose completion the webhook endpoint refused, is
+        // repaired by reconciliation: an expired purchase never hides a paid session.
+        let late = create_top_up(&sim, 1000, "key-expired-late").await;
+        let late_id = session_id(&late);
+        sim.control().expire(&late_id).await.expect("the checkout lapses");
+        assert_eq!(purchase_state(&sim, &late_id), PurchaseState::Expired);
+        sim.control()
+            .set_fault(Fault::Status { path: "pay/webhooks".to_owned(), code: 500, retry_after: None })
+            .await
+            .expect("fail the webhook endpoint");
+        sim.control().pay(&late_id).await.expect("the payment arrives late; its delivery is refused");
+        assert_eq!(balance(&sim), 20_000_000, "the refused delivery fulfilled nothing");
+        sim.control().clear_faults().await.expect("clear the faults");
+        sim.control().reconcile().await.expect("the reconciliation run repairs the late payment");
+        assert_eq!(balance(&sim), 30_000_000);
+        assert_eq!(purchase_state(&sim, &late_id), PurchaseState::Fulfilled);
         assert!(sim.check_invariants().is_empty());
     }
 
@@ -2125,6 +2245,109 @@ mod tests {
         assert_eq!(read["status"], "complete");
         assert_eq!(read["payment_status"], "unpaid", "complete and unpaid is the delayed-payment shape");
         assert_eq!(read["payment_intent"]["status"], "requires_payment_method", "the app reads the failure from the payment (SC-06)");
+
+        // A late asynchronous failure cannot undo a settled payment: paid stays final and
+        // the intent stays succeeded.
+        let settled = create_top_up(&sim, 500, "key-paid-fail").await;
+        let settled_id = session_id(&settled);
+        sim.control().pay(&settled_id).await.expect("the payment settles");
+        sim.control().async_fail(&settled_id).await.expect("a late failure is accepted but changes nothing");
+        assert_eq!(balance(&sim), 5_000_000, "the late failure moved no money");
+        let (_, read) = get_json(&sim, Some(TOKEN), &format!("pay/v1/checkout/sessions/{settled_id}?expand%5B%5D=payment_intent")).await;
+        assert_eq!(read["payment_status"], "paid");
+        assert_eq!(read["payment_intent"]["status"], "succeeded");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_reordered_dispute_pair_still_reinstates_the_funds() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-reorder-dispute").await;
+        let id = session_id(&session);
+        sim.control().pay(&id).await.expect("the payment");
+        sim.control().dispute(&id).await.expect("the dispute opens in order");
+        assert_eq!(balance(&sim), 10_000_000);
+
+        // A win from `opened` emits the withdrawal and the reinstatement together; the
+        // reorder fault delivers the reinstatement first.
+        sim.control().set_fault(Fault::ReorderWebhooks).await.expect("reorder the webhooks");
+        sim.control().dispute_won(&id).await.expect("the dispute is won");
+        assert_eq!(balance(&sim), 10_000_000, "the withdrawal and the reinstatement net to zero");
+        {
+            let payments = sim.state().payments();
+            let dispute = &payments.disputes()[0];
+            assert!(dispute.withdrawn, "the withdrawal applied");
+            assert!(dispute.reinstated, "the held reinstatement applied with it");
+            assert_eq!(dispute.state, DisputeState::Won);
+            assert!(!dispute.pending_reinstatement);
+            assert_eq!(payments.purchase_for_session(&id).expect("the purchase").state, PurchaseState::Fulfilled);
+        }
+        sim.control().clear_faults().await.expect("clear the faults");
+        sim.control().reconcile().await.expect("flush any held delivery");
+        assert_eq!(balance(&sim), 10_000_000);
+        assert!(sim.check_invariants().is_empty());
+
+        // The same fault on a creation + loss pair delivers the withdrawal before the
+        // creation; the dispute is recorded from the withdrawal and still reverses.
+        let lost = create_top_up(&sim, 500, "key-reorder-loss").await;
+        let lost_id = session_id(&lost);
+        sim.control().pay(&lost_id).await.expect("the second payment");
+        sim.control().set_fault(Fault::ReorderWebhooks).await.expect("reorder the webhooks");
+        sim.control().dispute(&lost_id).await.expect("the dispute opens");
+        sim.control().dispute_lost(&lost_id).await.expect("the dispute is lost");
+        assert_eq!(balance(&sim), 10_000_000, "the reordered withdrawal debited the charge");
+        assert_eq!(sim.state().payments().disputes().len(), 2, "the withdrawal named the dispute before its creation");
+        sim.control().clear_faults().await.expect("clear the faults");
+        sim.control().reconcile().await.expect("flush any held delivery");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_refund_and_a_dispute_never_reverse_more_than_the_charge() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-cap").await;
+        let id = session_id(&session);
+        sim.control().pay(&id).await.expect("the payment");
+        sim.control().refund(&id, 400).await.expect("the partial refund");
+        assert_eq!(balance(&sim), 6_000_000);
+        sim.control().dispute(&id).await.expect("the dispute opens on the rest");
+        assert!(sim.control().refund(&id, 100).await.is_err(), "a refund while the dispute owns the funds is refused");
+        sim.control().dispute_lost(&id).await.expect("the dispute is lost");
+        assert_eq!(balance(&sim), 0, "the refund and the withdrawal together take exactly the charge");
+        assert!(sim.control().refund(&id, 1).await.is_err(), "a lost dispute's funds are not refundable");
+        {
+            let payments = sim.state().payments();
+            let purchase = payments.purchase_for_session(&id).expect("the purchase");
+            assert_eq!(purchase.amount_reversed_cents, 1000);
+            assert_eq!(purchase.state, PurchaseState::Disputed);
+        }
+        assert!(sim.check_invariants().is_empty(), "the reversal totals stay within the charge");
+
+        // The other order: a refund while a dispute is open is refused before any money
+        // moves. After a win, a refund may take its share and the reinstatement is not
+        // misreported as an over-reversal.
+        let second = create_top_up(&sim, 1000, "key-cap-2").await;
+        let second_id = session_id(&second);
+        sim.control().pay(&second_id).await.expect("the second payment");
+        sim.control().dispute(&second_id).await.expect("the dispute opens");
+        assert!(sim.control().refund(&second_id, 400).await.is_err(), "a refund while a dispute is open is refused");
+        assert_eq!(balance(&sim), 10_000_000, "the refusal moved no money");
+        sim.control().dispute_won(&second_id).await.expect("the dispute is won");
+        sim.control().refund(&second_id, 400).await.expect("a refund after the win is allowed");
+        assert_eq!(balance(&sim), 6_000_000);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_extreme_clock_offset_never_panics_the_timestamp_check() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-clock").await;
+        sim.control().set_fault(Fault::ClockOffset(i64::MIN / 2)).await.expect("wind the clock back");
+        let body = completed_event("evt-clock", &session, i64::MAX);
+        let header = sign_payload("secret-a", i64::MAX, body.as_bytes());
+        let response = post_webhook(&sim, &body, &header).await;
+        assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST, "the extreme skew is refused, not a panic");
+        assert_eq!(balance(&sim), 0);
         assert!(sim.check_invariants().is_empty());
     }
 }

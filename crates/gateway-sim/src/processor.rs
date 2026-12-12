@@ -185,6 +185,9 @@ pub(crate) enum ActionError {
     UnknownSession,
     NotPaid,
     RefundTooLarge,
+    /// The payment has an open or lost dispute; its funds are not refundable while the
+    /// dispute owns them.
+    DisputeOpen,
     UnknownDispute,
 }
 
@@ -372,15 +375,19 @@ impl ProcessorBook {
 
     fn async_fail(&mut self, session_id: &str, now: i64) -> Result<Vec<SignedEvent>, ActionError> {
         let index = self.index(session_id)?;
+        if self.sessions[index].payment_status == PaymentStatus::Paid {
+            // A settled payment is final; a late asynchronous failure cannot undo it, and its
+            // intent stays succeeded (a paid session with a failed intent would break the
+            // session-consistency invariant).
+            return Ok(Vec::new());
+        }
         let intent_id = self.sessions[index].payment_intent_id.clone();
         if let Some(intent) = self.intents.iter_mut().find(|intent| intent.id == intent_id) {
             intent.status = IntentStatus::RequiresPaymentMethod;
         }
         let session = &mut self.sessions[index];
         session.status = SessionStatus::Complete;
-        if session.payment_status != PaymentStatus::Paid {
-            session.payment_status = PaymentStatus::Unpaid;
-        }
+        session.payment_status = PaymentStatus::Unpaid;
         let object = self.session_object(index);
         Ok(vec![self.sign_event("checkout.session.async_payment_failed", object, now)])
     }
@@ -402,6 +409,11 @@ impl ProcessorBook {
         let Some(charge_id) = self.sessions[index].charge_id.clone() else {
             return Err(ActionError::NotPaid);
         };
+        // A dispute owns the funds until it is won; a refund while it is open or lost would
+        // reverse the same money twice.
+        if self.disputes.iter().any(|dispute| dispute.session_id == session_id && dispute.stage != DisputeStage::Won) {
+            return Err(ActionError::DisputeOpen);
+        }
         if amount_cents <= 0 {
             return Err(ActionError::RefundTooLarge);
         }

@@ -447,8 +447,8 @@ impl ModelBook {
 
         // Step 11: one journal entry per settlement. It balances by construction: the wallet
         // liability against revenue, and the AI cost against the supplier credit. A pass
-        // answer has no per-answer revenue, so its upstream cost is charged against deferred
-        // pass revenue.
+        // answer has no per-answer revenue, so its upstream cost is charged against supplier
+        // credit (the design's pass-cost posting); deferred pass revenue stays at the purchase.
         let journal = self.build_journal(&usage, &generation, charged_micro, currency, now).map(|entry| ledger.post_journal(entry)).transpose()?;
 
         if let Some(wallet_id) = wallet_id {
