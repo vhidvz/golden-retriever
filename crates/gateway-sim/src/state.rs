@@ -9,6 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::identity::{IdentityBook, SIM_ACCOUNT_ID, SIM_BUDDY_ID, SIM_CLIENT_ID};
 use crate::ledger::{Ledger, Violation};
 use crate::models::{ModelBook, SettleError};
 use crate::payments::PaymentsBook;
@@ -108,6 +109,16 @@ pub struct ServerSettings {
     pub checkout_session_ttl_secs: i64,
     /// The product identifier a free-amount top-up is sold as.
     pub top_up_product: String,
+    /// The identity service's one registered public client. The P4a client is configured
+    /// with this id; a request that names another is refused.
+    pub identity_client_id: String,
+    /// The test account `authorize` approves at once, and the Buddy its token names.
+    pub identity_account_id: String,
+    pub identity_buddy_id: String,
+    /// The access and refresh token lifetimes in seconds. The control endpoint changes them
+    /// for the tokens issued afterwards (SC-51 uses a short access token).
+    pub identity_access_ttl_secs: i64,
+    pub identity_refresh_ttl_secs: i64,
 }
 
 impl Default for ServerSettings {
@@ -132,6 +143,11 @@ impl Default for ServerSettings {
             webhook_secrets: vec!["sim_test_webhook_secret".to_owned()],
             checkout_session_ttl_secs: 24 * 60 * 60,
             top_up_product: "prod_credit_top_up".to_owned(),
+            identity_client_id: SIM_CLIENT_ID.to_owned(),
+            identity_account_id: SIM_ACCOUNT_ID.to_owned(),
+            identity_buddy_id: SIM_BUDDY_ID.to_owned(),
+            identity_access_ttl_secs: 3_600,
+            identity_refresh_ttl_secs: 30 * 24 * 60 * 60,
         }
     }
 }
@@ -197,11 +213,21 @@ pub(crate) struct SimAccount {
 }
 
 impl SimAccount {
-    /// The identity route (T3.5) and the unit tests build accounts with this.
-    #[allow(dead_code)]
+    /// The identity route and the unit tests build accounts with this.
     pub(crate) fn new(account_id: impl Into<String>, buddy_id: impl Into<String>) -> SimAccount {
         SimAccount { account_id: account_id.into(), buddy_id: buddy_id.into(), region: None }
     }
+}
+
+/// One bearer token the sim accepts: the account it names, when it was issued and when it
+/// stops working, and the identity session (family) that issued it. A token is a secret:
+/// nothing prints this value, and the store has no debug representation. A token registered
+/// by a unit test has no family and never expires.
+pub(crate) struct StoredToken {
+    pub account: SimAccount,
+    pub issued_at: i64,
+    pub expires_at: i64,
+    pub family: Option<String>,
 }
 
 /// A fault and the moment it was injected. `GenerationNotFoundFor` turns its duration into a
@@ -221,7 +247,8 @@ pub(crate) struct SimState {
     models: Mutex<ModelBook>,
     payments: Mutex<PaymentsBook>,
     processor: Mutex<ProcessorBook>,
-    tokens: Mutex<HashMap<String, SimAccount>>,
+    identity: Mutex<IdentityBook>,
+    tokens: Mutex<HashMap<String, StoredToken>>,
     faults: Mutex<Vec<StoredFault>>,
     /// The control command for the pre-stream failure (step 12): the next chat reserves,
     /// then the upstream fails before its first frame, and the hold is released.
@@ -232,6 +259,7 @@ pub(crate) struct SimState {
 impl SimState {
     pub(crate) fn new(config: SimConfig, base_url: Url) -> SimState {
         let processor = ProcessorBook::new(&config.settings);
+        let identity = IdentityBook::new(&config.settings);
         SimState {
             config,
             base_url,
@@ -239,6 +267,7 @@ impl SimState {
             models: Mutex::new(ModelBook::default()),
             payments: Mutex::new(PaymentsBook::default()),
             processor: Mutex::new(processor),
+            identity: Mutex::new(identity),
             tokens: Mutex::new(HashMap::new()),
             faults: Mutex::new(Vec::new()),
             fail_next_answer: std::sync::atomic::AtomicBool::new(false),
@@ -251,8 +280,10 @@ impl SimState {
         &self.config
     }
 
-    /// The lock order is ledger, model book, payment book, processor book, then faults. No
-    /// function takes them in any other order, so a route never deadlocks against another.
+    /// The lock order is ledger, model book, payment book, processor book, identity book,
+    /// token store, then faults; the fault store is read alone or last, never held across
+    /// another lock. No function takes them in any other order, so a route never deadlocks
+    /// against another.
     pub(crate) fn ledger(&self) -> MutexGuard<'_, Ledger> {
         self.ledger.lock().expect("the sim ledger is not poisoned")
     }
@@ -269,6 +300,17 @@ impl SimState {
         self.processor.lock().expect("the sim processor book is not poisoned")
     }
 
+    /// The identity book: codes, refresh families and the token lifetimes. It owns no access
+    /// token; those live in the token store, linked by family.
+    pub(crate) fn identity(&self) -> MutexGuard<'_, IdentityBook> {
+        self.identity.lock().expect("the sim identity book is not poisoned")
+    }
+
+    /// The sim's own loopback root, for the identity service's discovery document.
+    pub(crate) fn base_url(&self) -> &Url {
+        &self.base_url
+    }
+
     /// The sim's own webhook endpoint, which the processor delivers its signed events to.
     pub(crate) fn webhook_url(&self) -> Url {
         self.base_url.join("pay/webhooks").expect("the sim's webhook url is valid")
@@ -279,15 +321,48 @@ impl SimState {
         self.base_url.join(&format!("pay/checkout/{session_id}")).expect("the sim's checkout url is valid").to_string()
     }
 
-    /// Registers a bearer token for an account. The identity route (T3.5) calls this when it
-    /// issues a token; a model-gateway unit test calls it directly.
+    /// Registers a bearer token with no expiry for an account. A model-gateway or payment
+    /// unit test calls this to reach the routes without the identity flow.
     #[allow(dead_code)]
     pub(crate) fn register_token(&self, token: &str, account: SimAccount) {
-        self.tokens.lock().expect("the sim tokens are not poisoned").insert(token.to_owned(), account);
+        let stored = StoredToken { account, issued_at: self.now_unix(), expires_at: i64::MAX, family: None };
+        self.tokens.lock().expect("the sim tokens are not poisoned").insert(token.to_owned(), stored);
     }
 
+    /// Registers an access token the identity service issued, with its family and expiry.
+    pub(crate) fn register_issued_token(&self, token: &str, account: SimAccount, family: &str, issued_at: i64, expires_at: i64) {
+        let stored = StoredToken { account, issued_at, expires_at, family: Some(family.to_owned()) };
+        self.tokens.lock().expect("the sim tokens are not poisoned").insert(token.to_owned(), stored);
+    }
+
+    /// Removes every access token a refresh family issued. A replayed refresh token revokes
+    /// the chain, so no token of that family may keep working.
+    pub(crate) fn revoke_tokens_for_family(&self, family: &str) {
+        self.tokens.lock().expect("the sim tokens are not poisoned").retain(|_, stored| stored.family.as_deref() != Some(family));
+    }
+
+    /// Removes one access token, for an explicit revocation.
+    pub(crate) fn remove_token(&self, token: &str) {
+        self.tokens.lock().expect("the sim tokens are not poisoned").remove(token);
+    }
+
+    /// The account a bearer token names, if the token was issued and has not expired. An
+    /// expired token is dropped on the read.
     pub(crate) fn account_for(&self, token: &str) -> Option<SimAccount> {
-        self.tokens.lock().expect("the sim tokens are not poisoned").get(token).cloned()
+        let now = self.now_unix();
+        let mut tokens = self.tokens.lock().expect("the sim tokens are not poisoned");
+        let expired = matches!(tokens.get(token), Some(stored) if now >= stored.expires_at);
+        if expired {
+            tokens.remove(token);
+            return None;
+        }
+        tokens.get(token).map(|stored| stored.account.clone())
+    }
+
+    /// Sets the token lifetimes for the tokens issued afterwards. Already-issued tokens keep
+    /// the expiry they were issued with.
+    pub(crate) fn set_token_lifetimes(&self, access_secs: i64, refresh_secs: i64) {
+        self.identity().set_lifetimes(access_secs, refresh_secs);
     }
 
     pub(crate) fn request_served(&self) {
@@ -447,9 +522,12 @@ impl SimState {
         let models = self.models();
         let payments = self.payments();
         let processor = self.processor();
+        let identity = self.identity();
+        let tokens = self.tokens.lock().expect("the sim tokens are not poisoned");
         let mut violations = ledger.check_invariants();
         violations.extend(models.check_invariants(&ledger, &self.config.settings, now));
         violations.extend(payments.check_invariants(&ledger, &models, &processor, now));
+        violations.extend(identity.check_invariants(&tokens));
         violations
     }
 }

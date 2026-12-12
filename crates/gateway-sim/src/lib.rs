@@ -10,6 +10,7 @@
 //! ledger and the invariant checker.
 
 mod control;
+mod identity;
 mod ledger;
 mod models;
 mod payments;
@@ -30,6 +31,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 pub use control::{Control, ControlCommand, ControlError};
+pub use identity::{SIM_ACCOUNT_ID, SIM_BUDDY_ID, SIM_CLIENT_ID};
 pub use ledger::{CauseType, EntryKind, JournalEntry, JournalLine, Ledger, LedgerError, Posting, Violation, Wallet, WalletStatus, WalletTransaction};
 pub use state::{Fault, Route, ServerSettings, SimConfig, SimModel, SimPlan};
 
@@ -96,9 +98,9 @@ fn router(state: Arc<SimState>) -> Router {
     Router::new()
         .route("/sim/control", post(control::handle))
         // The route prefixes are mounted here so the implementations nest their routers
-        // instead of changing this one. Identity and payments answer 404 until their tasks
-        // land; the model gateway serves its routes.
-        .nest("/id", Router::<Arc<SimState>>::new())
+        // instead of changing this one. Identity, the model gateway and payments serve their
+        // own routes.
+        .nest("/id", identity::router())
         .nest("/models/v1", models::router())
         .nest("/pay", payments::router())
         .fallback(not_implemented)
@@ -142,7 +144,7 @@ mod tests {
         let before = sim.requests_served();
         let identity =
             http.get(sim.base_url().join("id/.well-known/openid-configuration").expect("a valid sim path")).send().await.expect("reach the sim");
-        assert_eq!(identity.status(), reqwest::StatusCode::NOT_FOUND, "identity is not implemented yet");
+        assert_eq!(identity.status(), reqwest::StatusCode::OK, "identity serves its discovery document");
         let payments = http.get(sim.base_url().join("pay/v1/prices").expect("a valid sim path")).send().await.expect("reach the sim");
         assert_eq!(payments.status(), reqwest::StatusCode::UNAUTHORIZED, "the price list needs the account's credential");
         let models = http.get(sim.base_url().join("models/v1/models").expect("a valid sim path")).send().await.expect("reach the sim");

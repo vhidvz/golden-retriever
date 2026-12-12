@@ -76,6 +76,12 @@ pub enum ControlCommand {
     SignWebhooksWith {
         secret: String,
     },
+    /// Set the identity tokens' lifetimes in seconds, for the tokens issued afterwards. A
+    /// scenario uses a short access token to exercise one refresh and retry (SC-51).
+    SetTokenLifetimes {
+        access_secs: i64,
+        refresh_secs: i64,
+    },
 }
 
 /// A typed client for `POST /sim/control`.
@@ -181,6 +187,12 @@ impl Control {
     pub async fn sign_webhooks_with(&self, secret: &str) -> Result<(), ControlError> {
         self.send(ControlCommand::SignWebhooksWith { secret: secret.to_owned() }).await
     }
+
+    /// Sets the identity access and refresh token lifetimes, in seconds, for tokens issued
+    /// afterwards.
+    pub async fn set_token_lifetimes(&self, access_secs: i64, refresh_secs: i64) -> Result<(), ControlError> {
+        self.send(ControlCommand::SetTokenLifetimes { access_secs, refresh_secs }).await
+    }
 }
 
 /// The client the sim's own calls use. The sim listens on loopback by construction, so neither
@@ -209,6 +221,12 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
         ControlCommand::DisputeWon { session_id } => return control_status(run_control(&state, ProcessorAction::DisputeWon(session_id)).await),
         ControlCommand::Reconcile => reconcile(&state).await,
         ControlCommand::SignWebhooksWith { secret } => sign_webhooks_with(&state, secret),
+        ControlCommand::SetTokenLifetimes { access_secs, refresh_secs } => {
+            if access_secs < 0 || refresh_secs < 0 {
+                return StatusCode::BAD_REQUEST;
+            }
+            state.set_token_lifetimes(access_secs, refresh_secs);
+        }
     }
     StatusCode::NO_CONTENT
 }
