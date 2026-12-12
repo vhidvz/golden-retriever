@@ -13,6 +13,8 @@ use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::payments::{reconcile, run_control, sign_webhooks_with};
+use crate::processor::ProcessorAction;
 use crate::state::{Fault, SimState};
 
 /// One command sent to the sim's control endpoint.
@@ -26,6 +28,54 @@ pub enum ControlCommand {
     /// Fail the next chat answer after its reservation and before its first frame, so the
     /// hold is released and nothing is charged (the design's step 12 pre-stream failure).
     FailNextAnswer,
+    /// The person pays on the hosted checkout page (an immediate method).
+    Pay {
+        session_id: String,
+    },
+    /// The first card is declined; the checkout stays open.
+    Decline {
+        session_id: String,
+    },
+    /// The person pays with a delayed method; the checkout completes unpaid.
+    PayAsync {
+        session_id: String,
+    },
+    /// The delayed payment settles.
+    AsyncSucceed {
+        session_id: String,
+    },
+    /// The delayed payment fails.
+    AsyncFail {
+        session_id: String,
+    },
+    /// The checkout lapses unpaid.
+    Expire {
+        session_id: String,
+    },
+    /// A refund of an amount in cents, partial or full.
+    Refund {
+        session_id: String,
+        amount_cents: i64,
+    },
+    /// The processor reports a dispute on the payment.
+    Dispute {
+        session_id: String,
+    },
+    /// The dispute's funds are withdrawn.
+    DisputeLost {
+        session_id: String,
+    },
+    /// The dispute is won and the withdrawal reinstated.
+    DisputeWon {
+        session_id: String,
+    },
+    /// Run the server's reconciliation: deliver held webhooks, settle open usages and
+    /// fulfil paid sessions the webhooks missed.
+    Reconcile,
+    /// Choose the secret the processor signs its webhooks with, to exercise a rotation.
+    SignWebhooksWith {
+        secret: String,
+    },
 }
 
 /// A typed client for `POST /sim/control`.
@@ -71,6 +121,66 @@ impl Control {
     pub async fn fail_next_answer(&self) -> Result<(), ControlError> {
         self.send(ControlCommand::FailNextAnswer).await
     }
+
+    /// The person pays on the hosted page; the signed event is delivered before this returns.
+    pub async fn pay(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::Pay { session_id: session_id.to_owned() }).await
+    }
+
+    /// The first card is declined; the checkout stays open for another attempt.
+    pub async fn decline(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::Decline { session_id: session_id.to_owned() }).await
+    }
+
+    /// The person pays with a delayed method; the checkout completes unpaid.
+    pub async fn pay_async(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::PayAsync { session_id: session_id.to_owned() }).await
+    }
+
+    /// The delayed payment settles.
+    pub async fn async_succeed(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::AsyncSucceed { session_id: session_id.to_owned() }).await
+    }
+
+    /// The delayed payment fails.
+    pub async fn async_fail(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::AsyncFail { session_id: session_id.to_owned() }).await
+    }
+
+    /// The checkout lapses unpaid.
+    pub async fn expire(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::Expire { session_id: session_id.to_owned() }).await
+    }
+
+    /// Refunds an amount in cents, partial or full.
+    pub async fn refund(&self, session_id: &str, amount_cents: i64) -> Result<(), ControlError> {
+        self.send(ControlCommand::Refund { session_id: session_id.to_owned(), amount_cents }).await
+    }
+
+    /// The processor reports a dispute; opening changes nothing financially.
+    pub async fn dispute(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::Dispute { session_id: session_id.to_owned() }).await
+    }
+
+    /// The dispute is lost; its funds are withdrawn.
+    pub async fn dispute_lost(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::DisputeLost { session_id: session_id.to_owned() }).await
+    }
+
+    /// The dispute is won; the withdrawal is reinstated.
+    pub async fn dispute_won(&self, session_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::DisputeWon { session_id: session_id.to_owned() }).await
+    }
+
+    /// Runs the server's reconciliation.
+    pub async fn reconcile(&self) -> Result<(), ControlError> {
+        self.send(ControlCommand::Reconcile).await
+    }
+
+    /// Chooses the secret the processor signs its webhooks with (a rotation).
+    pub async fn sign_webhooks_with(&self, secret: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::SignWebhooksWith { secret: secret.to_owned() }).await
+    }
 }
 
 /// The client the sim's own calls use. The sim listens on loopback by construction, so neither
@@ -85,6 +195,27 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
         ControlCommand::Fault { fault } => state.add_fault(fault),
         ControlCommand::ClearFaults => state.clear_faults(),
         ControlCommand::FailNextAnswer => state.fail_next_answer(),
+        ControlCommand::Pay { session_id } => return control_status(run_control(&state, ProcessorAction::Pay(session_id)).await),
+        ControlCommand::Decline { session_id } => return control_status(run_control(&state, ProcessorAction::Decline(session_id)).await),
+        ControlCommand::PayAsync { session_id } => return control_status(run_control(&state, ProcessorAction::PayAsync(session_id)).await),
+        ControlCommand::AsyncSucceed { session_id } => return control_status(run_control(&state, ProcessorAction::AsyncSucceed(session_id)).await),
+        ControlCommand::AsyncFail { session_id } => return control_status(run_control(&state, ProcessorAction::AsyncFail(session_id)).await),
+        ControlCommand::Expire { session_id } => return control_status(run_control(&state, ProcessorAction::Expire(session_id)).await),
+        ControlCommand::Refund { session_id, amount_cents } => {
+            return control_status(run_control(&state, ProcessorAction::Refund { session_id, amount_cents }).await);
+        }
+        ControlCommand::Dispute { session_id } => return control_status(run_control(&state, ProcessorAction::Dispute(session_id)).await),
+        ControlCommand::DisputeLost { session_id } => return control_status(run_control(&state, ProcessorAction::DisputeLost(session_id)).await),
+        ControlCommand::DisputeWon { session_id } => return control_status(run_control(&state, ProcessorAction::DisputeWon(session_id)).await),
+        ControlCommand::Reconcile => reconcile(&state).await,
+        ControlCommand::SignWebhooksWith { secret } => sign_webhooks_with(&state, secret),
     }
     StatusCode::NO_CONTENT
+}
+
+fn control_status(result: Result<(), StatusCode>) -> StatusCode {
+    match result {
+        Ok(()) => StatusCode::NO_CONTENT,
+        Err(status) => status,
+    }
 }

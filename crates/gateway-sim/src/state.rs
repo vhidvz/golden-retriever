@@ -7,9 +7,12 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::ledger::{Ledger, Violation};
 use crate::models::{ModelBook, SettleError};
+use crate::payments::PaymentsBook;
+use crate::processor::{ProcessorBook, WebhookFaults};
 
 /// A model route. The names are the server design's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -92,6 +95,19 @@ pub struct ServerSettings {
     /// Daily and monthly spend caps in upstream... customer micro-dollars. `None` is no cap.
     pub daily_spend_cap_micro: Option<i64>,
     pub monthly_spend_cap_micro: Option<i64>,
+    /// The processor's percentage fee in basis points and its fixed fee in cents: the sim's
+    /// test values, not a vendor's live table. The real fee comes from the balance
+    /// transaction (server design, section 9.3).
+    pub processor_fee_bp: u16,
+    pub processor_fee_fixed_cents: i64,
+    /// The webhook signing secrets the gateway accepts. Two values while a secret rotates;
+    /// the events carry an HMAC-SHA256 under the processor's signing secret.
+    pub webhook_secrets: Vec<String>,
+    /// How long a checkout session can be paid. The control endpoint's `expire` action ends
+    /// one early; the sim does not sweep expired sessions on its own.
+    pub checkout_session_ttl_secs: i64,
+    /// The product identifier a free-amount top-up is sold as.
+    pub top_up_product: String,
 }
 
 impl Default for ServerSettings {
@@ -111,6 +127,11 @@ impl Default for ServerSettings {
             max_concurrent_per_buddy: 32,
             daily_spend_cap_micro: None,
             monthly_spend_cap_micro: None,
+            processor_fee_bp: 300,
+            processor_fee_fixed_cents: 30,
+            webhook_secrets: vec!["sim_test_webhook_secret".to_owned()],
+            checkout_session_ttl_secs: 24 * 60 * 60,
+            top_up_product: "prod_credit_top_up".to_owned(),
         }
     }
 }
@@ -194,8 +215,12 @@ pub(crate) struct StoredFault {
 /// The state every route and the control endpoint share.
 pub(crate) struct SimState {
     config: SimConfig,
+    /// The sim's own loopback root, so the processor can deliver its webhooks over HTTP.
+    base_url: Url,
     ledger: Mutex<Ledger>,
     models: Mutex<ModelBook>,
+    payments: Mutex<PaymentsBook>,
+    processor: Mutex<ProcessorBook>,
     tokens: Mutex<HashMap<String, SimAccount>>,
     faults: Mutex<Vec<StoredFault>>,
     /// The control command for the pre-stream failure (step 12): the next chat reserves,
@@ -205,11 +230,15 @@ pub(crate) struct SimState {
 }
 
 impl SimState {
-    pub(crate) fn new(config: SimConfig) -> SimState {
+    pub(crate) fn new(config: SimConfig, base_url: Url) -> SimState {
+        let processor = ProcessorBook::new(&config.settings);
         SimState {
             config,
+            base_url,
             ledger: Mutex::new(Ledger::new()),
             models: Mutex::new(ModelBook::default()),
+            payments: Mutex::new(PaymentsBook::default()),
+            processor: Mutex::new(processor),
             tokens: Mutex::new(HashMap::new()),
             faults: Mutex::new(Vec::new()),
             fail_next_answer: std::sync::atomic::AtomicBool::new(false),
@@ -222,14 +251,32 @@ impl SimState {
         &self.config
     }
 
-    /// The lock order is ledger, then model book, then faults. No function takes them in any
-    /// other order, so a route never deadlocks against another.
+    /// The lock order is ledger, model book, payment book, processor book, then faults. No
+    /// function takes them in any other order, so a route never deadlocks against another.
     pub(crate) fn ledger(&self) -> MutexGuard<'_, Ledger> {
         self.ledger.lock().expect("the sim ledger is not poisoned")
     }
 
     pub(crate) fn models(&self) -> MutexGuard<'_, ModelBook> {
         self.models.lock().expect("the sim model book is not poisoned")
+    }
+
+    pub(crate) fn payments(&self) -> MutexGuard<'_, PaymentsBook> {
+        self.payments.lock().expect("the sim payment book is not poisoned")
+    }
+
+    pub(crate) fn processor(&self) -> MutexGuard<'_, ProcessorBook> {
+        self.processor.lock().expect("the sim processor book is not poisoned")
+    }
+
+    /// The sim's own webhook endpoint, which the processor delivers its signed events to.
+    pub(crate) fn webhook_url(&self) -> Url {
+        self.base_url.join("pay/webhooks").expect("the sim's webhook url is valid")
+    }
+
+    /// The hosted checkout page a session's `url` points at.
+    pub(crate) fn checkout_url(&self, session_id: &str) -> String {
+        self.base_url.join(&format!("pay/checkout/{session_id}")).expect("the sim's checkout url is valid").to_string()
     }
 
     /// Registers a bearer token for an account. The identity route (T3.5) calls this when it
@@ -262,6 +309,12 @@ impl SimState {
             Fault::Status { path, .. } => {
                 faults.retain(|stored| !matches!(&stored.fault, Fault::Status { path: held, .. } if held == path));
             }
+            // The payment delivery faults are settings, not one-shot events: a second value
+            // replaces the first.
+            Fault::DuplicateWebhooks(_) => faults.retain(|stored| !matches!(stored.fault, Fault::DuplicateWebhooks(_))),
+            Fault::ReorderWebhooks => faults.retain(|stored| !matches!(stored.fault, Fault::ReorderWebhooks)),
+            Fault::DelayWebhooks(_) => faults.retain(|stored| !matches!(stored.fault, Fault::DelayWebhooks(_))),
+            Fault::DropWebhooks => faults.retain(|stored| !matches!(stored.fault, Fault::DropWebhooks)),
             _ => {}
         }
         faults.push(StoredFault { fault, added: Instant::now() });
@@ -371,12 +424,32 @@ impl SimState {
         })
     }
 
+    /// The payment-only faults the processor's delivery gives effect to, read as one value.
+    /// The last value of each kind wins; the faults are settings while they stay injected.
+    pub(crate) fn webhook_faults(&self) -> WebhookFaults {
+        let faults = self.faults.lock().expect("the sim faults are not poisoned");
+        let mut out = WebhookFaults::default();
+        for stored in faults.iter() {
+            match &stored.fault {
+                Fault::DuplicateWebhooks(count) => out.duplicate = *count,
+                Fault::ReorderWebhooks => out.reorder = true,
+                Fault::DelayWebhooks(delay) => out.delay = Some(*delay),
+                Fault::DropWebhooks => out.drop = true,
+                _ => {}
+            }
+        }
+        out
+    }
+
     pub(crate) fn check_invariants(&self) -> Vec<Violation> {
         let now = self.now_unix();
         let ledger = self.ledger();
         let models = self.models();
+        let payments = self.payments();
+        let processor = self.processor();
         let mut violations = ledger.check_invariants();
         violations.extend(models.check_invariants(&ledger, &self.config.settings, now));
+        violations.extend(payments.check_invariants(&ledger, &models, &processor, now));
         violations
     }
 }

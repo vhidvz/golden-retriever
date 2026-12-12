@@ -12,6 +12,8 @@
 mod control;
 mod ledger;
 mod models;
+mod payments;
+mod processor;
 mod state;
 mod upstream;
 
@@ -46,12 +48,12 @@ impl Sim {
     pub async fn start(config: SimConfig) -> Sim {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the sim to a free loopback port");
         let address = listener.local_addr().expect("read the sim's loopback address");
-        let state = Arc::new(SimState::new(config));
+        let base_url = Url::parse(&format!("http://{address}")).expect("the sim's base url is valid");
+        let state = Arc::new(SimState::new(config, base_url.clone()));
         let router = router(Arc::clone(&state));
         let server = tokio::spawn(async move {
             axum::serve(listener, router).await.expect("serve the sim");
         });
-        let base_url = Url::parse(&format!("http://{address}")).expect("the sim's base url is valid");
         let endpoint = Url::parse(&format!("http://{address}/sim/control")).expect("the sim's control url is valid");
         Sim { base_url, control: Control::new(endpoint), state, server }
     }
@@ -98,7 +100,7 @@ fn router(state: Arc<SimState>) -> Router {
         // land; the model gateway serves its routes.
         .nest("/id", Router::<Arc<SimState>>::new())
         .nest("/models/v1", models::router())
-        .nest("/pay", Router::<Arc<SimState>>::new())
+        .nest("/pay", payments::router())
         .fallback(not_implemented)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), count_request))
         .with_state(state)
@@ -138,10 +140,11 @@ mod tests {
         let sim = Sim::start(SimConfig::default()).await;
         let http = control::loopback_client();
         let before = sim.requests_served();
-        for path in ["id/.well-known/openid-configuration", "pay/v1/prices"] {
-            let response = http.get(sim.base_url().join(path).expect("a valid sim path")).send().await.expect("reach the sim");
-            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path} is not implemented yet");
-        }
+        let identity =
+            http.get(sim.base_url().join("id/.well-known/openid-configuration").expect("a valid sim path")).send().await.expect("reach the sim");
+        assert_eq!(identity.status(), reqwest::StatusCode::NOT_FOUND, "identity is not implemented yet");
+        let payments = http.get(sim.base_url().join("pay/v1/prices").expect("a valid sim path")).send().await.expect("reach the sim");
+        assert_eq!(payments.status(), reqwest::StatusCode::UNAUTHORIZED, "the price list needs the account's credential");
         let models = http.get(sim.base_url().join("models/v1/models").expect("a valid sim path")).send().await.expect("reach the sim");
         assert_eq!(models.status(), reqwest::StatusCode::OK, "the model list is served and may be read anonymously");
         assert_eq!(sim.requests_served(), before + 3, "every request is counted, not only the control endpoint");

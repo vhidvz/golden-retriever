@@ -26,6 +26,7 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::ledger::{CauseType, EntryKind, JournalEntry, JournalLine, Ledger, LedgerError, Posting, Violation, WalletTransaction};
+use crate::payments::PaymentsBook;
 use crate::state::{Fault, Route, ServerSettings, SimAccount, SimModel, SimState};
 use crate::upstream::{self, ChatFaults, GenerationRecord, UpstreamRequest};
 
@@ -163,12 +164,16 @@ pub(crate) struct UsageCostComponent {
 }
 
 /// A pass period, following the design's `pass_period` row: a continuous covering of time.
+/// `purchase_id` names the purchase that created it, and a reversal records what it removed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PassPeriod {
     pub id: String,
     pub account_id: String,
+    pub purchase_id: Option<String>,
     pub starts_at: i64,
     pub ends_at: i64,
+    /// Seconds a refund or a dispute withdrawal removed from the period's end.
+    pub reversed_seconds: i64,
 }
 
 /// One allowance window of a continuous pass chain.
@@ -295,9 +300,19 @@ impl ModelBook {
 
     /// Adds a pass period. A period that starts no later than the chain's end extends the
     /// chain; one that starts after a gap starts a new chain, and the allowance window
-    /// starts over with it. The fulfilment route (T3.4) and the tests add periods.
+    /// starts over with it. The tests add periods without a purchase.
     #[allow(dead_code)]
     pub(crate) fn add_pass_period(&mut self, account_id: &str, starts_at: i64, ends_at: i64) {
+        self.add_period(account_id, starts_at, ends_at, None);
+    }
+
+    /// Adds the pass period a purchase bought (the payment fulfilment). The period names its
+    /// purchase so one purchase can be shown to have exactly one period (SRV-4).
+    pub(crate) fn add_pass_purchase(&mut self, account_id: &str, starts_at: i64, ends_at: i64, purchase_id: &str) {
+        self.add_period(account_id, starts_at, ends_at, Some(purchase_id));
+    }
+
+    fn add_period(&mut self, account_id: &str, starts_at: i64, ends_at: i64, purchase_id: Option<&str>) {
         let state = self.passes.entry(account_id.to_owned()).or_insert_with(|| PassState {
             chain_start: starts_at,
             chain_end: ends_at,
@@ -313,7 +328,76 @@ impl ModelBook {
             state.chain_start = starts_at;
             state.chain_end = ends_at;
         }
-        state.periods.push(PassPeriod { id: Uuid::new_v4().to_string(), account_id: account_id.to_owned(), starts_at, ends_at });
+        state.periods.push(PassPeriod {
+            id: Uuid::new_v4().to_string(),
+            account_id: account_id.to_owned(),
+            purchase_id: purchase_id.map(str::to_owned),
+            starts_at,
+            ends_at,
+            reversed_seconds: 0,
+        });
+    }
+
+    /// The account's current pass chain end, if it ever had a pass.
+    pub(crate) fn chain_end(&self, account_id: &str) -> Option<i64> {
+        self.passes.get(account_id).map(|state| state.chain_end)
+    }
+
+    /// The pass period one purchase bought, if any.
+    pub(crate) fn pass_period_for_purchase<'a>(&'a self, purchase_id: &'a str) -> Option<&'a PassPeriod> {
+        self.passes.values().flat_map(|state| state.periods.iter()).find(|period| period.purchase_id.as_deref() == Some(purchase_id))
+    }
+
+    /// Shortens the pass a reversal took back. `reversed_cents` of the purchase's
+    /// `total_cents` removes the equivalent share of the purchased seconds; a full reversal
+    /// ends the pass now (the design's rule). Returns whether the period was found.
+    pub(crate) fn reverse_pass(&mut self, purchase_id: &str, reversed_cents: i64, total_cents: i64, full: bool, now: i64) -> bool {
+        for state in self.passes.values_mut() {
+            if let Some(period) = state.periods.iter_mut().find(|period| period.purchase_id.as_deref() == Some(purchase_id)) {
+                let remaining = period.ends_at.saturating_sub(period.starts_at);
+                let purchased = remaining.saturating_add(period.reversed_seconds);
+                let mut remove = if full {
+                    remaining
+                } else if total_cents > 0 {
+                    i64::try_from(i128::from(purchased) * i128::from(reversed_cents) / i128::from(total_cents)).unwrap_or(0)
+                } else {
+                    0
+                };
+                remove = remove.clamp(0, remaining);
+                let mut end = period.ends_at.saturating_sub(remove);
+                if full {
+                    end = end.min(now);
+                }
+                let end = end.max(period.starts_at);
+                let removed = period.ends_at.saturating_sub(end);
+                period.ends_at = end;
+                period.reversed_seconds = period.reversed_seconds.saturating_add(removed);
+                state.chain_end = state.periods.iter().map(|held| held.ends_at).max().unwrap_or(state.chain_end);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Restores what a won dispute reinstated, by a new movement, never by editing history.
+    pub(crate) fn restore_pass(&mut self, purchase_id: &str, restored_cents: i64, total_cents: i64) -> bool {
+        for state in self.passes.values_mut() {
+            if let Some(period) = state.periods.iter_mut().find(|period| period.purchase_id.as_deref() == Some(purchase_id)) {
+                let purchased = period.ends_at.saturating_sub(period.starts_at).saturating_add(period.reversed_seconds);
+                let restore = if total_cents > 0 {
+                    i64::try_from(i128::from(purchased) * i128::from(restored_cents) / i128::from(total_cents)).unwrap_or(0)
+                } else {
+                    0
+                };
+                let restore = restore.clamp(0, period.reversed_seconds);
+                let maximum = period.starts_at.saturating_add(purchased);
+                period.ends_at = period.ends_at.saturating_add(restore).min(maximum);
+                period.reversed_seconds = period.reversed_seconds.saturating_sub(restore);
+                state.chain_end = state.chain_end.max(period.ends_at);
+                return true;
+            }
+        }
+        false
     }
 
     /// Settles one usage event from its generation record. Called by a completed stream (the
@@ -936,7 +1020,7 @@ fn price_micro(cost_micro: i64, margin_bp: u16) -> i64 {
 
 // --- The route handlers -------------------------------------------------------------------
 
-fn path_matches(pattern: &str, path: &str) -> bool {
+pub(crate) fn path_matches(pattern: &str, path: &str) -> bool {
     let pattern = pattern.trim_start_matches('/');
     if pattern.is_empty() {
         return false;
@@ -945,18 +1029,18 @@ fn path_matches(pattern: &str, path: &str) -> bool {
     path == pattern || path.ends_with(&format!("/{pattern}"))
 }
 
-fn status_fault(state: &SimState, path: &str) -> Option<(u16, Option<u64>)> {
+pub(crate) fn status_fault(state: &SimState, path: &str) -> Option<(u16, Option<u64>)> {
     state.fault_since().iter().rev().find_map(|(fault, _)| match fault {
         Fault::Status { path: fault_path, code, retry_after } if path_matches(fault_path, path) => Some((*code, *retry_after)),
         _ => None,
     })
 }
 
-fn consume_lost_response(state: &SimState, path: &str) -> bool {
+pub(crate) fn consume_lost_response(state: &SimState, path: &str) -> bool {
     !state.take_faults_where(|fault| matches!(fault, Fault::LoseNextResponse { path: fault_path } if path_matches(fault_path, path))).is_empty()
 }
 
-fn status_response(code: u16, retry_after: Option<u64>) -> Response {
+pub(crate) fn status_response(code: u16, retry_after: Option<u64>) -> Response {
     let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
     let mut response = status.into_response();
     if let Some(seconds) = retry_after
@@ -970,7 +1054,7 @@ fn status_response(code: u16, retry_after: Option<u64>) -> Response {
 /// A response lost in transit: the headers arrive and the body aborts. A local test server
 /// cannot close the connection before its headers from a handler, and the contract's failure
 /// is the same for the client either way: the answer never completes and nothing was metered.
-fn lost_body() -> Response {
+pub(crate) fn lost_body() -> Response {
     let stream = futures_util::stream::once(async {
         Err::<Bytes, std::io::Error>(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "the sim lost this response"))
     });
@@ -1009,7 +1093,7 @@ fn too_many(retry_after: u64) -> Response {
     response
 }
 
-fn authenticate(state: &SimState, headers: &HeaderMap) -> Option<SimAccount> {
+pub(crate) fn authenticate(state: &SimState, headers: &HeaderMap) -> Option<SimAccount> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = value.strip_prefix("Bearer ")?.trim();
     if token.is_empty() {
@@ -1690,7 +1774,8 @@ async fn activity(State(state): State<Arc<SimState>>, headers: HeaderMap, Query(
     let limit = query.limit.unwrap_or(50).clamp(1, 100);
     let ledger = state.ledger();
     let models = state.models();
-    Json(activity_page(&ledger, &models, &account.account_id, limit, query.cursor.as_deref())).into_response()
+    let payments = state.payments();
+    Json(activity_page(&ledger, &models, &payments, &account.account_id, limit, query.cursor.as_deref())).into_response()
 }
 
 struct ActivityRow {
@@ -1703,64 +1788,77 @@ struct ActivityRow {
 }
 
 /// The person's ledger as the contract's activity list: newest first, one `usage_day` total
-/// per route per UTC day, cursor-paged on `(at, id)`.
-fn activity_page(ledger: &Ledger, models: &ModelBook, account_id: &str, limit: usize, cursor: Option<&str>) -> Value {
-    let Some(wallet) = ledger.wallet_for(account_id) else {
-        return json!({"data": []});
-    };
+/// per route per UTC day, cursor-paged on `(at, id)`. A pass purchase has no wallet entry (the
+/// pass is not credit), so its row comes from the payment book and reads as the charge it was.
+fn activity_page(ledger: &Ledger, models: &ModelBook, payments: &PaymentsBook, account_id: &str, limit: usize, cursor: Option<&str>) -> Value {
     let mut usage_days: BTreeMap<(String, i64), (i64, i64, String)> = BTreeMap::new();
     let mut rows = Vec::new();
-    for entry in ledger.entries_for(&wallet.id) {
-        match entry.kind {
-            EntryKind::Usage => {
-                let route = models.usage_by_generation(&entry.cause_id, account_id).map(|usage| usage.route.as_str().to_owned()).unwrap_or_default();
-                let day = entry.at.div_euclid(86_400) * 86_400;
-                let id = if route.is_empty() { format!("usage-day-{day}") } else { format!("usage-day-{route}-{day}") };
-                let slot = usage_days.entry((route, day)).or_insert((0, entry.at, id));
-                slot.0 = slot.0.saturating_add(entry.amount_micro);
-                slot.1 = slot.1.max(entry.at);
+    if let Some(wallet) = ledger.wallet_for(account_id) {
+        for entry in ledger.entries_for(&wallet.id) {
+            match entry.kind {
+                EntryKind::Usage => {
+                    let route =
+                        models.usage_by_generation(&entry.cause_id, account_id).map(|usage| usage.route.as_str().to_owned()).unwrap_or_default();
+                    let day = entry.at.div_euclid(86_400) * 86_400;
+                    let id = if route.is_empty() { format!("usage-day-{day}") } else { format!("usage-day-{route}-{day}") };
+                    let slot = usage_days.entry((route, day)).or_insert((0, entry.at, id));
+                    slot.0 = slot.0.saturating_add(entry.amount_micro);
+                    slot.1 = slot.1.max(entry.at);
+                }
+                EntryKind::TopUp => rows.push(ActivityRow {
+                    id: entry.id.clone(),
+                    at: entry.at,
+                    kind: "top_up",
+                    amount_micro: entry.amount_micro,
+                    route: None,
+                    cause: Some(entry.cause_id.clone()),
+                }),
+                EntryKind::Refund => rows.push(ActivityRow {
+                    id: entry.id.clone(),
+                    at: entry.at,
+                    kind: "refund",
+                    amount_micro: entry.amount_micro,
+                    route: None,
+                    cause: Some(entry.cause_id.clone()),
+                }),
+                EntryKind::DisputeWithdrawn => rows.push(ActivityRow {
+                    id: entry.id.clone(),
+                    at: entry.at,
+                    kind: "dispute_withdrawn",
+                    amount_micro: entry.amount_micro,
+                    route: None,
+                    cause: Some(entry.cause_id.clone()),
+                }),
+                EntryKind::DisputeReinstated => rows.push(ActivityRow {
+                    id: entry.id.clone(),
+                    at: entry.at,
+                    kind: "dispute_reinstated",
+                    amount_micro: entry.amount_micro,
+                    route: None,
+                    cause: Some(entry.cause_id.clone()),
+                }),
+                EntryKind::Adjustment | EntryKind::Expiry => rows.push(ActivityRow {
+                    id: entry.id.clone(),
+                    at: entry.at,
+                    kind: "adjustment",
+                    amount_micro: entry.amount_micro,
+                    route: None,
+                    cause: Some(entry.cause_id.clone()),
+                }),
             }
-            EntryKind::TopUp => rows.push(ActivityRow {
-                id: entry.id.clone(),
-                at: entry.at,
-                kind: "top_up",
-                amount_micro: entry.amount_micro,
-                route: None,
-                cause: Some(entry.cause_id.clone()),
-            }),
-            EntryKind::Refund => rows.push(ActivityRow {
-                id: entry.id.clone(),
-                at: entry.at,
-                kind: "refund",
-                amount_micro: entry.amount_micro,
-                route: None,
-                cause: Some(entry.cause_id.clone()),
-            }),
-            EntryKind::DisputeWithdrawn => rows.push(ActivityRow {
-                id: entry.id.clone(),
-                at: entry.at,
-                kind: "dispute_withdrawn",
-                amount_micro: entry.amount_micro,
-                route: None,
-                cause: Some(entry.cause_id.clone()),
-            }),
-            EntryKind::DisputeReinstated => rows.push(ActivityRow {
-                id: entry.id.clone(),
-                at: entry.at,
-                kind: "dispute_reinstated",
-                amount_micro: entry.amount_micro,
-                route: None,
-                cause: Some(entry.cause_id.clone()),
-            }),
-            EntryKind::Adjustment | EntryKind::Expiry => rows.push(ActivityRow {
-                id: entry.id.clone(),
-                at: entry.at,
-                kind: "adjustment",
-                amount_micro: entry.amount_micro,
-                route: None,
-                cause: Some(entry.cause_id.clone()),
-            }),
         }
+    }
+    // A pass purchase is a charge on the pass, not a movement of the credit, so it has no
+    // wallet entry; its row comes from the fulfilled purchase.
+    for purchase in payments.pass_purchases(account_id) {
+        rows.push(ActivityRow {
+            id: format!("pass-{}", purchase.id),
+            at: purchase.fulfilled_at.unwrap_or(purchase.created_at),
+            kind: "pass_purchase",
+            amount_micro: purchase.amount_cents.saturating_mul(-10_000),
+            route: Some(Route::TimePass.as_str().to_owned()),
+            cause: Some(purchase.id.clone()),
+        });
     }
     for ((route, _), (amount, at, id)) in usage_days {
         rows.push(ActivityRow {
