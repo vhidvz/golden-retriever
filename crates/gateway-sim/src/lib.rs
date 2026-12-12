@@ -1,0 +1,137 @@
+//! A test-only, in-process simulator of the shared server's gateways.
+//!
+//! The sim is the mock the scenario suite runs against (D-020): it speaks the model and
+//! payment gateway contracts and the identity service, keeps its own wallet ledger, and
+//! injects faults through `POST /sim/control`. It never ships, holds no real secret and
+//! shares no code with the real services.
+//!
+//! The route implementations are added on top of this core. It mounts their prefixes
+//! (`/id`, `/models/v1`, `/pay`), serves the control endpoint, and owns the state, the
+//! ledger and the invariant checker.
+
+mod control;
+mod ledger;
+mod state;
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::middleware::{self, Next};
+use axum::response::Response;
+use axum::routing::post;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use url::Url;
+
+pub use control::{Control, ControlCommand, ControlError};
+pub use ledger::{CauseType, EntryKind, Ledger, LedgerError, Posting, Violation, Wallet, WalletStatus, WalletTransaction};
+pub use state::{Fault, Route, ServerSettings, SimConfig, SimModel, SimPlan};
+
+use crate::state::SimState;
+
+/// A running sim. Dropping it stops the server.
+pub struct Sim {
+    base_url: Url,
+    control: Control,
+    state: Arc<SimState>,
+    server: JoinHandle<()>,
+}
+
+impl Sim {
+    /// Starts the sim on a free loopback port.
+    pub async fn start(config: SimConfig) -> Sim {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind the sim to a free loopback port");
+        let address = listener.local_addr().expect("read the sim's loopback address");
+        let state = Arc::new(SimState::new(config));
+        let router = router(Arc::clone(&state));
+        let server = tokio::spawn(async move {
+            axum::serve(listener, router).await.expect("serve the sim");
+        });
+        let base_url = Url::parse(&format!("http://{address}")).expect("the sim's base url is valid");
+        let endpoint = Url::parse(&format!("http://{address}/sim/control")).expect("the sim's control url is valid");
+        Sim { base_url, control: Control::new(endpoint), state, server }
+    }
+
+    /// The sim's root. Identity is nested at `/id`, models at `/models/v1`, payments at `/pay`.
+    pub fn base_url(&self) -> Url {
+        self.base_url.clone()
+    }
+
+    pub fn control(&self) -> Control {
+        self.control.clone()
+    }
+
+    /// The number of HTTP requests the sim has answered, control requests included.
+    pub fn requests_served(&self) -> u64 {
+        self.state.requests_served()
+    }
+
+    /// Every invariant the sim can check. A scenario asserts this is empty (SRV-1 to SRV-10;
+    /// the checks grow with the entities each route task adds).
+    pub fn check_invariants(&self) -> Vec<Violation> {
+        self.state.check_invariants()
+    }
+}
+
+impl Drop for Sim {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+fn router(state: Arc<SimState>) -> Router {
+    Router::new()
+        .route("/sim/control", post(control::handle))
+        // The route prefixes are mounted here so the implementations nest their routers
+        // instead of changing this one. Until then every path beneath is a 404.
+        .nest("/id", Router::<Arc<SimState>>::new())
+        .nest("/models/v1", Router::<Arc<SimState>>::new())
+        .nest("/pay", Router::<Arc<SimState>>::new())
+        .fallback(not_implemented)
+        .layer(middleware::from_fn_with_state(Arc::clone(&state), count_request))
+        .with_state(state)
+}
+
+async fn count_request(State(state): State<Arc<SimState>>, request: Request, next: Next) -> Response {
+    state.request_served();
+    next.run(request).await
+}
+
+async fn not_implemented() -> StatusCode {
+    StatusCode::NOT_FOUND
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn the_control_endpoint_stores_faults_and_counts_requests() {
+        let sim = Sim::start(SimConfig::default()).await;
+        assert_eq!(sim.base_url().path(), "/");
+        let before = sim.requests_served();
+
+        sim.control().set_fault(Fault::ClockOffset(60)).await.expect("set the clock fault");
+        assert_eq!(sim.requests_served(), before + 1, "the control request is counted");
+        assert_eq!(sim.state.faults(), vec![Fault::ClockOffset(60)], "the fault is stored");
+
+        sim.control().clear_faults().await.expect("clear the faults");
+        assert!(sim.state.faults().is_empty(), "clearing removes every fault");
+        assert_eq!(sim.requests_served(), before + 2);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_route_prefixes_are_mounted_and_answer_404_until_their_tasks_land() {
+        let sim = Sim::start(SimConfig::default()).await;
+        let before = sim.requests_served();
+        for path in ["id/.well-known/openid-configuration", "models/v1/models", "pay/v1/prices"] {
+            let response = reqwest::get(sim.base_url().join(path).expect("a valid sim path")).await.expect("reach the sim");
+            assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path} is not implemented yet");
+        }
+        assert_eq!(sim.requests_served(), before + 3, "every request is counted, not only the control endpoint");
+        assert!(sim.check_invariants().is_empty());
+    }
+}
