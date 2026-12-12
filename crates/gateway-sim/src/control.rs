@@ -19,8 +19,13 @@ use crate::state::{Fault, SimState};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "command", rename_all = "snake_case")]
 pub enum ControlCommand {
-    Fault { fault: Fault },
+    Fault {
+        fault: Fault,
+    },
     ClearFaults,
+    /// Fail the next chat answer after its reservation and before its first frame, so the
+    /// hold is released and nothing is charged (the design's step 12 pre-stream failure).
+    FailNextAnswer,
 }
 
 /// A typed client for `POST /sim/control`.
@@ -61,6 +66,11 @@ impl Control {
     pub async fn clear_faults(&self) -> Result<(), ControlError> {
         self.send(ControlCommand::ClearFaults).await
     }
+
+    /// Arms the next answer's pre-stream upstream failure.
+    pub async fn fail_next_answer(&self) -> Result<(), ControlError> {
+        self.send(ControlCommand::FailNextAnswer).await
+    }
 }
 
 /// The client the sim's own calls use. The sim listens on loopback by construction, so neither
@@ -74,6 +84,7 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
     match command {
         ControlCommand::Fault { fault } => state.add_fault(fault),
         ControlCommand::ClearFaults => state.clear_faults(),
+        ControlCommand::FailNextAnswer => state.fail_next_answer(),
     }
     StatusCode::NO_CONTENT
 }

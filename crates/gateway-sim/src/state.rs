@@ -9,7 +9,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::ledger::{Ledger, Violation};
-use crate::models::ModelBook;
+use crate::models::{ModelBook, SettleError};
 
 /// A model route. The names are the server design's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -198,6 +198,9 @@ pub(crate) struct SimState {
     models: Mutex<ModelBook>,
     tokens: Mutex<HashMap<String, SimAccount>>,
     faults: Mutex<Vec<StoredFault>>,
+    /// The control command for the pre-stream failure (step 12): the next chat reserves,
+    /// then the upstream fails before its first frame, and the hold is released.
+    fail_next_answer: std::sync::atomic::AtomicBool,
     requests: AtomicU64,
 }
 
@@ -209,6 +212,7 @@ impl SimState {
             models: Mutex::new(ModelBook::default()),
             tokens: Mutex::new(HashMap::new()),
             faults: Mutex::new(Vec::new()),
+            fail_next_answer: std::sync::atomic::AtomicBool::new(false),
             requests: AtomicU64::new(0),
         }
     }
@@ -315,13 +319,32 @@ impl SimState {
             .unwrap_or(0)
     }
 
+    /// Arms the pre-stream failure: the next chat request reserves, then the upstream fails
+    /// before its first frame, so the hold is released and nothing is charged (step 12).
+    pub(crate) fn fail_next_answer(&self) {
+        self.fail_next_answer.store(true, Ordering::SeqCst);
+    }
+
+    /// Takes the one-shot pre-stream failure, if it was armed.
+    pub(crate) fn take_fail_next_answer(&self) -> bool {
+        self.fail_next_answer.swap(false, Ordering::SeqCst)
+    }
+
     /// Settles one usage event from its generation record. This is the worker's pass after a
-    /// disconnect, a cut stream or an error; a completed stream settles the same way.
-    pub(crate) fn settle_usage(&self, usage_id: &str, now: i64, source: crate::models::CostSource) {
+    /// disconnect, a cut stream or an error; a completed stream settles the same way. A failed
+    /// money write is returned so the caller leaves the usage open.
+    pub(crate) fn settle_usage(&self, usage_id: &str, now: i64, source: crate::models::CostSource) -> Result<(), SettleError> {
         let margin_bp = self.config.settings.price_margin_bp;
+        let currency = self.config.settings.currency.clone();
         let mut ledger = self.ledger();
         let mut models = self.models();
-        models.settle_usage(&mut ledger, usage_id, now, source, margin_bp);
+        models.settle_usage(&mut ledger, usage_id, now, source, margin_bp, &currency)
+    }
+
+    /// Releases a reservation whose upstream failed before the first frame. The usage is
+    /// marked failed; nothing is charged and no settlement or journal entry is created.
+    pub(crate) fn release_usage(&self, usage_id: &str, now: i64) {
+        self.models().release_usage(usage_id, now);
     }
 
     /// The reconciliation worker's pass: every open usage whose generation record can be read
@@ -332,9 +355,10 @@ impl SimState {
         let now = self.now_unix();
         let blocked = self.generation_lookup_blocked();
         let margin_bp = self.config.settings.price_margin_bp;
+        let currency = self.config.settings.currency.clone();
         let mut ledger = self.ledger();
         let mut models = self.models();
-        models.reconcile_open_usage(&mut ledger, now, blocked, margin_bp);
+        models.reconcile_open_usage(&mut ledger, now, blocked, margin_bp, &currency);
     }
 
     /// Whether `GenerationNotFoundFor` covers this moment: the upstream's generation record

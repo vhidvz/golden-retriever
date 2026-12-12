@@ -28,7 +28,7 @@ use tokio::task::JoinHandle;
 use url::Url;
 
 pub use control::{Control, ControlCommand, ControlError};
-pub use ledger::{CauseType, EntryKind, Ledger, LedgerError, Posting, Violation, Wallet, WalletStatus, WalletTransaction};
+pub use ledger::{CauseType, EntryKind, JournalEntry, JournalLine, Ledger, LedgerError, Posting, Violation, Wallet, WalletStatus, WalletTransaction};
 pub use state::{Fault, Route, ServerSettings, SimConfig, SimModel, SimPlan};
 
 use crate::state::SimState;

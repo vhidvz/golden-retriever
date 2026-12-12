@@ -78,6 +78,34 @@ pub struct WalletTransaction {
     pub note: Option<String>,
 }
 
+/// One line of a double-entry journal entry, following the design's `journal_line` row: exactly
+/// one side is non-zero, and the entry's debits equal its credits (SRV-11).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalLine {
+    pub id: String,
+    pub entry_id: String,
+    /// The journal account's code, such as `wallet_liability`, `revenue` or `ai_cost`.
+    pub account: String,
+    pub debit_micro: i64,
+    pub credit_micro: i64,
+    pub memo: String,
+}
+
+/// One append-only double-entry journal entry, following the design's `journal_entry` row.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JournalEntry {
+    pub id: String,
+    pub at: i64,
+    pub kind: String,
+    pub source_type: String,
+    pub source_id: String,
+    pub currency: String,
+    pub description: String,
+    pub correlation_id: String,
+    pub reversed_by_id: Option<String>,
+    pub lines: Vec<JournalLine>,
+}
+
 /// A transaction to append. The ledger assigns the id and the timestamp is the server's.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Posting {
@@ -140,6 +168,8 @@ pub enum LedgerError {
     IdempotencyConflict { key: String },
     #[error("cause {cause_id} was already recorded once for this kind")]
     DuplicateCause { cause_id: String },
+    #[error("journal entry {entry_id} does not balance or has a malformed line")]
+    UnbalancedJournal { entry_id: String },
 }
 
 /// One broken invariant, named by its SRV id.
@@ -168,6 +198,8 @@ pub struct Ledger {
     entries: Vec<WalletTransaction>,
     /// A derived cache; the sum of the entries is the authority (SRV-1).
     balances: HashMap<String, i64>,
+    /// The double-entry book: append-only entries, each balanced (SRV-11).
+    journal: Vec<JournalEntry>,
 }
 
 impl Ledger {
@@ -252,6 +284,30 @@ impl Ledger {
         self.entries.iter().find(|e| e.id == id)
     }
 
+    /// Appends a journal entry. A repeated `(source_type, source_id, kind)` returns the stored
+    /// entry, so a retried settlement never posts the same financial event twice (SRV-19). An
+    /// entry whose debits and credits differ, or whose line carries both sides, is refused.
+    pub fn post_journal(&mut self, entry: JournalEntry) -> Result<JournalEntry, LedgerError> {
+        if let Some(existing) =
+            self.journal.iter().find(|held| held.source_type == entry.source_type && held.source_id == entry.source_id && held.kind == entry.kind)
+        {
+            return Ok(existing.clone());
+        }
+        if !journal_balances(&entry) {
+            return Err(LedgerError::UnbalancedJournal { entry_id: entry.id });
+        }
+        self.journal.push(entry.clone());
+        Ok(entry)
+    }
+
+    pub fn journal_entries(&self) -> &[JournalEntry] {
+        &self.journal
+    }
+
+    pub fn journal_entry(&self, id: &str) -> Option<&JournalEntry> {
+        self.journal.iter().find(|entry| entry.id == id)
+    }
+
     /// The wallet's balance: the sum of its transactions, never the cache (SRV-1).
     pub fn balance(&self, wallet_id: &str) -> i64 {
         self.entries.iter().filter(|e| e.wallet_id == wallet_id).map(|e| e.amount_micro).sum()
@@ -262,7 +318,7 @@ impl Ledger {
     }
 
     /// Checks the invariants this ledger can see: SRV-1, SRV-2, SRV-3, the wallet side of
-    /// SRV-4 and SRV-10. Later tasks add the checks that need their own entities.
+    /// SRV-4, SRV-10 and SRV-11. Later tasks add the checks that need their own entities.
     pub fn check_invariants(&self) -> Vec<Violation> {
         let mut violations = Vec::new();
 
@@ -313,6 +369,33 @@ impl Ledger {
             }
         }
 
+        // SRV-11: every journal entry balances, and every line carries exactly one side.
+        let mut journal_ids = HashSet::new();
+        let mut line_ids = HashSet::new();
+        for entry in &self.journal {
+            if !journal_ids.insert(entry.id.as_str()) {
+                violations.push(Violation::new("SRV-2", format!("journal entry id {} appears twice", entry.id)));
+            }
+            if entry.source_id.trim().is_empty() {
+                violations.push(Violation::new("SRV-10", format!("journal entry {} names no source", entry.id)));
+            }
+            let mut debits = 0i64;
+            let mut credits = 0i64;
+            for line in &entry.lines {
+                if !line_ids.insert(line.id.as_str()) {
+                    violations.push(Violation::new("SRV-2", format!("journal line id {} appears twice", line.id)));
+                }
+                if line.debit_micro < 0 || line.credit_micro < 0 || (line.debit_micro == 0) == (line.credit_micro == 0) {
+                    violations.push(Violation::new("SRV-11", format!("journal line {} carries two sides or none", line.id)));
+                }
+                debits = debits.saturating_add(line.debit_micro);
+                credits = credits.saturating_add(line.credit_micro);
+            }
+            if debits != credits {
+                violations.push(Violation::new("SRV-11", format!("journal entry {} debits {debits} but credits {credits}", entry.id)));
+            }
+        }
+
         violations
     }
 
@@ -340,6 +423,29 @@ impl Ledger {
     fn push_bypassing_dedupe(&mut self, posting: Posting) -> WalletTransaction {
         self.append(posting)
     }
+
+    /// Appends a journal entry without the balance check, so a test can prove SRV-11 reports
+    /// an entry that bypassed it.
+    #[cfg(test)]
+    fn push_journal_bypassing_validation(&mut self, entry: JournalEntry) {
+        self.journal.push(entry);
+    }
+}
+
+/// Whether an entry is a well-formed double-entry record: every line carries exactly one
+/// side, and the debits equal the credits.
+fn journal_balances(entry: &JournalEntry) -> bool {
+    let mut debits = 0i64;
+    let mut credits = 0i64;
+    for line in &entry.lines {
+        let one_side = line.debit_micro >= 0 && line.credit_micro >= 0 && ((line.debit_micro == 0) != (line.credit_micro == 0));
+        if !one_side {
+            return false;
+        }
+        debits = debits.saturating_add(line.debit_micro);
+        credits = credits.saturating_add(line.credit_micro);
+    }
+    debits == credits
 }
 
 fn same_request(existing: &WalletTransaction, posting: &Posting) -> bool {
@@ -399,5 +505,66 @@ mod tests {
 
         let violations = ledger.check_invariants();
         assert!(violations.iter().any(|violation| violation.invariant == "SRV-3"), "the duplicate generation charge is reported: {violations:?}");
+    }
+
+    fn journal_entry(id: &str, source_id: &str, lines: Vec<(&str, i64, i64)>) -> JournalEntry {
+        JournalEntry {
+            id: id.to_owned(),
+            at: 1,
+            kind: "usage_settlement".to_owned(),
+            source_type: "usage_event".to_owned(),
+            source_id: source_id.to_owned(),
+            currency: "usd".to_owned(),
+            description: "a test settlement".to_owned(),
+            correlation_id: "gen-1".to_owned(),
+            reversed_by_id: None,
+            lines: lines
+                .into_iter()
+                .enumerate()
+                .map(|(index, (account, debit_micro, credit_micro))| JournalLine {
+                    id: format!("{id}-line-{index}"),
+                    entry_id: id.to_owned(),
+                    account: account.to_owned(),
+                    debit_micro,
+                    credit_micro,
+                    memo: "test".to_owned(),
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn a_balanced_journal_entry_is_posted_once() {
+        let mut ledger = Ledger::new();
+        let entry =
+            journal_entry("journal-1", "usage-1", vec![("wallet_liability", 6, 0), ("revenue", 0, 6), ("ai_cost", 4, 0), ("supplier_credit", 0, 4)]);
+        let posted = ledger.post_journal(entry.clone()).expect("a balanced entry");
+        assert_eq!(posted.id, "journal-1");
+        assert_eq!(ledger.journal_entries().len(), 1);
+
+        let mut replay = entry.clone();
+        replay.id = "journal-2".to_owned();
+        let replayed = ledger.post_journal(replay).expect("a replay by source is idempotent");
+        assert_eq!(replayed.id, "journal-1", "the first entry is returned, never a second");
+        assert_eq!(ledger.journal_entries().len(), 1);
+        assert!(ledger.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn an_unbalanced_journal_entry_is_refused() {
+        let mut ledger = Ledger::new();
+        let entry = journal_entry("journal-1", "usage-1", vec![("ai_cost", 4, 0), ("revenue", 0, 3)]);
+        assert!(matches!(ledger.post_journal(entry), Err(LedgerError::UnbalancedJournal { .. })));
+        assert!(ledger.journal_entries().is_empty());
+    }
+
+    #[test]
+    fn invariant_checks_catch_an_unbalanced_journal_entry() {
+        let mut ledger = Ledger::new();
+        let entry = journal_entry("journal-1", "usage-1", vec![("ai_cost", 4, 0), ("revenue", 0, 3)]);
+        ledger.push_journal_bypassing_validation(entry);
+
+        let violations = ledger.check_invariants();
+        assert!(violations.iter().any(|violation| violation.invariant == "SRV-11"), "the unbalanced entry is reported: {violations:?}");
     }
 }

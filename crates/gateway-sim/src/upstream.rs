@@ -45,6 +45,18 @@ pub(crate) struct ChatFaults {
     pub fragment_tool_calls: Option<u8>,
 }
 
+/// One cost component of the provider's answer, following the design's `usage_cost_component`.
+/// The provider reports `input` and `output`; a component it does not report is absent, never
+/// zero (the design's rule).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GenerationCostComponent {
+    pub component: &'static str,
+    pub units: u64,
+    /// Integer micro-dollars per million units (the model's per-million-token rate).
+    pub unit_price_micro: i64,
+    pub amount_micro: i64,
+}
+
 /// The provider's record of one answer: the evidence reconciliation settles from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GenerationRecord {
@@ -54,6 +66,7 @@ pub(crate) struct GenerationRecord {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub upstream_cost_micro: i64,
+    pub components: Vec<GenerationCostComponent>,
     pub finish_reason: String,
     pub cancelled: bool,
     pub at: i64,
@@ -77,9 +90,27 @@ pub(crate) fn estimate_upstream_cost(request_bytes: u64, completion_cap: u64, mo
         .saturating_add(token_micro(completion_cap, model.completion_rate_micro_per_mtok))
 }
 
-/// The provider's actual cost for the tokens it reports.
-pub(crate) fn actual_upstream_cost(prompt_tokens: u64, completion_tokens: u64, model: &SimModel) -> i64 {
-    token_micro(prompt_tokens, model.prompt_rate_micro_per_mtok).saturating_add(token_micro(completion_tokens, model.completion_rate_micro_per_mtok))
+/// The cost split into the components the provider reports. Their sum is the upstream cost.
+pub(crate) fn cost_components(prompt_tokens: u64, completion_tokens: u64, model: &SimModel) -> Vec<GenerationCostComponent> {
+    vec![
+        GenerationCostComponent {
+            component: "input",
+            units: prompt_tokens,
+            unit_price_micro: model.prompt_rate_micro_per_mtok,
+            amount_micro: token_micro(prompt_tokens, model.prompt_rate_micro_per_mtok),
+        },
+        GenerationCostComponent {
+            component: "output",
+            units: completion_tokens,
+            unit_price_micro: model.completion_rate_micro_per_mtok,
+            amount_micro: token_micro(completion_tokens, model.completion_rate_micro_per_mtok),
+        },
+    ]
+}
+
+/// The provider's actual cost for the tokens it reports: the sum of its cost components.
+fn cost_total(components: &[GenerationCostComponent]) -> i64 {
+    components.iter().map(|component| component.amount_micro).sum()
 }
 
 /// Builds the answer the gateway relays. The provider bills the whole answer it generated;
@@ -92,28 +123,35 @@ pub(crate) fn answer(request: UpstreamRequest<'_>, faults: &ChatFaults, now: i64
     let mut frames = Vec::new();
     let finish_reason = if request.wants_tool_call && !request.tool_names.is_empty() {
         let names: Vec<&String> = request.tool_names.iter().take(4).collect();
-        let fragments = usize::from(faults.fragment_tool_calls.unwrap_or(1).max(1));
-        let pieces = split_arguments("{}", fragments);
-        for (round, piece) in pieces.iter().enumerate() {
-            let mut calls = Vec::new();
-            for (index, name) in names.iter().enumerate() {
-                let mut function = serde_json::Map::new();
-                function.insert("arguments".to_owned(), Value::String(piece.clone()));
-                if round == 0 {
-                    function.insert("name".to_owned(), Value::String((*name).clone()));
+        // The completion cap bounds the emitted frames: a fragmented tool call must never
+        // bill more completion tokens than the reservation's priced maximum covers.
+        let cap = usize::try_from(request.completion_cap).unwrap_or(usize::MAX);
+        let fragments = usize::from(faults.fragment_tool_calls.unwrap_or(1).max(1)).min(cap);
+        if fragments == 0 {
+            "length".to_owned()
+        } else {
+            let pieces = split_arguments("{}", fragments);
+            for (round, piece) in pieces.iter().enumerate() {
+                let mut calls = Vec::new();
+                for (index, name) in names.iter().enumerate() {
+                    let mut function = serde_json::Map::new();
+                    function.insert("arguments".to_owned(), Value::String(piece.clone()));
+                    if round == 0 {
+                        function.insert("name".to_owned(), Value::String((*name).clone()));
+                    }
+                    let mut call = serde_json::Map::new();
+                    call.insert("index".to_owned(), json!(index));
+                    if round == 0 {
+                        call.insert("id".to_owned(), json!(format!("call_{generation_id}_{index}")));
+                        call.insert("type".to_owned(), json!("function"));
+                    }
+                    call.insert("function".to_owned(), Value::Object(function));
+                    calls.push(Value::Object(call));
                 }
-                let mut call = serde_json::Map::new();
-                call.insert("index".to_owned(), json!(index));
-                if round == 0 {
-                    call.insert("id".to_owned(), json!(format!("call_{generation_id}_{index}")));
-                    call.insert("type".to_owned(), json!("function"));
-                }
-                call.insert("function".to_owned(), Value::Object(function));
-                calls.push(Value::Object(call));
+                frames.push(chunk(&generation_id, &served_model, json!({"tool_calls": calls}), Value::Null));
             }
-            frames.push(chunk(&generation_id, &served_model, json!({"tool_calls": calls}), Value::Null));
+            "tool_calls".to_owned()
         }
-        "tool_calls".to_owned()
     } else {
         let cap = usize::try_from(request.completion_cap.min(ANSWER_TOKENS.len() as u64)).unwrap_or(0);
         for token in ANSWER_TOKENS.iter().take(cap) {
@@ -123,7 +161,8 @@ pub(crate) fn answer(request: UpstreamRequest<'_>, faults: &ChatFaults, now: i64
     };
     let completion_tokens = frames.len() as u64;
 
-    let upstream_cost_micro = actual_upstream_cost(prompt_tokens, completion_tokens, request.model);
+    let components = cost_components(prompt_tokens, completion_tokens, request.model);
+    let upstream_cost_micro = cost_total(&components);
     let generation = GenerationRecord {
         id: generation_id,
         requested_model: request.model.public_id.clone(),
@@ -131,6 +170,7 @@ pub(crate) fn answer(request: UpstreamRequest<'_>, faults: &ChatFaults, now: i64
         prompt_tokens,
         completion_tokens,
         upstream_cost_micro,
+        components,
         finish_reason,
         cancelled: false,
         at: now,

@@ -25,7 +25,7 @@ use serde_json::{Value, json};
 use tokio::sync::mpsc;
 use uuid::Uuid;
 
-use crate::ledger::{CauseType, EntryKind, Ledger, Posting, Violation, WalletTransaction};
+use crate::ledger::{CauseType, EntryKind, JournalEntry, JournalLine, Ledger, LedgerError, Posting, Violation, WalletTransaction};
 use crate::state::{Fault, Route, ServerSettings, SimAccount, SimModel, SimState};
 use crate::upstream::{self, ChatFaults, GenerationRecord, UpstreamRequest};
 
@@ -144,6 +144,22 @@ pub(crate) struct Settlement {
     pub charged_micro: i64,
     pub released_micro: i64,
     pub settled_at: Option<i64>,
+    /// The double-entry journal entry posted with this settlement (step 11).
+    pub journal_entry_id: Option<String>,
+}
+
+/// One cost component of an answer, following the design's `usage_cost_component` row. The
+/// provider reports input and output; a component it does not report is absent, never zero.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct UsageCostComponent {
+    pub id: String,
+    pub usage_event_id: String,
+    pub component: String,
+    pub units: u64,
+    /// Integer micro-dollars per million units (the model's per-million-token rate).
+    pub unit_price_micro: i64,
+    pub amount_micro: i64,
+    pub currency: String,
 }
 
 /// A pass period, following the design's `pass_period` row: a continuous covering of time.
@@ -213,19 +229,34 @@ struct PassState {
     windows: Vec<AllowanceWindow>,
 }
 
-/// Everything the model gateway meters: reservations, usages, settlements, generations,
-/// pass chains and the request log.
+/// Everything the model gateway meters: reservations, usages, settlements, cost components,
+/// generations, pass chains and the request log.
 #[derive(Debug, Default)]
 pub(crate) struct ModelBook {
     passes: HashMap<String, PassState>,
     reservations: Vec<Reservation>,
     usages: Vec<UsageEvent>,
     settlements: Vec<Settlement>,
+    cost_components: Vec<UsageCostComponent>,
     generations: HashMap<String, GenerationRecord>,
     requests: Vec<ModelRequest>,
     recent_chats: HashMap<String, Vec<i64>>,
     concurrent_accounts: HashMap<String, u32>,
     concurrent_buddies: HashMap<String, u32>,
+}
+
+/// Why a settlement could not complete. The usage stays open so reconciliation can retry; a
+/// failed money write must never be reported as a settled charge.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum SettleError {
+    #[error("usage {0} is not open")]
+    NotOpen(String),
+    #[error("usage {0} has no generation record")]
+    MissingGeneration(String),
+    #[error("usage {0} has no wallet to charge")]
+    MissingWallet(String),
+    #[error("the money write failed: {0}")]
+    Ledger(#[from] LedgerError),
 }
 
 impl ModelBook {
@@ -247,6 +278,11 @@ impl ModelBook {
     #[cfg(test)]
     pub(crate) fn requests(&self) -> &[ModelRequest] {
         &self.requests
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cost_components(&self) -> &[UsageCostComponent] {
+        &self.cost_components
     }
 
     /// Every allowance window ever created, oldest first.
@@ -281,34 +317,66 @@ impl ModelBook {
     }
 
     /// Settles one usage event from its generation record. Called by a completed stream (the
-    /// reported cost) and by the reconciliation worker (the record's cost).
-    pub(crate) fn settle_usage(&mut self, ledger: &mut Ledger, usage_id: &str, now: i64, source: CostSource, margin_bp: u16) {
-        let Some(index) = self.usages.iter().position(|usage| usage.id == usage_id) else { return };
+    /// reported cost) and by the reconciliation worker (the record's cost). The journal entry
+    /// and the wallet charge are written before the usage is marked settled, so a failed money
+    /// write leaves the usage open for the next run (step 10 and step 11, SRV-11).
+    pub(crate) fn settle_usage(
+        &mut self,
+        ledger: &mut Ledger,
+        usage_id: &str,
+        now: i64,
+        source: CostSource,
+        margin_bp: u16,
+        currency: &str,
+    ) -> Result<(), SettleError> {
+        let Some(index) = self.usages.iter().position(|usage| usage.id == usage_id) else {
+            return Err(SettleError::NotOpen(usage_id.to_owned()));
+        };
         if self.usages[index].state != UsageState::Open {
-            return;
+            return Err(SettleError::NotOpen(usage_id.to_owned()));
         }
         let usage = self.usages[index].clone();
-        let Some(generation) = self.generations.get(&usage.generation_id).cloned() else { return };
-
+        let Some(generation) = self.generations.get(&usage.generation_id).cloned() else {
+            return Err(SettleError::MissingGeneration(usage.generation_id.clone()));
+        };
         let charged_micro = match usage.route {
             Route::Metered => price_micro(generation.upstream_cost_micro, margin_bp),
             Route::TimePass => 0,
         };
 
-        if usage.route == Route::Metered
-            && charged_micro > 0
-            && let Some(wallet_id) = self
+        // Resolve and verify the wallet before any write, so a missing wallet cannot leave a
+        // journal entry behind for a charge that cannot be posted.
+        let wallet_id = if usage.route == Route::Metered && charged_micro > 0 {
+            let wallet_id = self
                 .reservations
                 .iter()
                 .find(|reservation| reservation.id == usage.reservation_id)
                 .and_then(|reservation| reservation.wallet_id.clone())
-        {
+                .ok_or_else(|| SettleError::MissingWallet(usage_id.to_owned()))?;
+            if ledger.wallet(&wallet_id).is_none() {
+                return Err(SettleError::MissingWallet(usage_id.to_owned()));
+            }
+            Some(wallet_id)
+        } else {
+            None
+        };
+
+        // Step 11: one journal entry per settlement. It balances by construction: the wallet
+        // liability against revenue, and the AI cost against the supplier credit. A pass
+        // answer has no per-answer revenue, so its upstream cost is charged against deferred
+        // pass revenue.
+        let journal = self.build_journal(&usage, &generation, charged_micro, currency, now).map(|entry| ledger.post_journal(entry)).transpose()?;
+
+        if let Some(wallet_id) = wallet_id {
             // One usage wallet transaction per generation (SRV-3): the idempotency key and
             // the cause both name the generation, so a replay returns the first entry.
-            let posting = Posting::new(wallet_id, now, -charged_micro, EntryKind::Usage, CauseType::Generation, generation.id.clone())
+            let mut posting = Posting::new(wallet_id, now, -charged_micro, EntryKind::Usage, CauseType::Generation, generation.id.clone())
                 .with_idempotency_key(format!("usage:{}", generation.id))
                 .with_note(format!("metered answer {}", generation.id));
-            let _ = ledger.post(posting);
+            if let Some(journal) = &journal {
+                posting = posting.with_journal_entry(&journal.id);
+            }
+            ledger.post(posting)?;
         }
 
         if usage.route == Route::TimePass
@@ -343,6 +411,7 @@ impl ModelBook {
             settlement.charged_micro = charged_micro;
             settlement.released_micro = released_micro;
             settlement.settled_at = Some(now);
+            settlement.journal_entry_id = journal.as_ref().map(|entry| entry.id.clone());
         }
         if let Some(reservation) = self.reservations.iter_mut().find(|reservation| reservation.id == reservation_id)
             && reservation.state == ReservationState::Held
@@ -350,17 +419,69 @@ impl ModelBook {
             reservation.state = ReservationState::Settled;
             reservation.ended_at = Some(now);
         }
+        Ok(())
+    }
+
+    /// The journal entry for one settlement. Debit and credit totals are equal by
+    /// construction; the ledger refuses an entry that is not (SRV-11).
+    fn build_journal(&self, usage: &UsageEvent, generation: &GenerationRecord, charged_micro: i64, currency: &str, now: i64) -> Option<JournalEntry> {
+        let entry_id = Uuid::new_v4().to_string();
+        let mut lines = Vec::new();
+        let mut push = |account: &str, debit_micro: i64, credit_micro: i64, memo: String| {
+            if debit_micro > 0 || credit_micro > 0 {
+                lines.push(JournalLine {
+                    id: Uuid::new_v4().to_string(),
+                    entry_id: entry_id.clone(),
+                    account: account.to_owned(),
+                    debit_micro,
+                    credit_micro,
+                    memo,
+                });
+            }
+        };
+        match usage.route {
+            Route::Metered => {
+                push("wallet_liability", charged_micro, 0, format!("charge for {}", generation.id));
+                push("revenue", 0, charged_micro, format!("revenue for {}", generation.id));
+                push("ai_cost", generation.upstream_cost_micro, 0, format!("upstream cost for {}", generation.id));
+                push("supplier_credit", 0, generation.upstream_cost_micro, format!("supplier credit consumed for {}", generation.id));
+            }
+            Route::TimePass => {
+                push("ai_cost", generation.upstream_cost_micro, 0, format!("upstream cost for {}", generation.id));
+                push("deferred_pass_revenue", 0, generation.upstream_cost_micro, format!("pass allowance used for {}", generation.id));
+            }
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        Some(JournalEntry {
+            id: entry_id,
+            at: now,
+            kind: "usage_settlement".to_owned(),
+            source_type: "usage_event".to_owned(),
+            source_id: usage.id.clone(),
+            currency: currency.to_owned(),
+            description: format!("settlement of {}", usage.id),
+            correlation_id: generation.id.clone(),
+            reversed_by_id: None,
+            lines,
+        })
     }
 
     /// Settles every open usage from its generation record, like the server's worker. A
-    /// blocked generation lookup leaves its usage open for the next run.
-    pub(crate) fn reconcile_open_usage(&mut self, ledger: &mut Ledger, now: i64, blocked: bool, margin_bp: u16) {
+    /// blocked generation lookup or a failed money write leaves its usage open for the next
+    /// run.
+    pub(crate) fn reconcile_open_usage(&mut self, ledger: &mut Ledger, now: i64, blocked: bool, margin_bp: u16, currency: &str) {
         if blocked {
             return;
         }
         let open: Vec<String> = self.usages.iter().filter(|usage| usage.state == UsageState::Open).map(|usage| usage.id.clone()).collect();
         for usage_id in open {
-            self.settle_usage(ledger, &usage_id, now, CostSource::Reconciled, margin_bp);
+            if self.settle_usage(ledger, &usage_id, now, CostSource::Reconciled, margin_bp, currency).is_err() {
+                // The money write did not complete; the usage stays open and the next run
+                // retries it. It is never reported as settled without its charge.
+                continue;
+            }
         }
     }
 
@@ -443,9 +564,40 @@ impl ModelBook {
                         if settlement.charged_micro != usage.charged_micro {
                             violations.push(Violation::new("SRV-3", format!("usage {} and its settlement disagree on the charge", usage.id)));
                         }
+                        // Step 11: a settlement with a financial amount names a journal entry
+                        // that balances and traces back to this usage (SRV-11).
+                        let needs_journal = usage.charged_micro > 0 || usage.upstream_cost_micro > 0;
+                        match (&settlement.journal_entry_id, needs_journal) {
+                            (Some(entry_id), true) => {
+                                if ledger.journal_entry(entry_id).is_none_or(|entry| entry.source_id != usage.id) {
+                                    violations.push(Violation::new(
+                                        "SRV-11",
+                                        format!("usage {} names a missing or foreign journal entry {entry_id}", usage.id),
+                                    ));
+                                }
+                            }
+                            (Some(entry_id), false) => violations.push(Violation::new(
+                                "SRV-11",
+                                format!("usage {} settled without a financial amount but names journal entry {entry_id}", usage.id),
+                            )),
+                            (None, true) => {
+                                violations.push(Violation::new("SRV-11", format!("usage {} settled without a journal entry", usage.id)));
+                            }
+                            (None, false) => {}
+                        }
                     }
                     _ => violations.push(Violation::new("SRV-5", format!("usage {} has {} settlements, expected one", usage.id, settlements.len()))),
                 }
+            }
+
+            // Step 10: the cost components the provider reported sum to the upstream cost.
+            let component_total: i64 =
+                self.cost_components.iter().filter(|component| component.usage_event_id == usage.id).map(|component| component.amount_micro).sum();
+            if component_total != usage.upstream_cost_micro {
+                violations.push(Violation::new(
+                    "SRV-3",
+                    format!("usage {} reports {component_total} micro in components but {} upstream", usage.id, usage.upstream_cost_micro),
+                ));
             }
         }
 
@@ -555,7 +707,11 @@ impl ModelBook {
         self.requests.push(request);
     }
 
-    fn attach_generation(&mut self, usage_id: &str, generation: GenerationRecord) {
+    fn attach_generation(&mut self, usage_id: &str, generation: GenerationRecord, currency: &str) {
+        let already_attached = self.usages.iter().find(|usage| usage.id == usage_id).is_some_and(|usage| !usage.generation_id.is_empty());
+        if already_attached {
+            return;
+        }
         if let Some(usage) = self.usages.iter_mut().find(|usage| usage.id == usage_id) {
             usage.generation_id = generation.id.clone();
             usage.served_model = Some(generation.served_model.clone());
@@ -563,7 +719,39 @@ impl ModelBook {
             usage.completion_tokens = generation.completion_tokens;
             usage.upstream_cost_micro = generation.upstream_cost_micro;
         }
+        for component in &generation.components {
+            self.cost_components.push(UsageCostComponent {
+                id: Uuid::new_v4().to_string(),
+                usage_event_id: usage_id.to_owned(),
+                component: component.component.to_owned(),
+                units: component.units,
+                unit_price_micro: component.unit_price_micro,
+                amount_micro: component.amount_micro,
+                currency: currency.to_owned(),
+            });
+        }
         self.generations.insert(generation.id.clone(), generation);
+    }
+
+    /// Releases a reservation whose upstream failed before the first frame, and marks the
+    /// usage failed. Nothing was served, so nothing is charged: no settlement, no journal and
+    /// no wallet entry are created.
+    pub(crate) fn release_usage(&mut self, usage_id: &str, now: i64) {
+        let Some(usage) = self.usages.iter_mut().find(|usage| usage.id == usage_id) else { return };
+        if usage.state != UsageState::Open {
+            return;
+        }
+        usage.state = UsageState::Failed;
+        let account_id = usage.account_id.clone();
+        let buddy_id = usage.buddy_id.clone();
+        let reservation_id = usage.reservation_id.clone();
+        if let Some(reservation) = self.reservations.iter_mut().find(|reservation| reservation.id == reservation_id)
+            && reservation.state == ReservationState::Held
+        {
+            reservation.state = ReservationState::Released;
+            reservation.ended_at = Some(now);
+        }
+        self.leave_stream(&account_id, &buddy_id);
     }
 
     fn usage_by_generation(&self, generation_id: &str, account_id: &str) -> Option<&UsageEvent> {
@@ -1057,21 +1245,6 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
 
     let settings = &state.config().settings;
 
-    // Step 4: the limits.
-    {
-        let mut models = state.models();
-        if let Some(retry_after) = models.check_limits(&account, settings, at) {
-            models.record_request(ModelRequest {
-                id: request_id,
-                account_id: Some(account.account_id),
-                model: request.model,
-                at,
-                outcome: RequestOutcome::Refused { status: 429 },
-            });
-            return too_many(retry_after);
-        }
-    }
-
     // Step 5: the output cap.
     let completion_cap = request.max_tokens.unwrap_or(model.max_output_tokens).min(model.max_output_tokens);
 
@@ -1083,13 +1256,28 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
     };
 
     // Step 8: reserve atomically. The ledger lock is taken before the model book so a
-    // balance check and the hold it authorises see the same state; see SimState.
+    // balance check and the hold it authorises see the same state; see SimState. The limits,
+    // the reservation and the concurrency slot are one critical section: a check followed by
+    // an increment under separate locks can admit one request too many.
     let reservation_id = Uuid::new_v4().to_string();
     let usage_id = Uuid::new_v4().to_string();
     {
         let mut ledger = state.ledger();
         let mut models = state.models();
         models.expire_stale_reservations(at);
+
+        // Step 4: the limits.
+        if let Some(retry_after) = models.check_limits(&account, settings, at) {
+            models.record_request(ModelRequest {
+                id: request_id,
+                account_id: Some(account.account_id),
+                model: request.model,
+                at,
+                outcome: RequestOutcome::Refused { status: 429 },
+            });
+            return too_many(retry_after);
+        }
+
         let mut pass_period_id: Option<String> = None;
         let mut allowance_window_id: Option<String> = None;
 
@@ -1223,15 +1411,7 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
             cost_source: None,
             request_id: request_id.clone(),
         });
-        models.push_settlement(Settlement {
-            id: Uuid::new_v4().to_string(),
-            usage_event_id: usage_id.clone(),
-            reservation_id: reservation_id.clone(),
-            state: SettlementState::Pending,
-            charged_micro: 0,
-            released_micro: 0,
-            settled_at: None,
-        });
+        models.enter_stream(&account);
         models.record_request(ModelRequest {
             id: request_id,
             account_id: Some(account.account_id.clone()),
@@ -1239,6 +1419,14 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
             at,
             outcome: RequestOutcome::Forwarded { usage_event_id: usage_id.clone() },
         });
+    }
+
+    // Step 12, the pre-stream failure: the upstream failed after the hold and before the
+    // first frame. Release the hold and charge nothing; no usage frame, settlement or
+    // journal entry is created.
+    if state.take_fail_next_answer() {
+        state.release_usage(&usage_id, at);
+        return error_response(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the upstream is unavailable", None);
     }
 
     // Step 9: forward to the upstream and relay its stream.
@@ -1268,8 +1456,17 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         let omit_header = faults.omit_generation_header;
         {
             let mut models = state.models();
-            models.attach_generation(&usage_id, generation.clone());
-            models.enter_stream(&account);
+            models.attach_generation(&usage_id, generation.clone(), &settings.currency);
+            models.push_settlement(Settlement {
+                id: Uuid::new_v4().to_string(),
+                usage_event_id: usage_id.clone(),
+                reservation_id: reservation_id.clone(),
+                state: SettlementState::Pending,
+                charged_micro: 0,
+                released_micro: 0,
+                settled_at: None,
+                journal_entry_id: None,
+            });
         }
         (generation, frames, silence, cut_after, error_after, omit_header, usage_frame)
     };
@@ -1354,7 +1551,10 @@ async fn stream_answer(state: Arc<SimState>, job: StreamJob, tx: ChunkSender) {
         return;
     }
 
-    state.settle_usage(&job.usage_id, state.now_unix(), CostSource::Reported);
+    if state.settle_usage(&job.usage_id, state.now_unix(), CostSource::Reported).is_err() {
+        // The money write did not complete; the usage stays open and reconciliation retries
+        // it. A failed charge is never reported as settled.
+    }
     leave(&state);
 }
 
@@ -1827,6 +2027,19 @@ mod tests {
             let window = models.windows().into_iter().find(|window| window.account_id == ACCOUNT).expect("the allowance window");
             assert_eq!(window.used_micro, 4, "the allowance drew the upstream cost");
         }
+        {
+            let ledger = sim.state().ledger();
+            let entries = ledger.journal_entries();
+            assert_eq!(entries.len(), 1, "a pass answer posts one journal entry");
+            let debit: i64 = entries[0].lines.iter().map(|line| line.debit_micro).sum();
+            let credit: i64 = entries[0].lines.iter().map(|line| line.credit_micro).sum();
+            assert_eq!(debit, credit, "SRV-11: the pass entry balances");
+            assert_eq!(debit, 4, "the journal records the upstream cost");
+            assert!(
+                entries[0].lines.iter().any(|line| line.account == "deferred_pass_revenue" && line.credit_micro == 4),
+                "the pass cost is charged against deferred pass revenue"
+            );
+        }
         assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000, "the credit was not touched");
 
         let (status, pass) = get_json(&sim, Some(TOKEN), "models/v1/access/time-pass").await;
@@ -1849,5 +2062,197 @@ mod tests {
         }
         assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 6, "the metered answer drew on the credit");
         assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_settlement_posts_a_balanced_journal_entry() {
+        let sim = start().await;
+        let wallet_id = top_up(&sim, 1_000_000);
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let _ = response.text().await.expect("read the stream");
+
+        let journal_id = {
+            let ledger = sim.state().ledger();
+            let entries = ledger.journal_entries();
+            assert_eq!(entries.len(), 1, "a metered answer posts one journal entry");
+            let entry = &entries[0];
+            let debit: i64 = entry.lines.iter().map(|line| line.debit_micro).sum();
+            let credit: i64 = entry.lines.iter().map(|line| line.credit_micro).sum();
+            assert_eq!(debit, credit, "SRV-11: the entry balances");
+            assert_eq!(debit, 10, "wallet liability 6 and AI cost 4");
+            assert_eq!(entry.source_type, "usage_event");
+            assert_eq!(entry.kind, "usage_settlement");
+            let wallet_transaction = ledger.entries().find(|transaction| transaction.kind == EntryKind::Usage).expect("the usage charge");
+            assert_eq!(wallet_transaction.amount_micro, -6);
+            assert_eq!(wallet_transaction.journal_entry_id.as_deref(), Some(entry.id.as_str()), "the wallet entry names its journal entry");
+            entry.id.clone()
+        };
+
+        {
+            let models = sim.state().models();
+            let settlement = models.settlements().first().expect("the settlement");
+            assert_eq!(settlement.journal_entry_id.as_deref(), Some(journal_id.as_str()), "the settlement names its journal entry");
+            let components = models.cost_components();
+            assert_eq!(components.len(), 2, "the provider reports input and output");
+            let component_total: i64 = components.iter().map(|component| component.amount_micro).sum();
+            assert_eq!(component_total, 4, "the components sum to the upstream cost");
+        }
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 6);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_upstream_failure_before_the_stream_releases_the_reservation() {
+        let sim = start().await;
+        let wallet_id = top_up(&sim, 1_000_000);
+        sim.control().fail_next_answer().await.expect("arm the pre-stream failure");
+
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+        {
+            let models = sim.state().models();
+            let reservation = models.reservations().first().expect("the reservation was made");
+            assert_eq!(reservation.state, ReservationState::Released, "the hold is released");
+            assert!(reservation.ended_at.is_some());
+            let usage = models.usages().first().expect("the usage was recorded");
+            assert_eq!(usage.state, UsageState::Failed);
+            assert!(models.settlements().is_empty(), "a released request has no settlement");
+        }
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000, "nothing was charged");
+        assert!(sim.state().ledger().journal_entries().is_empty(), "a released request posts no journal entry");
+        assert!(sim.check_invariants().is_empty());
+
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK, "the failure is one-shot");
+        let _ = response.text().await.expect("read the stream");
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 6);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_fragmented_tool_call_stays_within_the_priced_cap() {
+        let sim = start().await;
+        let wallet_id = top_up(&sim, 1_000_000);
+        sim.control().set_fault(Fault::FragmentToolCalls(5)).await.expect("fragment the tool call");
+        let body = json!({
+            "model": METERED_MODEL,
+            "messages": [{"role": "user", "content": "hello"}],
+            "max_tokens": 2,
+            "stream": true,
+            "tools": [{"type": "function", "function": {"name": "buddy_state", "parameters": {"type": "object"}}}]
+        });
+        let response = post_chat(&sim, Some(TOKEN), &body).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let text = response.text().await.expect("read the stream");
+        let tool_frames = text.lines().filter(|line| line.starts_with("data: ") && line.contains("\"tool_calls\":[")).count();
+        assert_eq!(tool_frames, 2, "the completion cap bounds the fragmented frames");
+
+        let models = sim.state().models();
+        let usage = models.usages().last().expect("the usage");
+        assert_eq!(usage.completion_tokens, 2, "the provider bills no more tokens than max_tokens");
+        let reservation = models.reservations().last().expect("the reservation");
+        assert!(usage.charged_micro <= reservation.amount_micro, "the priced maximum covers the actual charge");
+        assert_eq!(usage.charged_micro, 3);
+        drop(models);
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 3);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_concurrency_limit_is_enforced_at_reservation() {
+        let mut config = config();
+        config.settings.max_concurrent_per_account = 1;
+        let sim = Sim::start(config).await;
+        sim.state().register_token(TOKEN, SimAccount::new(ACCOUNT, BUDDY));
+        let wallet_id = top_up(&sim, 1_000_000);
+        sim.control().set_fault(Fault::Silence(Duration::from_millis(300))).await.expect("hold the first answer");
+
+        let first = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(first.status(), reqwest::StatusCode::OK);
+        let second = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(second.status(), reqwest::StatusCode::TOO_MANY_REQUESTS, "the second concurrent answer is refused");
+        assert!(second.headers().get("retry-after").is_some(), "the refusal carries Retry-After");
+
+        drop(first);
+        wait_for(|| sim.state().models().usages().first().is_some_and(|usage| usage.client_disconnected)).await;
+        sim.state().reconcile_open_usage();
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 6, "one answer was served and charged");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[test]
+    fn a_failed_settlement_leaves_the_usage_open() {
+        let mut book = ModelBook::default();
+        let generation = GenerationRecord {
+            id: "gen-test".to_owned(),
+            requested_model: METERED_MODEL.to_owned(),
+            served_model: METERED_MODEL.to_owned(),
+            prompt_tokens: 0,
+            completion_tokens: 4,
+            upstream_cost_micro: 4,
+            components: Vec::new(),
+            finish_reason: "stop".to_owned(),
+            cancelled: false,
+            at: 1,
+        };
+        book.generations.insert(generation.id.clone(), generation);
+        book.usages.push(UsageEvent {
+            id: "usage-1".to_owned(),
+            generation_id: "gen-test".to_owned(),
+            account_id: ACCOUNT.to_owned(),
+            buddy_id: BUDDY.to_owned(),
+            route: Route::Metered,
+            requested_model: METERED_MODEL.to_owned(),
+            served_model: None,
+            operation: "chat".to_owned(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            upstream_cost_micro: 0,
+            charged_micro: 0,
+            state: UsageState::Open,
+            reservation_id: "reservation-1".to_owned(),
+            pass_period_id: None,
+            allowance_window_id: None,
+            client_disconnected: false,
+            interrupted: false,
+            created_at: 1,
+            settled_at: None,
+            cost_source: None,
+            request_id: "request-1".to_owned(),
+        });
+        book.reservations.push(Reservation {
+            id: "reservation-1".to_owned(),
+            wallet_id: Some("missing-wallet".to_owned()),
+            pass_period_id: None,
+            allowance_window_id: None,
+            account_id: ACCOUNT.to_owned(),
+            buddy_id: BUDDY.to_owned(),
+            route: Route::Metered,
+            amount_micro: 143,
+            state: ReservationState::Held,
+            expires_at: 1_000,
+            usage_event_id: Some("usage-1".to_owned()),
+            ended_at: None,
+            request_id: "request-1".to_owned(),
+        });
+        book.settlements.push(Settlement {
+            id: "settlement-1".to_owned(),
+            usage_event_id: "usage-1".to_owned(),
+            reservation_id: "reservation-1".to_owned(),
+            state: SettlementState::Pending,
+            charged_micro: 0,
+            released_micro: 0,
+            settled_at: None,
+            journal_entry_id: None,
+        });
+
+        let mut ledger = Ledger::new();
+        let result = book.settle_usage(&mut ledger, "usage-1", 2, CostSource::Reconciled, 3_000, "usd");
+        assert!(result.is_err(), "the failed money write is reported");
+        assert_eq!(book.usages[0].state, UsageState::Open, "a failed settlement never pretends to have charged");
+        assert_eq!(book.settlements[0].state, SettlementState::Pending);
+        assert_eq!(book.reservations[0].state, ReservationState::Held);
+        assert!(ledger.journal_entries().is_empty(), "no journal entry precedes a charge that cannot be posted");
     }
 }
