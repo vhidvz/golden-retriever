@@ -1286,6 +1286,11 @@ fn verify_signature(headers: &HeaderMap, body: &[u8], secrets: &[String], now: i
 }
 
 async fn webhook(State(state): State<Arc<SimState>>, headers: HeaderMap, body: Bytes) -> Response {
+    // SC-07: a receiver outage answers one delivery with 500; the processor's duplicate
+    // deliveries (or reconciliation) then complete the fulfilment exactly once.
+    if state.take_fail_next_webhook() {
+        return payment_error(StatusCode::INTERNAL_SERVER_ERROR, "unavailable", "the webhook receiver is unavailable");
+    }
     if let Some((code, retry_after)) = status_fault(&state, WEBHOOK_PATH) {
         return status_response(code, retry_after);
     }
@@ -1892,6 +1897,31 @@ mod tests {
         assert_eq!(response.status(), reqwest::StatusCode::OK, "either active secret in one header verifies");
         assert_eq!(purchase_state(&sim, &rotated_id), PurchaseState::Fulfilled);
         assert_eq!(balance(&sim), 32_000_000);
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_webhook_delivery_refused_with_500_is_repaired_by_reconciliation() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-refused").await;
+        let first_session = session_id(&session);
+        sim.control().fail_next_webhook_delivery().await.expect("arm the receiver outage");
+
+        sim.control().pay(&first_session).await.expect("the payment");
+        assert_eq!(balance(&sim), 0, "a delivery answered 500 credits nothing");
+        assert_eq!(purchase_state(&sim, &first_session), PurchaseState::Pending, "the paid session is still unfulfilled");
+        assert!(sim.state().payments().events().is_empty(), "the refused delivery was not recorded");
+
+        sim.control().reconcile().await.expect("the reconciliation run");
+        assert_eq!(balance(&sim), 10_000_000, "reconciliation fulfils the paid session the refusal missed");
+        assert_eq!(top_up_count(&sim), 1, "one fulfilment");
+        assert_eq!(purchase_state(&sim, &first_session), PurchaseState::Fulfilled);
+        assert!(sim.check_invariants().is_empty());
+
+        // The refusal is one-shot: the next payment's delivery is accepted directly.
+        let next = create_top_up(&sim, 500, "key-accepted").await;
+        sim.control().pay(&session_id(&next)).await.expect("the next payment");
+        assert_eq!(balance(&sim), 15_000_000);
         assert!(sim.check_invariants().is_empty());
     }
 

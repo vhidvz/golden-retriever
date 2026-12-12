@@ -69,12 +69,26 @@ pub struct SimModel {
     pub restricted_regions: Vec<String>,
 }
 
+impl SimModel {
+    /// The route the gateway actually serves this model on. A catalogue model whose upstream
+    /// rate is above the pass ceiling is metered, whatever its configured route says: the
+    /// pass covers only models under its ceiling (server design, section 6.4).
+    pub fn effective_route(&self, settings: &ServerSettings) -> Route {
+        let highest_rate = self.prompt_rate_micro_per_mtok.max(self.completion_rate_micro_per_mtok);
+        if self.route == Route::TimePass && highest_rate > settings.pass_model_ceiling_micro_usd_per_mtok { Route::Metered } else { self.route }
+    }
+}
+
 /// The server-side settings a scenario starts the sim with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSettings {
     pub currency: String,
     /// The pass's upstream-cost ceiling in one window. A test value, not a sold level (OQ-10).
     pub allowance_limit_micro: i64,
+    /// The highest upstream rate, in integer micro-dollars per million tokens, a model may
+    /// have and still be sold on the pass (server design, section 6.4). A catalogue model
+    /// above it is served as metered. A test value; the owner sets the real one.
+    pub pass_model_ceiling_micro_usd_per_mtok: i64,
     /// Thirty days: the allowance window counted from the chain's start.
     pub allowance_window_secs: i64,
     pub top_up_min_cents: i64,
@@ -126,6 +140,7 @@ impl Default for ServerSettings {
         ServerSettings {
             currency: "usd".to_owned(),
             allowance_limit_micro: 10_000_000,
+            pass_model_ceiling_micro_usd_per_mtok: 10_000_000,
             allowance_window_secs: 30 * 24 * 60 * 60,
             top_up_min_cents: 500,
             top_up_max_cents: 50_000,
@@ -253,6 +268,11 @@ pub(crate) struct SimState {
     /// The control command for the pre-stream failure (step 12): the next chat reserves,
     /// then the upstream fails before its first frame, and the hold is released.
     fail_next_answer: std::sync::atomic::AtomicBool,
+    /// The next answer's generation record reports this as its charge, though the stream and
+    /// the settlement keep the real amount (SC-28). `i64::MIN` is "not set".
+    reported_generation_cost: std::sync::atomic::AtomicI64,
+    /// The next webhook delivery is answered 500, as a receiver outage would (SC-07).
+    fail_next_webhook: std::sync::atomic::AtomicBool,
     requests: AtomicU64,
 }
 
@@ -271,6 +291,8 @@ impl SimState {
             tokens: Mutex::new(HashMap::new()),
             faults: Mutex::new(Vec::new()),
             fail_next_answer: std::sync::atomic::AtomicBool::new(false),
+            reported_generation_cost: std::sync::atomic::AtomicI64::new(i64::MIN),
+            fail_next_webhook: std::sync::atomic::AtomicBool::new(false),
             requests: AtomicU64::new(0),
         }
     }
@@ -456,6 +478,29 @@ impl SimState {
     /// Takes the one-shot pre-stream failure, if it was armed.
     pub(crate) fn take_fail_next_answer(&self) -> bool {
         self.fail_next_answer.swap(false, Ordering::SeqCst)
+    }
+
+    /// Arms the next answer's generation record to report a charge of its own, which may
+    /// differ from the stream's reported cost (SC-28). The settlement still charges the real
+    /// amount; only `GET generation` answers the armed figure.
+    pub(crate) fn set_next_reported_generation_cost(&self, micro: i64) {
+        self.reported_generation_cost.store(micro, Ordering::SeqCst);
+    }
+
+    /// Takes the one-shot reported cost, if it was armed.
+    pub(crate) fn take_next_reported_generation_cost(&self) -> Option<i64> {
+        let micro = self.reported_generation_cost.swap(i64::MIN, Ordering::SeqCst);
+        (micro != i64::MIN).then_some(micro)
+    }
+
+    /// Arms the next webhook delivery to be answered 500, as a receiver outage would (SC-07).
+    pub(crate) fn fail_next_webhook_delivery(&self) {
+        self.fail_next_webhook.store(true, Ordering::SeqCst);
+    }
+
+    /// Takes the one-shot webhook refusal, if it was armed.
+    pub(crate) fn take_fail_next_webhook(&self) -> bool {
+        self.fail_next_webhook.swap(false, Ordering::SeqCst)
     }
 
     /// Settles one usage event from its generation record. This is the worker's pass after a

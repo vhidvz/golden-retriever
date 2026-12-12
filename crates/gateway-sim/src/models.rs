@@ -1133,7 +1133,7 @@ async fn list_models(State(state): State<Arc<SimState>>) -> Response {
         .config()
         .catalog
         .iter()
-        .filter(|model| model.offered && route_service_on(&state, model.route))
+        .filter(|model| model.offered && route_service_on(&state, model.effective_route(settings)))
         .map(|model| model_record(model, settings))
         .collect();
     Json(json!({"data": data})).into_response()
@@ -1150,7 +1150,7 @@ fn model_record(model: &SimModel, settings: &ServerSettings) -> Value {
         },
         "architecture": {"input_modalities": ["text"], "output_modalities": ["text"]},
         "supported_parameters": model.supported_parameters,
-        "access": model.route.as_str(),
+        "access": model.effective_route(settings).as_str(),
     })
 }
 
@@ -1316,7 +1316,11 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         record_refusal(&state, &request_id, Some(&account.account_id), &request.model, at, 404);
         return not_found();
     };
-    if !model.allowed_operations.iter().any(|operation| operation == "chat") || !route_service_on(&state, model.route) {
+    let settings = &state.config().settings;
+    // A model above the pass ceiling is served as metered, whatever its catalogue route says
+    // (the design's *Scope of the policy*; SC-34).
+    let route = model.effective_route(settings);
+    if !model.allowed_operations.iter().any(|operation| operation == "chat") || !route_service_on(&state, route) {
         record_refusal(&state, &request_id, Some(&account.account_id), &request.model, at, 404);
         return not_found();
     }
@@ -1329,14 +1333,12 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         return error_response(StatusCode::FORBIDDEN, "region_not_served", "this model is not served in this region", None);
     }
 
-    let settings = &state.config().settings;
-
     // Step 5: the output cap.
     let completion_cap = request.max_tokens.unwrap_or(model.max_output_tokens).min(model.max_output_tokens);
 
     // Steps 6 and 7: the maximum upstream cost and its price.
     let estimate_micro = upstream::estimate_upstream_cost(body.len() as u64, completion_cap, model);
-    let amount_micro = match model.route {
+    let amount_micro = match route {
         Route::Metered => price_micro(estimate_micro, settings.price_margin_bp),
         Route::TimePass => estimate_micro,
     };
@@ -1367,7 +1369,7 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         let mut pass_period_id: Option<String> = None;
         let mut allowance_window_id: Option<String> = None;
 
-        match model.route {
+        match route {
             Route::Metered => {
                 let available = models.available_micro(&ledger, &account.account_id);
                 if available < amount_micro {
@@ -1478,7 +1480,7 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
             generation_id: String::new(),
             account_id: account.account_id.clone(),
             buddy_id: account.buddy_id.clone(),
-            route: model.route,
+            route,
             requested_model: model.public_id.clone(),
             served_model: None,
             operation: "chat".to_owned(),
@@ -1522,7 +1524,7 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         let tool_names = selected_tool_names(&request);
         let answer =
             upstream::answer(UpstreamRequest { model, request_bytes: body.len() as u64, completion_cap, tool_names, wants_tool_call }, &faults, at);
-        let charged_micro = match model.route {
+        let charged_micro = match route {
             Route::Metered => price_micro(answer.generation.upstream_cost_micro, settings.price_margin_bp),
             Route::TimePass => 0,
         };
@@ -1534,7 +1536,12 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
             answer.generation.completion_tokens,
             charged_micro,
         );
-        let generation = answer.generation.clone();
+        let mut generation = answer.generation.clone();
+        // SC-28: a scenario may make the generation record's charge differ from the figure
+        // the stream reported. The real charge is what the settlement posts below.
+        if let Some(reported) = state.take_next_reported_generation_cost() {
+            generation.reported_cost_micro = Some(reported);
+        }
         let frames = answer.frames.clone();
         let silence = answer.silence;
         let cut_after = answer.cut_after;
@@ -1736,11 +1743,12 @@ async fn generation(State(state): State<Arc<SimState>>, headers: HeaderMap, Quer
         return error_response(StatusCode::NOT_FOUND, "not_found", "the generation record is not available", None);
     };
     // The gateway's figure is what it charged the person, margin included, never the
-    // upstream's cost (SRV-9). A pass answer cost them nothing per answer.
-    let charged_micro = match usage.route {
+    // upstream's cost (SRV-9). A pass answer cost them nothing per answer. A scenario may
+    // have made the record's own figure differ from the stream's (SC-28).
+    let charged_micro = record.reported_cost_micro.unwrap_or_else(|| match usage.route {
         Route::Metered => price_micro(record.upstream_cost_micro, state.config().settings.price_margin_bp),
         Route::TimePass => 0,
-    };
+    });
     Json(json!({
         "data": {
             "id": record.id,
@@ -1995,6 +2003,15 @@ mod tests {
             .next_back()
     }
 
+    /// The generation id the stream's first chunk names, when there was no header.
+    fn first_generation_id(body: &str) -> String {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .find_map(|chunk| chunk.get("id").and_then(Value::as_str).map(str::to_owned))
+            .expect("the first chunk names the generation")
+    }
+
     async fn wait_for(mut condition: impl FnMut() -> bool) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while !condition() {
@@ -2165,6 +2182,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_model_above_the_pass_ceiling_is_listed_and_served_as_metered() {
+        let mut config = config();
+        let mut above = catalog_model("companion-above-ceiling", Route::TimePass);
+        above.completion_rate_micro_per_mtok = 20_000_000;
+        config.catalog.push(above);
+        config.settings.pass_model_ceiling_micro_usd_per_mtok = 10_000_000;
+        let sim = Sim::start(config).await;
+        sim.state().register_token(TOKEN, SimAccount::new(ACCOUNT, BUDDY));
+        let wallet_id = top_up(&sim, 1_000_000);
+        // The account holds an active pass; the above-ceiling model must still not use it.
+        let now = sim.state().now_unix();
+        sim.state().models().add_pass_period(ACCOUNT, now - 10, now + 3_600);
+
+        let (status, list) = get_json(&sim, None, "models/v1/models").await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        let listed = list["data"].as_array().expect("a list");
+        let access =
+            |id: &str| listed.iter().find(|model| model["id"] == id).and_then(|model| model["access"].as_str()).unwrap_or_default().to_owned();
+        assert_eq!(access("companion-above-ceiling"), "metered", "above the ceiling, a model is sold as metered");
+        assert_eq!(access(PASS_MODEL), "time_pass", "a model under the ceiling stays on the pass");
+
+        let response = post_chat(&sim, Some(TOKEN), &chat_body("companion-above-ceiling", 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.expect("read the stream");
+        assert!(body.trim_end().ends_with("data: [DONE]"));
+        {
+            let models = sim.state().models();
+            let usage = models.usages().last().expect("the metered usage");
+            assert_eq!(usage.route, Route::Metered, "the request was reserved against the wallet");
+            assert!(usage.charged_micro > 0);
+            assert!(usage.allowance_window_id.is_none());
+            assert!(models.windows().is_empty(), "an above-ceiling model draws no allowance");
+        }
+        assert!(sim.state().ledger().balance(&wallet_id) < 1_000_000, "the wallet paid for the answer");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_generation_record_can_report_a_cost_the_stream_did_not() {
+        let sim = start().await;
+        let wallet_id = top_up(&sim, 1_000_000);
+        sim.control().report_next_generation_cost(900).await.expect("arm the record's figure");
+
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body = response.text().await.expect("read the stream");
+        let streamed = usage_cost(&body).expect("the stream reports a cost");
+        assert!((streamed - 0.000_006).abs() < 1e-12, "the stream reports the real charge: {streamed}");
+        let generation_id = first_generation_id(&body);
+        let (status, record) = get_json(&sim, Some(TOKEN), &format!("models/v1/generation?id={generation_id}")).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        let reported = record["data"]["total_cost"].as_f64().expect("a cost");
+        assert!((reported - 0.000_9).abs() < 1e-12, "the record reports the armed figure, not the stream's: {reported}");
+        {
+            let models = sim.state().models();
+            let usage = models.usages().last().expect("the usage");
+            assert_eq!(usage.charged_micro, 6, "the settlement keeps the real charge");
+            assert_eq!(models.settlements().last().expect("the settlement").charged_micro, 6);
+        }
+        assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000 - 6, "the wallet keeps the real charge");
+        assert!(sim.check_invariants().is_empty());
+
+        // One-shot: the next answer's record agrees with its stream again.
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        let body = response.text().await.expect("read the second stream");
+        let generation_id = first_generation_id(&body);
+        let (_, record) = get_json(&sim, Some(TOKEN), &format!("models/v1/generation?id={generation_id}")).await;
+        let reported = record["data"]["total_cost"].as_f64().expect("a cost");
+        assert!((reported - 0.000_006).abs() < 1e-12, "the injection is one-shot: {reported}");
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_settlement_posts_a_balanced_journal_entry() {
         let sim = start().await;
         let wallet_id = top_up(&sim, 1_000_000);
@@ -2295,6 +2385,7 @@ mod tests {
             finish_reason: "stop".to_owned(),
             cancelled: false,
             at: 1,
+            reported_cost_micro: None,
         };
         book.generations.insert(generation.id.clone(), generation);
         book.usages.push(UsageEvent {

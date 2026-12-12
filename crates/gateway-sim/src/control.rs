@@ -28,6 +28,13 @@ pub enum ControlCommand {
     /// Fail the next chat answer after its reservation and before its first frame, so the
     /// hold is released and nothing is charged (the design's step 12 pre-stream failure).
     FailNextAnswer,
+    /// Answer the next webhook delivery with 500, as a receiver outage would (SC-07).
+    FailNextWebhookDelivery,
+    /// Make the next answer's generation record report this charge in micro-dollars, while
+    /// the stream and the settlement keep the real amount (SC-28).
+    ReportNextGenerationCost {
+        micro: i64,
+    },
     /// The person pays on the hosted checkout page (an immediate method).
     Pay {
         session_id: String,
@@ -128,6 +135,16 @@ impl Control {
         self.send(ControlCommand::FailNextAnswer).await
     }
 
+    /// Arms the next webhook delivery to be answered 500.
+    pub async fn fail_next_webhook_delivery(&self) -> Result<(), ControlError> {
+        self.send(ControlCommand::FailNextWebhookDelivery).await
+    }
+
+    /// Makes the next answer's generation record report this charge, in micro-dollars.
+    pub async fn report_next_generation_cost(&self, micro: i64) -> Result<(), ControlError> {
+        self.send(ControlCommand::ReportNextGenerationCost { micro }).await
+    }
+
     /// The person pays on the hosted page; the signed event is delivered before this returns.
     pub async fn pay(&self, session_id: &str) -> Result<(), ControlError> {
         self.send(ControlCommand::Pay { session_id: session_id.to_owned() }).await
@@ -207,6 +224,13 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
         ControlCommand::Fault { fault } => state.add_fault(fault),
         ControlCommand::ClearFaults => state.clear_faults(),
         ControlCommand::FailNextAnswer => state.fail_next_answer(),
+        ControlCommand::FailNextWebhookDelivery => state.fail_next_webhook_delivery(),
+        ControlCommand::ReportNextGenerationCost { micro } => {
+            if micro < 0 {
+                return StatusCode::BAD_REQUEST;
+            }
+            state.set_next_reported_generation_cost(micro);
+        }
         ControlCommand::Pay { session_id } => return control_status(run_control(&state, ProcessorAction::Pay(session_id)).await),
         ControlCommand::Decline { session_id } => return control_status(run_control(&state, ProcessorAction::Decline(session_id)).await),
         ControlCommand::PayAsync { session_id } => return control_status(run_control(&state, ProcessorAction::PayAsync(session_id)).await),

@@ -70,6 +70,9 @@ pub(crate) struct GenerationRecord {
     pub finish_reason: String,
     pub cancelled: bool,
     pub at: i64,
+    /// The figure `GET generation` reports as the charge, when a scenario made it differ from
+    /// the streamed usage frame (SC-28). The settlement keeps the real amount.
+    pub reported_cost_micro: Option<i64>,
 }
 
 /// One answer, ready to relay: the `data:` payloads before the final usage frame and `[DONE]`,
@@ -174,6 +177,7 @@ pub(crate) fn answer(request: UpstreamRequest<'_>, faults: &ChatFaults, now: i64
         finish_reason,
         cancelled: false,
         at: now,
+        reported_cost_micro: None,
     };
     Answer { generation, frames, silence: faults.silence, cut_after: faults.cut_after, error_after: faults.error_after }
 }
