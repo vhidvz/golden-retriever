@@ -1517,8 +1517,10 @@ async fn chat_completions(State(state): State<Arc<SimState>>, headers: HeaderMap
         return error_response(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "the upstream is unavailable", None);
     }
 
-    // Step 9: forward to the upstream and relay its stream.
-    let wants_tool_call = tools_allowed(&request) && !request.messages.last().is_some_and(|message| message.role == "tool");
+    // Step 9: forward to the upstream and relay its stream. A model made to call tools every
+    // round ignores the tool result; a request that forbids tools still gets a text answer.
+    let wants_tool_call =
+        tools_allowed(&request) && (state.always_call_tools() || !request.messages.last().is_some_and(|message| message.role == "tool"));
     let answer = {
         let faults = take_chat_faults(&state);
         let tool_names = selected_tool_names(&request);
@@ -1605,7 +1607,17 @@ async fn stream_answer(state: Arc<SimState>, job: StreamJob, tx: ChunkSender) {
         return;
     }
     if let Some(silence) = job.silence {
-        tokio::time::sleep(silence).await;
+        // The mock being killed closes the body here, as a process death would (SC-72).
+        if state.is_stopped() {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep(silence) => {}
+            () = state.shutdown_notified() => return,
+        }
+    }
+    if state.is_stopped() {
+        return;
     }
 
     let mut sent = 0u32;
@@ -1620,6 +1632,9 @@ async fn stream_answer(state: Arc<SimState>, job: StreamJob, tx: ChunkSender) {
         return;
     }
     for frame in &job.frames {
+        if state.is_stopped() {
+            return;
+        }
         if !send_chunk(&tx, format!("data: {frame}\n\n")).await {
             state.models().record_disconnect(&job.usage_id);
             leave(&state);
@@ -1638,6 +1653,9 @@ async fn stream_answer(state: Arc<SimState>, job: StreamJob, tx: ChunkSender) {
         }
     }
 
+    if state.is_stopped() {
+        return;
+    }
     if !send_chunk(&tx, format!("data: {}\n\n", job.usage_frame)).await || !send_chunk(&tx, "data: [DONE]\n\n".to_owned()).await {
         state.models().record_disconnect(&job.usage_id);
         leave(&state);
@@ -2217,6 +2235,82 @@ mod tests {
         }
         assert!(sim.state().ledger().balance(&wallet_id) < 1_000_000, "the wallet paid for the answer");
         assert!(sim.check_invariants().is_empty());
+    }
+
+    /// A chat body offering one tool, with the tool result as the last message when asked.
+    fn tools_body(choice: &str, last_is_tool: bool) -> Value {
+        let tools = json!([{
+            "type": "function",
+            "function": {"name": "buddy_state", "description": "state", "parameters": {"type": "object", "properties": {}}}
+        }]);
+        let mut messages = vec![json!({"role": "user", "content": "hi"})];
+        if last_is_tool {
+            messages.push(json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "buddy_state", "arguments": "{}"}}]
+            }));
+            messages.push(json!({"role": "tool", "content": "{}", "tool_call_id": "call_1"}));
+        }
+        json!({"model": METERED_MODEL, "messages": messages, "max_tokens": 100, "tools": tools, "tool_choice": choice, "stream": true})
+    }
+
+    fn stream_asks_for_a_tool(body: &str) -> bool {
+        body.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<Value>(data).ok())
+            .any(|chunk| chunk["choices"].as_array().is_some_and(|choices| choices.iter().any(|choice| choice["delta"].get("tool_calls").is_some())))
+    }
+
+    #[tokio::test]
+    async fn a_model_can_be_made_to_call_tools_every_round() {
+        let sim = start().await;
+        let _wallet = top_up(&sim, 1_000_000);
+        sim.control().always_call_tools(true).await.expect("always call tools");
+
+        // A tool result would normally be answered with text; the setting keeps calling.
+        let response = post_chat(&sim, Some(TOKEN), &tools_body("auto", true)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        assert!(stream_asks_for_a_tool(&response.text().await.expect("read the stream")), "the tool result does not stop the calls");
+
+        // A request that forbids tools is still answered with text.
+        let response = post_chat(&sim, Some(TOKEN), &tools_body("none", true)).await;
+        let body = response.text().await.expect("read the stream");
+        assert!(body.trim_end().ends_with("data: [DONE]"));
+        assert!(!stream_asks_for_a_tool(&body), "a forbidden tool choice answers with text");
+
+        // Turning it off restores the normal answer after a tool result.
+        sim.control().always_call_tools(false).await.expect("stop always calling");
+        let response = post_chat(&sim, Some(TOKEN), &tools_body("auto", true)).await;
+        assert!(!stream_asks_for_a_tool(&response.text().await.expect("read the stream")));
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dropping_the_sim_ends_an_open_stream() {
+        let sim = start().await;
+        let _wallet = top_up(&sim, 1_000_000);
+        let state = Arc::clone(sim.state());
+        sim.control().set_fault(Fault::Silence(Duration::from_secs(30))).await.expect("hold the stream");
+
+        let response = post_chat(&sim, Some(TOKEN), &chat_body(METERED_MODEL, 100)).await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let mut chunks = response.bytes_stream();
+        let first = chunks.next().await.expect("the keep-alive arrives").expect("the first chunk is readable");
+        assert!(first.starts_with(b":"), "the gateway's keep-alive comment arrives first");
+
+        drop(sim);
+        assert!(state.is_stopped(), "the sim marked itself dead");
+        let mut tail = Vec::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), chunks.next()).await {
+                Ok(Some(Ok(bytes))) => tail.extend_from_slice(&bytes),
+                Ok(Some(Err(_)) | None) => break,
+                Err(_) => panic!("the killed sim's body did not close"),
+            }
+        }
+        let text = String::from_utf8_lossy(&tail);
+        assert!(!text.contains("[DONE]"), "a killed mock never finishes a stream: {text}");
     }
 
     #[tokio::test]

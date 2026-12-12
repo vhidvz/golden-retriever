@@ -273,6 +273,15 @@ pub(crate) struct SimState {
     reported_generation_cost: std::sync::atomic::AtomicI64,
     /// The next webhook delivery is answered 500, as a receiver outage would (SC-07).
     fail_next_webhook: std::sync::atomic::AtomicBool,
+    /// Every answer that is offered tools asks for a tool call, even after a tool result, as a
+    /// model that never stops calling tools would (SC-43). It still answers without tools when
+    /// the request forbids them.
+    always_call_tools: std::sync::atomic::AtomicBool,
+    /// Set when the `Sim` is dropped: a running stream closes its body, as a killed mock does
+    /// (SC-72). A detached connection task may outlive the listener, so the stream must stop
+    /// itself.
+    stopped: std::sync::atomic::AtomicBool,
+    shutdown: tokio::sync::Notify,
     requests: AtomicU64,
 }
 
@@ -293,6 +302,9 @@ impl SimState {
             fail_next_answer: std::sync::atomic::AtomicBool::new(false),
             reported_generation_cost: std::sync::atomic::AtomicI64::new(i64::MIN),
             fail_next_webhook: std::sync::atomic::AtomicBool::new(false),
+            always_call_tools: std::sync::atomic::AtomicBool::new(false),
+            stopped: std::sync::atomic::AtomicBool::new(false),
+            shutdown: tokio::sync::Notify::new(),
             requests: AtomicU64::new(0),
         }
     }
@@ -501,6 +513,34 @@ impl SimState {
     /// Takes the one-shot webhook refusal, if it was armed.
     pub(crate) fn take_fail_next_webhook(&self) -> bool {
         self.fail_next_webhook.swap(false, Ordering::SeqCst)
+    }
+
+    /// Makes every answer that is offered tools ask for a tool call, even after a tool result
+    /// (SC-43's model that never stops), until it is turned off.
+    pub(crate) fn set_always_call_tools(&self, on: bool) {
+        self.always_call_tools.store(on, Ordering::SeqCst);
+    }
+
+    /// Whether the always-call mode is on.
+    pub(crate) fn always_call_tools(&self) -> bool {
+        self.always_call_tools.load(Ordering::SeqCst)
+    }
+
+    /// Marks the sim dead: a running stream closes its body instead of finishing, as the mock
+    /// being killed mid-answer does (SC-72).
+    pub(crate) fn begin_shutdown(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.shutdown.notify_waiters();
+    }
+
+    /// Whether the sim is shutting down.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::SeqCst)
+    }
+
+    /// Resolves when the sim shuts down; a stream waits on it beside a fault's silence.
+    pub(crate) async fn shutdown_notified(&self) {
+        self.shutdown.notified().await;
     }
 
     /// Settles one usage event from its generation record. This is the worker's pass after a

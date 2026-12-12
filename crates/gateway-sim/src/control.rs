@@ -35,6 +35,11 @@ pub enum ControlCommand {
     ReportNextGenerationCost {
         micro: i64,
     },
+    /// Make every answer that is offered tools ask for one, even after a tool result, as a
+    /// model that never stops calling tools would (SC-43), until turned off.
+    AlwaysCallTools {
+        on: bool,
+    },
     /// The person pays on the hosted checkout page (an immediate method).
     Pay {
         session_id: String,
@@ -145,6 +150,11 @@ impl Control {
         self.send(ControlCommand::ReportNextGenerationCost { micro }).await
     }
 
+    /// Makes every tool-offered answer ask for a tool call, even after a tool result.
+    pub async fn always_call_tools(&self, on: bool) -> Result<(), ControlError> {
+        self.send(ControlCommand::AlwaysCallTools { on }).await
+    }
+
     /// The person pays on the hosted page; the signed event is delivered before this returns.
     pub async fn pay(&self, session_id: &str) -> Result<(), ControlError> {
         self.send(ControlCommand::Pay { session_id: session_id.to_owned() }).await
@@ -231,6 +241,7 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
             }
             state.set_next_reported_generation_cost(micro);
         }
+        ControlCommand::AlwaysCallTools { on } => state.set_always_call_tools(on),
         ControlCommand::Pay { session_id } => return control_status(run_control(&state, ProcessorAction::Pay(session_id)).await),
         ControlCommand::Decline { session_id } => return control_status(run_control(&state, ProcessorAction::Decline(session_id)).await),
         ControlCommand::PayAsync { session_id } => return control_status(run_control(&state, ProcessorAction::PayAsync(session_id)).await),

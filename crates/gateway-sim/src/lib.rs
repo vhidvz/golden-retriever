@@ -90,6 +90,9 @@ impl Sim {
 
 impl Drop for Sim {
     fn drop(&mut self) {
+        // A connection already being served is a detached task; tell every stream to close its
+        // body, then stop accepting new ones.
+        self.state.begin_shutdown();
         self.server.abort();
     }
 }
