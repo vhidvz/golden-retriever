@@ -5,6 +5,7 @@
 //! reconciliation) to [`ControlCommand`].
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
@@ -39,7 +40,7 @@ pub enum ControlError {
 
 impl Control {
     pub(crate) fn new(endpoint: Url) -> Control {
-        Control { endpoint, client: reqwest::Client::new() }
+        Control { endpoint, client: loopback_client() }
     }
 
     pub async fn send(&self, command: ControlCommand) -> Result<(), ControlError> {
@@ -60,6 +61,13 @@ impl Control {
     pub async fn clear_faults(&self) -> Result<(), ControlError> {
         self.send(ControlCommand::ClearFaults).await
     }
+}
+
+/// The client the sim's own calls use. The sim listens on loopback by construction, so neither
+/// an OS proxy nor `HTTP_PROXY`/`ALL_PROXY` may see its traffic; a system proxy cannot reach
+/// the test's ephemeral port and would make every scenario fail on a proxied machine.
+pub(crate) fn loopback_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build().expect("build the sim's loopback HTTP client")
 }
 
 pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Json<ControlCommand>) -> StatusCode {

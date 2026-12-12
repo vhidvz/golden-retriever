@@ -126,9 +126,10 @@ mod tests {
     #[tokio::test]
     async fn the_route_prefixes_are_mounted_and_answer_404_until_their_tasks_land() {
         let sim = Sim::start(SimConfig::default()).await;
+        let http = control::loopback_client();
         let before = sim.requests_served();
         for path in ["id/.well-known/openid-configuration", "models/v1/models", "pay/v1/prices"] {
-            let response = reqwest::get(sim.base_url().join(path).expect("a valid sim path")).await.expect("reach the sim");
+            let response = http.get(sim.base_url().join(path).expect("a valid sim path")).send().await.expect("reach the sim");
             assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path} is not implemented yet");
         }
         assert_eq!(sim.requests_served(), before + 3, "every request is counted, not only the control endpoint");
