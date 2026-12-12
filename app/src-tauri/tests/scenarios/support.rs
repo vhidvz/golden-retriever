@@ -215,12 +215,22 @@ pub fn write_gateways(paths: &Paths, sim: &Sim) {
 
 /// The same file with an explicit top-up minimum (SC-23 needs a one-cent top-up).
 pub fn write_gateways_with_top_up_min(paths: &Paths, sim: &Sim, min_cents: i64) {
-    let models = sim.base_url().join("models/v1").expect("a valid models url");
     let pay = sim.base_url().join("pay").expect("a valid payments url");
+    write_gateways_with(paths, sim, pay.as_str(), min_cents);
+}
+
+/// The same file with the payment gateway at another loopback address (SC-61 points it at a
+/// dead port and then back at the sim).
+pub fn write_gateways_with_payment_base(paths: &Paths, sim: &Sim, payment_base: &str) {
+    write_gateways_with(paths, sim, payment_base, 500);
+}
+
+fn write_gateways_with(paths: &Paths, sim: &Sim, payment_base: &str, min_cents: i64) {
+    let models = sim.base_url().join("models/v1").expect("a valid models url");
     let text = serde_json::json!({
         "model_gateway": { "base_url": models.as_str(), "contract": "v1" },
         "payment_gateway": {
-            "base_url": pay.as_str(),
+            "base_url": payment_base,
             "api_version": "2026-11-18.endive",
             "success_url": "https://pay.buddy.app/done",
             "cancel_url": "https://pay.buddy.app/cancelled",

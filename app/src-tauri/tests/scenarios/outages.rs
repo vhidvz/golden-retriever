@@ -73,8 +73,10 @@ async fn sc_60_failures_before_the_stream_map_to_their_codes() {
     assert_clean(&fixture.sim);
 }
 
-// SC-61: the payment gateway refuses the creation three times; the attempt stays Creating and
-// resumes with the same key when the gateway is back.
+// SC-61: the payment gateway is down while the creation is in flight; the attempt stays
+// Creating and resumes with the same key when the gateway is back. The refused-answer variant
+// (three 503s, the app's retry loop) is the first half; the transport variant (the gateway's
+// address points at a dead loopback port, so every connection is refused) is the second.
 #[tokio::test]
 async fn sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating() {
     let fixture = Fixture::start("sc61", support::sim_config()).await;
@@ -98,10 +100,30 @@ async fn sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating() {
     assert_eq!(attempts[0]["state"]["state"], "creating", "the attempt is kept resumable");
     assert_clean(&fixture.sim);
 
-    fixture.sim.control().clear_faults().await.expect("the gateway is back");
+    // The transport path: the payment gateway's address is a dead loopback port, so the
+    // connection itself is refused. The resumable attempt survives three such failures.
+    support::write_gateways_with_payment_base(&fixture.paths, &fixture.sim, "http://127.0.0.1:9");
+    state.reload_connections();
+    for _ in 0..3 {
+        let error = match testing::start_purchase(&state, &fixture.opener, testing::Purchase::TimePass { plan: PLAN_1M.to_owned() }).await {
+            Ok(_) => panic!("the unreachable gateway must fail"),
+            Err(error) => error,
+        };
+        assert_eq!(error.code, "unreachable", "the connection was refused");
+        assert_eq!(persisted_attempts(&fixture.paths)[0]["state"]["state"], "creating", "the attempt is still resumable");
+    }
+
+    // The gateway comes back: the same attempt resumes with its fixed key and one session.
+    support::write_gateways(&fixture.paths, &fixture.sim);
+    state.reload_connections();
+    fixture.sim.control().clear_faults().await.expect("the sim is back too");
     let resumed = support::start_purchase(&state, &fixture.opener, testing::Purchase::TimePass { plan: PLAN_1M.to_owned() }).await;
     assert_eq!(support::attempt_id(&resumed), attempts[0]["id"].as_str().unwrap(), "the same attempt resumes");
     assert_eq!(resumed["state"], "awaiting_payment");
+    let key = attempts[0]["idempotency_key"].as_str().expect("the fixed key");
+    let report = fixture.sim.control().account_report(gateway_sim::SIM_ACCOUNT_ID).await.expect("read the account report");
+    assert_eq!(report["data"]["sessions"], 1, "one session, created on the resume");
+    assert_eq!(report["data"]["client_keys"], serde_json::json!([key]), "under the attempt's fixed key");
     assert_clean(&fixture.sim);
 }
 

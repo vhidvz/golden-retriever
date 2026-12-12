@@ -276,56 +276,98 @@ async fn sc_26_a_mid_stream_error_frame_is_failed_and_reconciled() {
     assert_clean(&fixture.sim);
 }
 
-// SC-26's idle timeout is not driven here: the client's limit is 90 seconds of real time, and
-// driving it against the sim would need tokio's `test-util` clock. The P1 stub test
-// `silence_longer_than_the_idle_limit_times_out` covers that mapping; the record and reconcile
-// path is the same as the cut stream above.
+// SC-26's idle timeout is not re-driven here: it is a client timer already pinned by the P1
+// stub test `silence_longer_than_the_idle_limit_times_out`, and re-driving it against the sim
+// would need 90 seconds of real time. The cut stream and the error frame cover the record and
+// reconcile path the row names.
 
-// SC-27: a record a killed process left open reads `abandoned` at the next start and is then
-// reconciled from the generation record, never duplicated.
+// SC-27: a process killed after Started leaves its row open; the next start reads it
+// `abandoned`, with no generation id to check, so nothing is reconciled and nothing is
+// duplicated.
 #[tokio::test]
-async fn sc_27_a_killed_answer_is_abandoned_then_reconciled_once() {
+async fn sc_27_a_killed_answer_is_abandoned_and_never_checked() {
     let fixture = Fixture::start("sc27", support::sim_config()).await;
+    let state = Arc::new(fixture.state());
+    support::top_up(&state, &fixture.sim, &fixture.opener, 500).await;
+    // The answer is held so the process dies with the request in flight.
+    fixture.sim.control().set_fault(Fault::Silence(Duration::from_secs(2))).await.expect("hold the answer");
+    let events = support::Events::default();
+    let before = fixture.sim.requests_served();
+    let task = support::spawn_turn(
+        Arc::clone(&state),
+        support::turn("sc27-killed", testing::Route::Metered, support::METERED_MODEL, "hi", false),
+        events,
+        cancel(),
+    );
+    support::wait_until(|| fixture.sim.requests_served() > before).await;
+    task.abort();
+    let _ = task.await;
+    drop(state);
+
+    let state = fixture.state();
+    state.startup_maintenance(state.now_unix());
+    let record = records(&state).into_iter().find(|record| record.request_id == "sc27-killed").expect("the killed record");
+    assert_eq!(record.request_state, testing::RequestState::Abandoned, "the next start closes it as abandoned");
+    assert_eq!(record.settlement, testing::Settlement::NotApplicable, "a row killed before it identified itself has no cost to check");
+    assert_eq!(record.generation_id, None);
+    assert!(!record.accepted);
+    assert_eq!(record.next_check_at, None);
+
+    fixture.clock.advance(61.0);
+    assert_eq!(testing::reconcile_due(&state, state.now_unix()).await, 0, "a row with no generation id is never checked");
+    let record = records(&state).into_iter().find(|record| record.request_id == "sc27-killed").expect("the killed record");
+    assert_eq!(record.settlement, testing::Settlement::NotApplicable, "nothing reconciled it");
+    assert_eq!(records(&state).iter().filter(|record| record.request_id == "sc27-killed").count(), 1, "never a duplicate");
+    assert_clean(&fixture.sim);
+}
+
+// SC-27 (supplementary): the narrow crash window after the round returned. The driver writes
+// its identification when the round ends (D-017), so this window, not a kill during the stream,
+// is the only way an open row carries a generation id; the controller records the gap. The
+// scenario seeds the identified open row and asserts abandon → reconcile → no duplicate end to
+// end against the sim.
+#[tokio::test]
+async fn sc_27_an_identified_answer_left_open_by_a_crash_reconciles() {
+    let fixture = Fixture::start("sc27-window", support::sim_config()).await;
     let state = fixture.state();
     support::top_up(&state, &fixture.sim, &fixture.opener, 500).await;
-    // A cut answer leaves one record with the generation id the gateway named; that is the
-    // shape a killed process's open row holds on disk.
+    // A cut answer leaves one record with the generation id the gateway named.
     fixture.sim.control().set_fault(Fault::CutStreamAfter(0)).await.expect("cut the answer");
     let _ = run(&state, testing::Route::Metered, support::METERED_MODEL, "sc27-cut").await;
     let generation = records(&state)[0].generation_id.clone().expect("the cut answer identified its generation");
 
-    let killed = state
+    let identified = state
         .usage
         .as_ref()
         .expect("the usage store")
         .begin(testing::NewRecord {
-            request_id: "sc27-killed".to_owned(),
+            request_id: "sc27-window".to_owned(),
             round: 0,
             route: testing::UsageRoute::Metered,
             requested_model: support::METERED_MODEL.to_owned(),
             started_at: state.now_unix(),
         })
-        .expect("open the killed record");
+        .expect("open the identified record");
     state
         .usage
         .as_ref()
         .unwrap()
-        .observe(&killed, &testing::Observed { accepted: true, generation_id: Some(generation), ..testing::Observed::default() })
-        .expect("the killed record identified its generation");
+        .observe(&identified, &testing::Observed { accepted: true, generation_id: Some(generation), ..testing::Observed::default() })
+        .expect("the identified record names its generation");
     drop(state);
 
     let state = fixture.state();
     state.startup_maintenance(state.now_unix());
     let record =
         records(&state).into_iter().find(|record| record.request_state == testing::RequestState::Abandoned).expect("the open record was abandoned");
-    assert_eq!(record.id, killed);
+    assert_eq!(record.id, identified);
     assert_eq!(record.settlement, testing::Settlement::Pending, "its generation id makes the cost checkable");
 
     fixture.clock.advance(61.0);
-    assert_eq!(testing::reconcile_due(&state, state.now_unix()).await, 2, "the cut and the killed records settle");
+    assert_eq!(testing::reconcile_due(&state, state.now_unix()).await, 2, "the cut and the identified records settle");
     let settled = records(&state);
     assert_eq!(settled.iter().filter(|record| record.settlement == testing::Settlement::Reconciled).count(), 2);
-    assert_eq!(settled.iter().filter(|record| record.request_id == "sc27-killed").count(), 1, "never a duplicate");
+    assert_eq!(settled.iter().filter(|record| record.request_id == "sc27-window").count(), 1, "never a duplicate");
     fixture.sim.control().reconcile().await.expect("settle the sim's own side");
     assert_clean(&fixture.sim);
 }

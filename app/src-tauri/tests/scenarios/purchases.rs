@@ -61,6 +61,15 @@ async fn sc_01_a_checkout_is_created_once() {
     let again = support::start_purchase(&state, &fixture.opener, pass_1m()).await;
     assert_eq!(attempt_id(&again), attempt, "one attempt");
     assert_eq!(session_id(&again), session, "one checkout session");
+
+    // The processor's own books: one session, created once under the attempt's fixed key.
+    let attempts = persisted_attempts(&fixture.paths);
+    let key = attempts[0]["idempotency_key"].as_str().expect("the attempt's fixed key");
+    let report = fixture.sim.control().account_report(gateway_sim::SIM_ACCOUNT_ID).await.expect("read the account report");
+    assert_eq!(report["data"]["sessions"], 1, "the processor holds one session");
+    assert_eq!(report["data"]["session_ids"], json!([session]), "the one the app reads");
+    assert_eq!(report["data"]["client_keys"], json!([key]), "every creation try carried the attempt's fixed key");
+    assert_eq!(report["data"]["purchases"], 1, "one purchase");
     assert_clean(&fixture.sim);
 }
 
@@ -508,10 +517,39 @@ async fn sc_14_a_dispute_is_lost_then_won() {
     assert_clean(&fixture.sim);
 }
 
-// SC-15: a checkout that names another account is refused and the attempt is unchanged.
+// SC-15: a session reading that names another account's `client_reference_id` is refused and
+// the attempt is left unchanged.
 #[tokio::test]
-async fn sc_15_a_foreign_account_is_refused() {
+async fn sc_15_a_foreign_client_reference_is_refused() {
     let fixture = Fixture::start("sc15", support::sim_config()).await;
+    let state = fixture.state();
+    let started = support::start_purchase(&state, &fixture.opener, top_up(500)).await;
+    let attempt = attempt_id(&started);
+    let session = session_id(&started);
+
+    // The sim answers this one reading as though the checkout belonged to another account.
+    fixture.sim.control().claim_next_session_owner("another-person").await.expect("make the reading foreign");
+    let error = match testing::advance_purchase(&state, &fixture.opener, &attempt, false).await {
+        Ok(_) => panic!("the foreign checkout must be refused"),
+        Err(error) => error,
+    };
+    assert_eq!(error.code, "protocol", "the client refuses another account's checkout");
+
+    let attempts = persisted_attempts(&fixture.paths);
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(attempts[0]["state"]["state"], "awaiting_payment", "the attempt is unchanged");
+    assert_eq!(attempts[0]["state"]["session_id"], session.as_str(), "its checkout is kept");
+    // Still open: the next poll reads it again and resumes, rather than starting a new one.
+    let resumed = support::start_purchase(&state, &fixture.opener, top_up(500)).await;
+    assert_eq!(attempt_id(&resumed), attempt);
+    assert_clean(&fixture.sim);
+}
+
+// SC-15 (extra): a checkout creation that names another account is refused too; nothing is
+// created, and the attempt closes as refused.
+#[tokio::test]
+async fn sc_15_a_foreign_creation_account_is_refused() {
+    let fixture = Fixture::start("sc15-create", support::sim_config()).await;
     // The app's session names an account the sim's token does not: the checkout would credit
     // another person, so the gateway refuses it and nothing is created.
     let foreign = testing::AccountSession { account_id: "another-person".to_owned(), token: fixture.session.token.clone() };

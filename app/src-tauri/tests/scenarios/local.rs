@@ -32,6 +32,7 @@ async fn assert_local_chat(fixture: &Fixture, state: &testing::AppState, request
     assert_eq!(fixture.sim.requests_served(), before, "{request}: zero remote requests during the local chat");
     let list_after: Vec<String> = state.ai.local.models().await.expect("the local list").into_iter().map(|model| model.name).collect();
     assert_eq!(list_after, list_before, "{request}: the local model list is unchanged");
+    assert_clean(&fixture.sim);
 }
 
 /// The metered charge of one "hi" answer, for the debt condition.
@@ -191,6 +192,8 @@ async fn sc_72_the_mock_stopping_mid_answer_leaves_the_local_route_working() {
 
     let events = support::Events::default();
     let before = fixture.sim.requests_served();
+    // The counter handle outlives the mock, so the later local chat is still checked against it.
+    let counter = fixture.sim.request_counter();
     let task = support::spawn_turn(
         Arc::clone(&state),
         support::turn("sc72-remote", testing::Route::Metered, support::METERED_MODEL, "hi", false),
@@ -209,9 +212,11 @@ async fn sc_72_the_mock_stopping_mid_answer_leaves_the_local_route_working() {
     assert_eq!(support::records(&state)[0].request_state, testing::RequestState::Interrupted);
 
     // The local chat completes, and the panel's entitlement refresh reads unknown, not none.
+    let before_local = counter.served();
     let local = support::Events::default();
     support::drive(&state, support::turn("sc72-local", testing::Route::Local, LOCAL_MODEL, "hi", false), &local, cancel()).await;
     assert!(local.finished(), "{:?}", local.all());
+    assert_eq!(counter.served(), before_local, "the local chat made no request, even to the dead mock's address");
     state.account.refresh_entitlements(&state).await;
     assert_eq!(state.account.entitlements().time_pass, testing::TimePassState::Unknown, "the panel stays usable and says it does not know");
     assert_eq!(state.account.entitlements().credits, testing::CreditState::Unknown);
