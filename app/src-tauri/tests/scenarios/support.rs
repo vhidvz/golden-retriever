@@ -4,21 +4,32 @@
 //! identity service (PKCE, S256), writes `gateways.json` with the sim's loopback URLs, and
 //! builds the app's `AppState` in a temp directory with a clock the test moves by hand.
 //!
-//! T3.7 will read `BUDDY_SCENARIO_BASE_URL` and `BUDDY_SCENARIO_TOKEN` here to target staging
-//! and skip the scenarios that need fault control; the setup is kept in this file for that.
+//! With `BUDDY_SCENARIO_BASE_URL` and `BUDDY_SCENARIO_TOKEN` set, the same suite targets a
+//! staging server instead (T3.7): `gateways.json` names the staging gateways, the token is the
+//! test account's session, and the sim is never started, bound or driven. The scenarios that
+//! inject a `Fault` need the sim's fault control, which the real services do not have; the run
+//! re-executes its own binary with those scenarios filtered out, prints them as skipped, and
+//! never counts them as passing. The setup is kept in this file so both modes share it.
 
 #![allow(dead_code)] // Each scenario file uses the part it needs.
 
-use gateway_sim::{Route as SimRoute, SIM_ACCOUNT_ID, SIM_CLIENT_ID, ServerSettings, Sim, SimConfig, SimModel, SimPlan};
+use gateway_sim::{
+    Control, ControlCommand, ControlError, Fault, RequestCounter, Route as SimRoute, SIM_ACCOUNT_ID, SIM_CLIENT_ID, ServerSettings, Sim, SimConfig,
+    SimModel, SimPlan, Violation,
+};
 use golden_retriever_lib::testing::{
     self, AccountSession, AppState, ChatMessage, ChatTurn, FakeClock, ModelEvent, Opener, Paths, Purchase, Route, SecretToken,
 };
 use http_stub::{Reply, Stub};
+use std::fmt;
+use std::io::Write;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Once, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Notify;
+use url::{Host, Url};
 
 /// The metered catalogue model: a 100-token cap at one micro-dollar per million tokens, so
 /// one answer's four completion tokens cost four micro-dollars upstream and six charged.
@@ -41,12 +52,657 @@ pub const LOCAL_TAGS: &str = r#"{"models":[
      "details":{"family":"gemma","parameter_size":"4B","quantization_level":"Q4_K_M"}}
 ]}"#;
 
+// --- The run's target: the in-process sim, or a staging server (T3.7) ---------------------
+
+/// The staging server's root. Its gateways are at `models/v1` and `pay`, and its test-control
+/// plane at `sim`.
+pub const BASE_URL_VAR: &str = "BUDDY_SCENARIO_BASE_URL";
+/// The staging test account's bearer token.
+pub const TOKEN_VAR: &str = "BUDDY_SCENARIO_TOKEN";
+/// Internal: marks the process a staging run re-executes, so it does not re-execute again.
+pub const STAGING_CHILD_VAR: &str = "BUDDY_SCENARIO_STAGING_CHILD";
+
+/// Where this run of the suite points.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RunTarget {
+    /// The in-process sim, the default.
+    Sim,
+    /// A staging server, named by the environment.
+    Staging(StagingTarget),
+}
+
+/// The staging server this run points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingTarget {
+    /// The server root, with a trailing slash so its paths join beneath it.
+    pub base_url: Url,
+    /// The test account's bearer token. Its `Debug` and `Display` never print the value.
+    pub token: SecretToken,
+}
+
+/// Why the environment does not name a run target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetError {
+    EmptyBaseUrl,
+    EmptyToken,
+    MissingToken,
+    TokenWithoutBaseUrl,
+    InvalidBaseUrl,
+}
+
+impl fmt::Display for TargetError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let message = match self {
+            TargetError::EmptyBaseUrl => "BUDDY_SCENARIO_BASE_URL is set but empty: an empty address is not a staging target",
+            TargetError::EmptyToken => "BUDDY_SCENARIO_TOKEN is set but empty: an empty token is not a session",
+            TargetError::MissingToken => "BUDDY_SCENARIO_BASE_URL is set but BUDDY_SCENARIO_TOKEN is not: a staging run needs its account token",
+            TargetError::TokenWithoutBaseUrl => "BUDDY_SCENARIO_TOKEN is set but BUDDY_SCENARIO_BASE_URL is not: a token alone names no server",
+            TargetError::InvalidBaseUrl => {
+                "BUDDY_SCENARIO_BASE_URL is not an https address (or a loopback http one) without a placeholder host, credentials or a query"
+            }
+        };
+        formatter.write_str(message)
+    }
+}
+
+/// Reads the suite's target from the two environment values. Both absent is the sim; both
+/// present is staging; anything else is an error, never a silent fall back to the sim.
+pub fn select_target(base: Option<&str>, token: Option<&str>) -> Result<RunTarget, TargetError> {
+    match (base, token) {
+        (None, None) => Ok(RunTarget::Sim),
+        (None, Some(token)) if token.trim().is_empty() => Err(TargetError::EmptyToken),
+        (None, Some(_)) => Err(TargetError::TokenWithoutBaseUrl),
+        (Some(base), _) if base.trim().is_empty() => Err(TargetError::EmptyBaseUrl),
+        (Some(_), None) => Err(TargetError::MissingToken),
+        (Some(_), Some(token)) if token.trim().is_empty() => Err(TargetError::EmptyToken),
+        (Some(base), Some(token)) => {
+            let base_url = staging_base_url(base)?;
+            let token = SecretToken::new(token).ok_or(TargetError::EmptyToken)?;
+            Ok(RunTarget::Staging(StagingTarget { base_url, token }))
+        }
+    }
+}
+
+/// The process's target as read from the environment, once.
+fn target_result() -> Result<RunTarget, TargetError> {
+    static TARGET: OnceLock<Result<RunTarget, TargetError>> = OnceLock::new();
+    TARGET
+        .get_or_init(|| {
+            let base = std::env::var(BASE_URL_VAR).ok();
+            let token = std::env::var(TOKEN_VAR).ok();
+            select_target(base.as_deref(), token.as_deref())
+        })
+        .clone()
+}
+
+/// The process's target. An invalid environment stops the run instead of quietly running the
+/// sim: a staging url that was not set is not a target.
+pub fn target() -> RunTarget {
+    target_result().unwrap_or_else(|error| panic!("the scenario suite's target is invalid: {error}"))
+}
+
+/// The staging root: https, or loopback http; no placeholder host, credentials, query or
+/// fragment; a path is kept and given a trailing slash so the routes join beneath it.
+fn staging_base_url(text: &str) -> Result<Url, TargetError> {
+    let mut url = Url::parse(text.trim()).map_err(|_| TargetError::InvalidBaseUrl)?;
+    let host = url.host_str().ok_or(TargetError::InvalidBaseUrl)?.to_ascii_lowercase();
+    let placeholder = ["example.com", "example.org", "example.net"].iter().any(|name| host == *name || host.ends_with(&format!(".{name}")))
+        || [".example", ".invalid", ".test"].iter().any(|suffix| host.ends_with(suffix))
+        || ["example", "invalid", "test"].contains(&host.as_str());
+    if placeholder || !url.username().is_empty() || url.password().is_some() || url.query().is_some() || url.fragment().is_some() {
+        return Err(TargetError::InvalidBaseUrl);
+    }
+    match url.scheme() {
+        "https" => {}
+        "http" if is_loopback_url(&url) => {}
+        _ => return Err(TargetError::InvalidBaseUrl),
+    }
+    if !url.path().ends_with('/') {
+        let path = format!("{}/", url.path());
+        url.set_path(&path);
+    }
+    Ok(url)
+}
+
+fn is_loopback_url(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Ipv4(address)) => address.is_loopback(),
+        Some(Host::Ipv6(address)) => address.is_loopback(),
+        Some(Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        None => false,
+    }
+}
+
+/// Every scenario test the suite runs, sorted by name.
+pub const ALL_SCENARIOS: &[&str] = &[
+    "sc_01_a_checkout_is_created_once",
+    "sc_02_paid_by_card_grants_access",
+    "sc_03_a_declined_card_then_a_paid_one_fulfils_once",
+    "sc_04_an_expired_checkout_closes_the_attempt",
+    "sc_05_a_delayed_payment_survives_a_restart_and_fulfils_once",
+    "sc_06_a_failed_delayed_payment_grants_nothing",
+    "sc_07_duplicate_and_reordered_webhooks_fulfil_once",
+    "sc_08_a_dropped_webhook_is_repaired_by_the_reading_or_reconciliation",
+    "sc_09_paid_after_expired_wins",
+    "sc_10_a_killed_purchase_never_creates_a_second_session",
+    "sc_11_a_second_pass_extends_the_first",
+    "sc_12_a_wrong_local_clock_never_moves_the_pass",
+    "sc_13_a_refund_can_leave_the_balance_negative",
+    "sc_13_a_refund_shortens_or_ends_a_pass",
+    "sc_13_refunds_are_partial_then_full_and_once_each",
+    "sc_14_a_dispute_is_lost_then_won",
+    "sc_15_a_foreign_client_reference_is_refused",
+    "sc_15_a_foreign_creation_account_is_refused",
+    "sc_16_a_price_that_is_not_the_owners_is_not_offered",
+    "sc_17_buy_twice_resumes_the_open_attempt",
+    "sc_20_a_top_up_shows_the_balance_and_the_activity",
+    "sc_21_a_fallback_answer_keeps_both_models_and_the_streamed_cost",
+    "sc_22_a_reservation_that_does_not_fit_is_refused_with_the_amount_needed",
+    "sc_23_the_second_answer_after_the_balance_falls_is_refused",
+    "sc_24_a_second_concurrent_answer_is_refused",
+    "sc_25_a_stopped_answer_is_reconciled_from_the_generation_record",
+    "sc_26_a_cut_stream_is_interrupted_and_reconciled",
+    "sc_26_a_mid_stream_error_frame_is_failed_and_reconciled",
+    "sc_27_a_killed_answer_is_abandoned_and_never_checked",
+    "sc_27_an_identified_answer_left_open_by_a_crash_reconciles",
+    "sc_28_a_reported_cost_that_differs_is_kept_logged_and_the_server_wins",
+    "sc_29_a_missing_generation_record_is_checked_on_schedule_then_unavailable",
+    "sc_30_a_pass_answer_draws_the_allowance_and_costs_nothing",
+    "sc_31_an_exhausted_allowance_refuses_the_pass_but_not_the_credit",
+    "sc_32_a_gap_starts_a_new_chain",
+    "sc_32_the_allowance_window_resets_and_an_extension_continues_the_chain",
+    "sc_33_a_pass_that_ends_during_use_stops_the_next_answer",
+    "sc_34_a_model_above_the_pass_ceiling_is_metered",
+    "sc_40_a_remote_tool_call_runs_once_and_the_answer_follows",
+    "sc_41_a_fragmented_tool_call_is_reassembled",
+    "sc_42_a_local_tool_call_gets_a_synthesized_id",
+    "sc_43_the_last_round_forbids_tools_and_answers",
+    "sc_44_bad_tool_calls_become_error_results",
+    "sc_60_failures_before_the_stream_map_to_their_codes",
+    "sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating",
+    "sc_63_a_failing_processor_reads_as_unavailable_and_changes_nothing",
+    "sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides",
+    "sc_65_a_route_with_sales_off_keeps_the_other_routes",
+    "sc_66_a_route_with_its_service_off_hides_its_models",
+    "sc_70_a_local_chat_ignores_each_remote_failure",
+    "sc_71_a_local_chat_under_every_remote_failure_at_once",
+    "sc_72_the_mock_stopping_mid_answer_leaves_the_local_route_working",
+    "the_app_runs_without_tauri",
+];
+
+/// The scenarios that inject a `Fault`, sorted by name. They need the sim's fault control,
+/// which the real services do not have, so a staging run skips them and lists them as skipped.
+pub const FAULT_SCENARIOS: &[&str] = &[
+    "sc_01_a_checkout_is_created_once",
+    "sc_07_duplicate_and_reordered_webhooks_fulfil_once",
+    "sc_08_a_dropped_webhook_is_repaired_by_the_reading_or_reconciliation",
+    "sc_12_a_wrong_local_clock_never_moves_the_pass",
+    "sc_13_refunds_are_partial_then_full_and_once_each",
+    "sc_21_a_fallback_answer_keeps_both_models_and_the_streamed_cost",
+    "sc_24_a_second_concurrent_answer_is_refused",
+    "sc_26_a_cut_stream_is_interrupted_and_reconciled",
+    "sc_26_a_mid_stream_error_frame_is_failed_and_reconciled",
+    "sc_27_a_killed_answer_is_abandoned_and_never_checked",
+    "sc_27_an_identified_answer_left_open_by_a_crash_reconciles",
+    "sc_29_a_missing_generation_record_is_checked_on_schedule_then_unavailable",
+    "sc_32_a_gap_starts_a_new_chain",
+    "sc_32_the_allowance_window_resets_and_an_extension_continues_the_chain",
+    "sc_33_a_pass_that_ends_during_use_stops_the_next_answer",
+    "sc_41_a_fragmented_tool_call_is_reassembled",
+    "sc_60_failures_before_the_stream_map_to_their_codes",
+    "sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating",
+    "sc_63_a_failing_processor_reads_as_unavailable_and_changes_nothing",
+    "sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides",
+    "sc_65_a_route_with_sales_off_keeps_the_other_routes",
+    "sc_66_a_route_with_its_service_off_hides_its_models",
+    "sc_70_a_local_chat_ignores_each_remote_failure",
+    "sc_71_a_local_chat_under_every_remote_failure_at_once",
+    "sc_72_the_mock_stopping_mid_answer_leaves_the_local_route_working",
+];
+
+/// The libtest arguments that filter the fault scenarios out of a re-executed staging run.
+pub fn skip_arguments() -> Vec<String> {
+    let mut arguments = Vec::with_capacity(FAULT_SCENARIOS.len() * 2);
+    for name in FAULT_SCENARIOS {
+        arguments.push("--skip".to_owned());
+        arguments.push((*name).to_owned());
+    }
+    arguments
+}
+
+/// What a staging run executes and what it skips, and the summary it prints.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingSummary {
+    pub base_url: String,
+    pub date: String,
+    pub executed: Vec<&'static str>,
+    pub skipped: Vec<&'static str>,
+}
+
+impl StagingSummary {
+    /// The run's plan: every scenario less the fault-based ones, which are only skipped.
+    pub fn new(target: &StagingTarget, date: String) -> StagingSummary {
+        let executed = ALL_SCENARIOS.iter().copied().filter(|name| !FAULT_SCENARIOS.contains(name)).collect();
+        StagingSummary { base_url: target.base_url.as_str().to_owned(), date, executed, skipped: FAULT_SCENARIOS.to_vec() }
+    }
+
+    /// The summary and the skip list. The skipped scenarios are named one per line and are
+    /// not counted in the executed total, so the run can never read them as passing.
+    pub fn text(&self) -> String {
+        let mut text = format!(
+            "staging run against {} on {} (UTC)\n{} scenarios execute; {} skipped and not counted as passed:\n",
+            self.base_url,
+            self.date,
+            self.executed.len(),
+            self.skipped.len()
+        );
+        for name in &self.skipped {
+            text.push_str(&format!("  - {name}\n"));
+        }
+        text
+    }
+}
+
+/// The UTC calendar day of a Unix instant, as `YYYY-MM-DD`.
+pub fn utc_date(unix: i64) -> String {
+    let (year, month, day) = civil_from_days(unix.div_euclid(86_400));
+    format!("{year:04}-{month:02}-{day:02}")
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |elapsed| i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+}
+
+/// Writes past libtest's per-test capture: the summary belongs to the run, not to one test.
+fn write_stderr(text: &str) {
+    let mut stderr = std::io::stderr().lock();
+    let _ = stderr.write_all(text.as_bytes());
+    let _ = stderr.flush();
+}
+
+/// A staging run re-executes its own test binary with the fault scenarios filtered out, so
+/// libtest reports them as filtered rather than passed. This process prints the summary and
+/// the skip list, runs the child, and exits with its status; the child (marked by the
+/// environment) does the actual work. The sim is never started, bound or driven.
+pub fn exec_staging_once() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        if std::env::var_os(STAGING_CHILD_VAR).is_some() {
+            // The child the staging summary launched: it runs the scenarios.
+            return;
+        }
+        let target = match target_result() {
+            Ok(RunTarget::Staging(target)) => target,
+            Ok(RunTarget::Sim) => return,
+            Err(error) => {
+                write_stderr(&format!("the scenario suite's target is invalid: {error}\n"));
+                std::process::exit(2);
+            }
+        };
+        let summary = StagingSummary::new(&target, utc_date(now_unix()));
+        write_stderr(&summary.text());
+        let arguments: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+        let serial = arguments.iter().any(|argument| argument.to_string_lossy().starts_with("--test-threads"));
+        let executable = std::env::current_exe().unwrap_or_else(|error| {
+            write_stderr(&format!("the staging run could not find its own test binary: {error}\n"));
+            std::process::exit(1);
+        });
+        let mut command = Command::new(executable);
+        command.args(&arguments);
+        command.args(skip_arguments());
+        // The scenarios share one staging account and assert its balances, passes and request
+        // counts, so they run one at a time.
+        if !serial {
+            command.arg("--test-threads=1");
+        }
+        command.env(STAGING_CHILD_VAR, "1");
+        let status = command.status().unwrap_or_else(|error| {
+            write_stderr(&format!("the staging run could not re-run the scenario suite: {error}\n"));
+            std::process::exit(1);
+        });
+        std::process::exit(status.code().unwrap_or(1));
+    });
+}
+
+// --- The backend: the in-process sim, or the staging server's test-control plane -----------
+
+/// What a scenario drives: the in-process sim's control endpoint and books, or the staging
+/// server's test-control plane and operator report.
+pub enum SimTarget {
+    Local(Sim),
+    Staging(StagingSim),
+}
+
+impl SimTarget {
+    /// The typed control client: the sim's own, or the staging test-control plane's.
+    pub fn control(&self) -> ControlTarget {
+        match self {
+            SimTarget::Local(sim) => ControlTarget::Local(sim.control()),
+            SimTarget::Staging(staging) => ControlTarget::Staging(StagingControl::new(staging)),
+        }
+    }
+
+    /// The requests served, for the local-independence and request-count assertions.
+    pub fn requests_served(&self) -> u64 {
+        match self {
+            SimTarget::Local(sim) => sim.requests_served(),
+            SimTarget::Staging(staging) => staging.report().requests_served,
+        }
+    }
+
+    /// The same counter as a handle that outlives the sim (SC-72).
+    pub fn request_counter(&self) -> CounterHandle {
+        match self {
+            SimTarget::Local(sim) => CounterHandle::Local(sim.request_counter()),
+            SimTarget::Staging(staging) => CounterHandle::Staging(Box::new(staging.clone())),
+        }
+    }
+
+    /// The invariants the server checks; a scenario asserts this is empty at the end.
+    pub fn check_invariants(&self) -> Vec<Violation> {
+        match self {
+            SimTarget::Local(sim) => sim.check_invariants(),
+            SimTarget::Staging(staging) => staging.report().violations,
+        }
+    }
+
+    /// The root the gateways are joined to: the sim's loopback root or the staging server.
+    pub fn base_url(&self) -> Url {
+        match self {
+            SimTarget::Local(sim) => sim.base_url(),
+            SimTarget::Staging(staging) => staging.base_url.clone(),
+        }
+    }
+}
+
+/// The staging server's test-control plane: `POST /sim/control` takes the same command bodies
+/// the sim's endpoint takes, and `GET /sim/report` is the staging-only operator report (the
+/// requests served and the SRV invariants over the real ledger; P5).
+#[derive(Clone)]
+pub struct StagingSim {
+    base_url: Url,
+    token: SecretToken,
+    control_endpoint: Url,
+    report_url: Url,
+    client: reqwest::Client,
+}
+
+impl StagingSim {
+    pub fn new(base_url: Url, token: SecretToken) -> StagingSim {
+        let control_endpoint = base_url.join("sim/control").expect("a valid staging control path");
+        let report_url = base_url.join("sim/report").expect("a valid staging report path");
+        let client = staging_client(&base_url);
+        StagingSim { base_url, token, control_endpoint, report_url, client }
+    }
+
+    /// The operator report. The scenarios' assertions are synchronous, so it runs on its own
+    /// thread and runtime instead of blocking the test's runtime.
+    fn report(&self) -> StagingReport {
+        let url = self.report_url.clone();
+        let token = self.token.expose().to_owned();
+        let loopback = is_loopback_url(&self.base_url);
+        let body = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("build the staging report runtime");
+            runtime.block_on(async move {
+                let response = staging_client_for(loopback).get(url).bearer_auth(token).send().await.expect("reach the staging operator report");
+                assert_eq!(response.status(), reqwest::StatusCode::OK, "the staging operator report answers");
+                response.json::<serde_json::Value>().await.expect("the staging operator report is JSON")
+            })
+        })
+        .join()
+        .expect("the staging operator report finishes");
+        StagingReport::from_json(&body)
+    }
+}
+
+/// The staging operator report: the requests the server served and the SRV invariants over
+/// the real ledger.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StagingReport {
+    pub requests_served: u64,
+    pub violations: Vec<Violation>,
+}
+
+impl StagingReport {
+    /// Parses the report's JSON. A violation names its invariant with a static id, so the
+    /// names are leaked; a report holds at most a handful and this is test code.
+    pub fn from_json(value: &serde_json::Value) -> StagingReport {
+        let requests_served = value["requests_served"].as_u64().expect("the staging report carries requests_served");
+        let violations = value["violations"]
+            .as_array()
+            .expect("the staging report carries violations")
+            .iter()
+            .map(|row| {
+                let invariant = row["invariant"].as_str().expect("a violation names its invariant");
+                let detail = row["detail"].as_str().expect("a violation says what broke");
+                Violation::new(Box::leak(invariant.to_owned().into_boxed_str()), detail.to_owned())
+            })
+            .collect();
+        StagingReport { requests_served, violations }
+    }
+}
+
+/// The request counter, which outlives the sim in SC-72.
+pub enum CounterHandle {
+    Local(RequestCounter),
+    Staging(Box<StagingSim>),
+}
+
+impl CounterHandle {
+    pub fn served(&self) -> u64 {
+        match self {
+            CounterHandle::Local(counter) => counter.served(),
+            CounterHandle::Staging(staging) => staging.report().requests_served,
+        }
+    }
+}
+
+/// The typed control client for the run's backend.
+pub enum ControlTarget {
+    Local(Control),
+    Staging(StagingControl),
+}
+
+/// A command the real services have no equivalent for. The scenarios that use one are
+/// fault-based and filtered out of a staging run; a stray call fails loudly instead of
+/// pretending staging obeyed it.
+fn staging_has_no(what: &str) -> ControlError {
+    ControlError::Refused { status: 501, body: format!("the staging server has no {what}; the scenario that needs it must be skipped on staging") }
+}
+
+impl ControlTarget {
+    pub async fn set_fault(&self, fault: Fault) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.set_fault(fault).await,
+            ControlTarget::Staging(_) => Err(staging_has_no("fault control")),
+        }
+    }
+
+    pub async fn clear_faults(&self) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.clear_faults().await,
+            ControlTarget::Staging(_) => Err(staging_has_no("fault control")),
+        }
+    }
+
+    pub async fn fail_next_webhook_delivery(&self) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.fail_next_webhook_delivery().await,
+            ControlTarget::Staging(_) => Err(staging_has_no("fault control")),
+        }
+    }
+
+    pub async fn always_call_tools(&self, on: bool) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.always_call_tools(on).await,
+            ControlTarget::Staging(_) => Err(staging_has_no("a scripted model")),
+        }
+    }
+
+    pub async fn report_next_generation_cost(&self, micro: i64) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.report_next_generation_cost(micro).await,
+            ControlTarget::Staging(_) => Err(staging_has_no("a scripted generation record")),
+        }
+    }
+
+    pub async fn account_report(&self, account_id: &str) -> Result<serde_json::Value, ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.account_report(account_id).await,
+            ControlTarget::Staging(control) => control.send(&ControlCommand::AccountReport { account_id: account_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn claim_next_session_owner(&self, account_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.claim_next_session_owner(account_id).await,
+            ControlTarget::Staging(_) => Err(staging_has_no("a scripted session reading")),
+        }
+    }
+
+    pub async fn pay(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.pay(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Pay { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn decline(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.decline(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Decline { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn pay_async(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.pay_async(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::PayAsync { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn async_succeed(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.async_succeed(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::AsyncSucceed { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn async_fail(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.async_fail(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::AsyncFail { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn expire(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.expire(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Expire { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn refund(&self, session_id: &str, amount_cents: i64) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.refund(session_id, amount_cents).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Refund { session_id: session_id.to_owned(), amount_cents }).await,
+        }
+    }
+
+    pub async fn dispute(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.dispute(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Dispute { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn dispute_lost(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.dispute_lost(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::DisputeLost { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn dispute_won(&self, session_id: &str) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.dispute_won(session_id).await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::DisputeWon { session_id: session_id.to_owned() }).await,
+        }
+    }
+
+    pub async fn reconcile(&self) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.reconcile().await,
+            ControlTarget::Staging(control) => control.done(ControlCommand::Reconcile).await,
+        }
+    }
+}
+
+/// The staging test-control client: the sim's command bodies, bearer-authenticated.
+pub struct StagingControl {
+    endpoint: Url,
+    token: SecretToken,
+    client: reqwest::Client,
+}
+
+impl StagingControl {
+    fn new(staging: &StagingSim) -> StagingControl {
+        StagingControl { endpoint: staging.control_endpoint.clone(), token: staging.token.clone(), client: staging.client.clone() }
+    }
+
+    /// Sends one command and returns its JSON answer (the account report's body; `null` for
+    /// a command that answers no content).
+    pub async fn send(&self, command: &ControlCommand) -> Result<serde_json::Value, ControlError> {
+        let response = self.client.post(self.endpoint.clone()).bearer_auth(self.token.expose()).json(command).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(ControlError::Refused { status: status.as_u16(), body: response.text().await.unwrap_or_default() });
+        }
+        let bytes = response.bytes().await?;
+        if bytes.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&bytes)
+            .map_err(|error| ControlError::Refused { status: status.as_u16(), body: format!("the staging control answer is not JSON: {error}") })
+    }
+
+    async fn done(&self, command: ControlCommand) -> Result<(), ControlError> {
+        self.send(&command).await.map(|_| ())
+    }
+}
+
+/// The staging test account's session: the token is the bearer the run was given, and the
+/// identity service's userinfo names the account its checkouts must credit.
+pub async fn staging_session(target: &StagingTarget) -> AccountSession {
+    let url = target.base_url.join("id/userinfo").expect("a valid staging userinfo path");
+    let response =
+        staging_client(&target.base_url).get(url).bearer_auth(target.token.expose()).send().await.expect("reach the staging identity service");
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "the staging token is a live session");
+    let body: serde_json::Value = response.json().await.expect("the staging userinfo is JSON");
+    let account_id = body["sub"].as_str().expect("the staging userinfo names the account").to_owned();
+    AccountSession { account_id, token: target.token.clone() }
+}
+
+/// An HTTP client for the staging server: loopback bypasses the system proxy, as the sim's
+/// own clients do; a deployed server may use it.
+fn staging_client(base_url: &Url) -> reqwest::Client {
+    staging_client_for(is_loopback_url(base_url))
+}
+
+fn staging_client_for(loopback: bool) -> reqwest::Client {
+    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    let builder = if loopback { builder.no_proxy() } else { builder };
+    builder.build().expect("build the staging HTTP client")
+}
+
+// --- The fixture ---------------------------------------------------------------------------
+
 /// The pieces every scenario needs: a temp directory, a running sim with a signed-in test
 /// account, the app's paths and a clock the test moves.
 pub struct Fixture {
     pub dir: TempDir,
     pub paths: Paths,
-    pub sim: Sim,
+    pub sim: SimTarget,
     pub session: AccountSession,
     pub clock: Arc<FakeClock>,
     pub opener: testing::TestOpener,
@@ -60,17 +716,28 @@ impl Fixture {
         fixture
     }
 
-    /// The same, with no `gateways.json`: the "not set up" state.
+    /// The same, with no `gateways.json`: the "not set up" state. In a staging run no sim is
+    /// started; the fixture holds the staging server and the token's session instead.
     pub async fn bare(tag: &str, config: SimConfig) -> Fixture {
+        exec_staging_once();
         let dir = TempDir::new(tag);
         let paths = testing::paths_in(&dir.0).expect("the scenario paths");
-        let sim = Sim::start(config).await;
-        // A long token lifetime so a scenario may move the sim's clock weeks ahead without
-        // the access token expiring (the pass scenarios do).
-        sim.control().set_token_lifetimes(90 * 24 * 60 * 60, 90 * 24 * 60 * 60).await.expect("set the token lifetimes");
-        let session = sign_in(&sim).await;
         let clock = Arc::new(FakeClock::new(1_700_000_000, 0.0));
-        Fixture { dir, paths, sim, session, clock, opener: testing::TestOpener::new() }
+        let opener = testing::TestOpener::new();
+        match target() {
+            RunTarget::Sim => {
+                let sim = Sim::start(config).await;
+                // A long token lifetime so a scenario may move the sim's clock weeks ahead
+                // without the access token expiring (the pass scenarios do).
+                sim.control().set_token_lifetimes(90 * 24 * 60 * 60, 90 * 24 * 60 * 60).await.expect("set the token lifetimes");
+                let session = sign_in(&sim).await;
+                Fixture { dir, paths, sim: SimTarget::Local(sim), session, clock, opener }
+            }
+            RunTarget::Staging(staging) => {
+                let session = staging_session(&staging).await;
+                Fixture { dir, paths, sim: SimTarget::Staging(StagingSim::new(staging.base_url, staging.token)), session, clock, opener }
+            }
+        }
     }
 
     /// The state a scenario drives, with a dead local runtime.
@@ -208,24 +875,25 @@ fn query_value(url: &str, name: &str) -> Option<String> {
     })
 }
 
-/// Writes `gateways.json` with the sim's model and payment URLs, as the person's setup would.
-pub fn write_gateways(paths: &Paths, sim: &Sim) {
+/// Writes `gateways.json` with the target's model and payment URLs, as the person's setup
+/// would: the sim's loopback URLs, or the staging server's.
+pub fn write_gateways(paths: &Paths, sim: &SimTarget) {
     write_gateways_with_top_up_min(paths, sim, 500);
 }
 
 /// The same file with an explicit top-up minimum (SC-23 needs a one-cent top-up).
-pub fn write_gateways_with_top_up_min(paths: &Paths, sim: &Sim, min_cents: i64) {
+pub fn write_gateways_with_top_up_min(paths: &Paths, sim: &SimTarget, min_cents: i64) {
     let pay = sim.base_url().join("pay").expect("a valid payments url");
     write_gateways_with(paths, sim, pay.as_str(), min_cents);
 }
 
-/// The same file with the payment gateway at another loopback address (SC-61 points it at a
-/// dead port and then back at the sim).
-pub fn write_gateways_with_payment_base(paths: &Paths, sim: &Sim, payment_base: &str) {
+/// The same file with the payment gateway at another address (SC-61 points it at a dead port
+/// and then back at the sim).
+pub fn write_gateways_with_payment_base(paths: &Paths, sim: &SimTarget, payment_base: &str) {
     write_gateways_with(paths, sim, payment_base, 500);
 }
 
-fn write_gateways_with(paths: &Paths, sim: &Sim, payment_base: &str, min_cents: i64) {
+fn write_gateways_with(paths: &Paths, sim: &SimTarget, payment_base: &str, min_cents: i64) {
     let models = sim.base_url().join("models/v1").expect("a valid models url");
     let text = serde_json::json!({
         "model_gateway": { "base_url": models.as_str(), "contract": "v1" },
@@ -385,7 +1053,7 @@ pub fn session_id(view: &serde_json::Value) -> String {
 }
 
 /// Starts a purchase, lets the person pay on the hosted page, and reads the confirmation.
-pub async fn buy(state: &AppState, sim: &Sim, opener: &dyn Opener, purchase: Purchase) -> (String, String) {
+pub async fn buy(state: &AppState, sim: &SimTarget, opener: &dyn Opener, purchase: Purchase) -> (String, String) {
     let started = start_purchase(state, opener, purchase).await;
     let attempt = attempt_id(&started);
     let session = session_id(&started);
@@ -396,14 +1064,14 @@ pub async fn buy(state: &AppState, sim: &Sim, opener: &dyn Opener, purchase: Pur
 }
 
 /// Tops the account up and lets the balance reach the app's entitlement view.
-pub async fn top_up(state: &AppState, sim: &Sim, opener: &dyn Opener, cents: i64) -> (String, String) {
+pub async fn top_up(state: &AppState, sim: &SimTarget, opener: &dyn Opener, cents: i64) -> (String, String) {
     let bought = buy(state, sim, opener, Purchase::TopUp { amount_cents: cents }).await;
     state.account.refresh_entitlements(state).await;
     bought
 }
 
 /// Buys a pass and reports its server-side end from the entitlement view.
-pub async fn buy_pass(state: &AppState, sim: &Sim, opener: &dyn Opener, plan_key: &str) -> i64 {
+pub async fn buy_pass(state: &AppState, sim: &SimTarget, opener: &dyn Opener, plan_key: &str) -> i64 {
     buy(state, sim, opener, Purchase::TimePass { plan: plan_key.to_owned() }).await;
     state.account.refresh_entitlements(state).await;
     expires_at(state)
@@ -417,10 +1085,11 @@ pub fn expires_at(state: &AppState) -> i64 {
     }
 }
 
-/// Every invariant the sim checks; a scenario asserts this is empty at the end.
-pub fn assert_clean(sim: &Sim) {
+/// Every invariant the server checks; a scenario asserts this is empty at the end. In a
+/// staging run it is the staging operator endpoint's report over the real ledger.
+pub fn assert_clean(sim: &SimTarget) {
     let violations = sim.check_invariants();
-    assert!(violations.is_empty(), "the sim reports invariant violations: {violations:?}");
+    assert!(violations.is_empty(), "the server reports invariant violations: {violations:?}");
 }
 
 // --- The sim's own arithmetic, for asserting what it charged -------------------------------
