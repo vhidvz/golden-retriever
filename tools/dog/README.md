@@ -203,10 +203,12 @@ blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out 
 | `--fixture` | Build the throwaway fixture body (`fixture_model.py`). Exactly one of `--fixture` / `--model` is required. |
 | `--model <blend>` | Load the sourced rig instead; needs a bone map that names its bones (below). |
 | `--clip <name>` | Bake only that clip from the poses file. |
+| `--clips a,b,c` | Bake just these clips, in the poses file's order, into one set. |
 | `--stage <growth>` | Override the poses file's growth (default: the file's). |
 | `--fps N`, `--frames N` | Override each clip's recorded rate/count (the integration check keeps itself quick this way); frames are resampled from the recording by time. |
 | `--adult-height N` | The adult's standing height in pixels; default 672. The frame size and `bake_height_px` scale with it. |
 | `--samples N` | Cycles samples; default 4 for the fixture, 32 for a model. |
+| `--denoise` | Denoise each frame (OpenImageDenoise), so a low sample count can stand. |
 | `--bone-map <json>` | The channel-to-bone map for `--model`. |
 | `--coat N` | For `--model`: grow a curve coat of N strands on every posed frame (`body/coat.py`). The sculpt's painted fur is the skin; the coat is what makes the silhouette fluffy. Each frame rebuilds it from the armature-deformed mesh, because hair curves cannot carry a deform modifier. |
 

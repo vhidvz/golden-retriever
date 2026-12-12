@@ -21,6 +21,7 @@ import sys
 
 import bmesh
 import bpy
+import numpy as np
 from bpy_extras.object_utils import world_to_camera_view
 from mathutils import Quaternion, Vector
 
@@ -75,6 +76,8 @@ def parse_args(argv):
     parser.add_argument("--out", required=True, help="the set directory to write")
     parser.add_argument("--fixture", action="store_true", help="build the fixture body")
     parser.add_argument("--clip", default=None, help="bake only this clip")
+    parser.add_argument("--clips", default=None,
+                        help="comma-separated clip names to bake from the poses file")
     parser.add_argument("--stage", type=float, default=None, help="growth override, 0..1")
     parser.add_argument("--fps", type=float, default=None, help="override each clip's rate")
     parser.add_argument("--frames", type=int, default=None, help="override each clip's count")
@@ -85,6 +88,8 @@ def parse_args(argv):
     parser.add_argument("--model", default=None, help="a .blend with the sourced rig")
     parser.add_argument("--coat", type=int, default=0,
                         help="grow a curve coat of N strands on each posed frame (model mode)")
+    parser.add_argument("--denoise", action="store_true",
+                        help="denoise each frame (OpenImageDenoise); lets a low sample count stand")
     args = parser.parse_args(argv)
 
     if args.fixture == (args.model is not None):
@@ -278,7 +283,7 @@ def _add_light(scene, name, location, energy, size):
     return obj
 
 
-def _setup_render(scene, res_x, res_y, samples):
+def _setup_render(scene, res_x, res_y, samples, denoise=False):
     scene.render.engine = "CYCLES"
     scene.render.resolution_x = res_x
     scene.render.resolution_y = res_y
@@ -290,7 +295,7 @@ def _setup_render(scene, res_x, res_y, samples):
     scene.render.image_settings.quality = 90
     scene.cycles.device = "CPU"
     scene.cycles.samples = samples
-    scene.cycles.use_denoising = False
+    scene.cycles.use_denoising = denoise
     scene.cycles.max_bounces = 4
     scene.cycles.transparent_max_bounces = 4
     # Standard (not AgX) so a frame's colors are what the material says and the app draws them
@@ -467,6 +472,11 @@ def bake(args):
         clips = [clip for clip in clips if clip.get("name") == args.clip]
         if not clips:
             die(f"clip \"{args.clip}\" is not in {args.poses}")
+    if args.clips is not None:
+        wanted = {name.strip() for name in args.clips.split(",") if name.strip()}
+        clips = [clip for clip in clips if clip.get("name") in wanted]
+        if not clips:
+            die(f"none of --clips {args.clips!r} is in {args.poses}")
     if not clips:
         die(f"poses file {args.poses} has no clips to bake")
     # A clip name becomes a directory name; the checker's guard applies before the first write.
@@ -481,7 +491,7 @@ def bake(args):
     res_x = int(round(FRAME_WIDTH_FACTOR * adult_height))
     res_y = int(round(FRAME_HEIGHT_FACTOR * adult_height))
     samples = args.samples if args.samples is not None else (4 if args.fixture else 32)
-    _setup_render(scene, res_x, res_y, samples)
+    _setup_render(scene, res_x, res_y, samples, args.denoise)
 
     adult_world_height = model["adult_height"]
     ground_z = model["ground_z"]
@@ -506,6 +516,10 @@ def bake(args):
     px_per_unit = bake_height_px / max(stage_height, 1e-6)
 
     os.makedirs(args.out, exist_ok=True)
+    builder = None
+    if args.coat:
+        import coat
+        builder = coat.CoatBuilder(model["body"], args.coat, px_per_unit, COAT_FORWARD, COAT_UP)
     manifest_clips = []
     timings = []
     for clip in clips:
@@ -536,16 +550,14 @@ def bake(args):
         for index in range(entry["frames"]):
             apply_frame(model, _source_frame(clip, index, fps), growth)
             bpy.context.view_layer.update()
-            hair = temporary = None
-            if args.coat:
-                hair, temporary = _frame_coat(scene, model, args.coat, px_per_unit)
+            hair = None
+            if builder is not None:
+                verts, normals = _evaluated_arrays(model["body"])
+                hair = builder.grow(verts, normals)
             scene.render.filepath = os.path.join(clip_dir, f"{index:03d}.webp")
             bpy.ops.render.render(write_still=True)
             if hair is not None:
                 bpy.data.objects.remove(hair, do_unlink=True)
-                mesh_data = temporary.data
-                bpy.data.objects.remove(temporary, do_unlink=True)
-                bpy.data.meshes.remove(mesh_data)
         timings.append((clip["name"], entry["frames"], fps))
 
     manifest["complete"] = _frames_whole(args.out, manifest_clips)
@@ -559,25 +571,18 @@ def bake(args):
         print(f"bake: {name}: {frames} frame(s) @ {fps:g} fps")
 
 
-def _frame_coat(scene, model, strands, px_per_unit):
-    """Grow the curve coat on the frame's already-posed body.
-
-    A curve set cannot carry modifiers, so it is rebuilt from the evaluated (armature-deformed)
-    mesh each frame; the temporary mesh never renders, only the curves it grows.
-    """
-    import coat
-    body = model["body"]
+def _evaluated_arrays(body):
+    """A frame's deformed vertex positions and normals, in the body's local space."""
     depsgraph = bpy.context.evaluated_depsgraph_get()
-    mesh = bpy.data.meshes.new_from_object(
-        body.evaluated_get(depsgraph), preserve_all_data_layers=True, depsgraph=depsgraph
-    )
-    temporary = bpy.data.objects.new("coat_frame", mesh)
-    scene.collection.objects.link(temporary)
-    temporary.matrix_world = body.matrix_world
-    temporary.hide_render = True
-    hair = coat.grow_coat(temporary, strands=strands, px_per_unit=px_per_unit,
-                          forward=COAT_FORWARD, up=COAT_UP)
-    return hair, temporary
+    evaluated = body.evaluated_get(depsgraph)
+    mesh = evaluated.to_mesh()
+    count = len(mesh.vertices)
+    co = np.empty(count * 3, dtype=np.float64)
+    nr = np.empty(count * 3, dtype=np.float64)
+    mesh.vertices.foreach_get("co", co)
+    mesh.vertex_normals.foreach_get("vector", nr)
+    evaluated.to_mesh_clear()
+    return co.reshape(-1, 3), nr.reshape(-1, 3)
 
 
 def main():
