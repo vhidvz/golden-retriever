@@ -595,7 +595,11 @@ def bake(args):
             bpy.ops.render.render(write_still=True)
             os.replace(f"{frame_path}.tmp", frame_path)
             if hair is not None:
+                # Removing the object alone leaves its zero-user curve datablock behind, so a
+                # long bake would keep one coat of strands per frame and grow without bound.
+                curves = hair.data
                 bpy.data.objects.remove(hair, do_unlink=True)
+                bpy.data.hair_curves.remove(curves, do_unlink=True)
         timings.append((clip["name"], entry["frames"], fps))
 
     manifest["complete"] = _frames_whole(args.out, manifest_clips)
