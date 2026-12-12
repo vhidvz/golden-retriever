@@ -472,10 +472,10 @@ async fn token(State(state): State<Arc<SimState>>, body: Bytes) -> Response {
             else {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "the code, its redirect uri and its verifier are required");
             };
-            let exchange = {
-                let mut identity = state.identity();
-                identity.exchange_code(code, client_id, redirect_uri, verifier, now)
-            };
+            // The guard is held across the token registration, so the book and the token
+            // store move together and the invariant check can never see half the change.
+            let mut identity = state.identity();
+            let exchange = identity.exchange_code(code, client_id, redirect_uri, verifier, now);
             match exchange {
                 Ok(issued) => issued_response(&state, issued),
                 Err(_) => oauth_error(StatusCode::BAD_REQUEST, "invalid_grant", "the code is not valid for this request"),
@@ -485,10 +485,10 @@ async fn token(State(state): State<Arc<SimState>>, body: Bytes) -> Response {
             let Some(refresh) = fields.get("refresh_token") else {
                 return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "the refresh token is required");
             };
-            let exchange = {
-                let mut identity = state.identity();
-                identity.exchange_refresh(refresh, client_id, now)
-            };
+            // The guard is held across the revocation and the registration, so the family
+            // and its access tokens never disagree under the invariant check.
+            let mut identity = state.identity();
+            let exchange = identity.exchange_refresh(refresh, client_id, now);
             match exchange {
                 Ok(issued) => issued_response(&state, issued),
                 Err(GrantError::Reuse { family }) => {
@@ -534,11 +534,10 @@ async fn revoke(State(state): State<Arc<SimState>>, body: Bytes) -> Response {
     let Some(token) = fields.get("token") else {
         return oauth_error(StatusCode::BAD_REQUEST, "invalid_request", "the token is required");
     };
-    let family = {
-        let mut identity = state.identity();
-        identity.revoke_refresh(token)
-    };
-    match family {
+    // The guard is held across the token removal, so the family and its access tokens move
+    // together under the invariant check.
+    let mut identity = state.identity();
+    match identity.revoke_refresh(token) {
         Some(family) => state.revoke_tokens_for_family(&family),
         None => state.remove_token(token),
     }
