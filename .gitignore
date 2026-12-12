@@ -25,3 +25,7 @@ __pycache__/
 
 # The downloaded CC BY model is a build input, not repository content
 assets/dog/source/
+
+# Intermediate bake files from the free base (rigged blend, bone map, poses, frames): rebuilt by
+# tools/dog/body/bake_base.sh, kept out of /tmp so a restart does not lose a long bake
+assets/dog/build/

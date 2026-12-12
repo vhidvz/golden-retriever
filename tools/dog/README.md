@@ -195,7 +195,8 @@ node tools/dog/check.mjs /tmp/set
 ```text
 blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out <dir>
   --fixture | --model <blend> [--clip <name>] [--stage <growth>] [--fps N] [--frames N]
-  [--adult-height N] [--samples N] [--bone-map <json>] [--coat N]
+  [--adult-height N] [--samples N] [--bone-map <json>] [--coat N] [--denoise] [--resume]
+  [--clips a,b,c]
 ```
 
 | Option | Effect |
@@ -209,6 +210,7 @@ blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out 
 | `--adult-height N` | The adult's standing height in pixels; default 672. The frame size and `bake_height_px` scale with it. |
 | `--samples N` | Cycles samples; default 4 for the fixture, 32 for a model. |
 | `--denoise` | Denoise each frame (OpenImageDenoise), so a low sample count can stand. |
+| `--resume` | Keep a clip's finished frames when its poses and render settings are unchanged (recorded in the clip's `.pose_hash`), and render only the rest. Each frame is written under a `.tmp` name and renamed when whole, so a frame cut off by a shutdown is never kept. |
 | `--bone-map <json>` | The channel-to-bone map for `--model`. |
 | `--coat N` | For `--model`: grow a curve coat of N strands on every posed frame (`body/coat.py`). The sculpt's painted fur is the skin; the coat is what makes the silhouette fluffy. Each frame rebuilds it from the armature-deformed mesh, because hair curves cannot carry a deform modifier. |
 
@@ -301,8 +303,18 @@ management so a frame's colors are the material's, not a filmic transform's.
 
 ### The free CC BY base (D-034)
 
-The current body is the free EllX6 sculpt (licence in `assets/dog/MODEL-LICENSE.md`). Three
-steps, from the repository root:
+The current body is the free EllX6 sculpt (licence in `assets/dog/MODEL-LICENSE.md`). The
+driver runs the whole chain, resumably, with every intermediate in the git-ignored
+`assets/dog/build/`:
+
+```sh
+tools/dog/body/bake_base.sh stand stand_idle,walk,trot   # writes assets/dog/build/sets/stand
+```
+
+Each step is skipped when its output exists, and the bake runs with `--resume`, so the same
+command after a shutdown continues where it stopped. Extra arguments go to `bake.py` and override
+its defaults (672 px, 250k strands, 8 samples, denoise). The steps it runs, from the repository
+root:
 
 ```sh
 # 1. rig it on the canonical bone set (writes a pose test beside the blend)

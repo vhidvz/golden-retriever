@@ -49,6 +49,23 @@ GROUND_FROM_TOP = 0.92      # the paw line, measured through the camera
 HIP_REST = 0.44
 
 FRAME_FILE = re.compile(r"^\d{3}\.webp$")
+# Beside a clip's frames: the pose_hash and render settings they came from, so --resume never
+# mixes frames of two recordings or two looks. check.mjs looks only at numbered frames, so it ignores this file.
+POSE_HASH_FILE = ".pose_hash"
+
+
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            return handle.read().strip()
+    except OSError:
+        return None
+
+
+def _write_text(path, text):
+    with open(f"{path}.tmp", "w", encoding="utf-8") as handle:
+        handle.write(text + "\n")
+    os.replace(f"{path}.tmp", path)
 
 # The model-mode coat's body axis: bake.py's convention puts the dog facing +Y, its left at -X.
 COAT_FORWARD = (0.0, 1.0, 0.0)
@@ -88,6 +105,8 @@ def parse_args(argv):
     parser.add_argument("--model", default=None, help="a .blend with the sourced rig")
     parser.add_argument("--coat", type=int, default=0,
                         help="grow a curve coat of N strands on each posed frame (model mode)")
+    parser.add_argument("--resume", action="store_true",
+                        help="keep finished frames whose poses and render settings are unchanged")
     parser.add_argument("--denoise", action="store_true",
                         help="denoise each frame (OpenImageDenoise); lets a low sample count stand")
     args = parser.parse_args(argv)
@@ -542,20 +561,39 @@ def bake(args):
     for clip, entry in zip(clips, manifest_clips):
         clip_dir = os.path.join(args.out, clip["name"])
         os.makedirs(clip_dir, exist_ok=True)
-        # A rerun with fewer frames must not leave numbered extras behind for the checker.
-        for name in os.listdir(clip_dir):
-            if FRAME_FILE.match(name):
-                os.remove(os.path.join(clip_dir, name))
+        # Resume keeps a clip's finished frames only when they were rendered from the same
+        # recording: the hash file names the poses they came from.
+        hash_path = os.path.join(clip_dir, POSE_HASH_FILE)
         fps = float(entry["fps"])
+        # Everything that changes a frame's pixels: the poses, the rate, the growth and the
+        # render settings. A frame on disk is reused only under the same key.
+        render_key = (f"{entry['pose_hash']} fps={fps:g} growth={growth:g} "
+                      f"height={adult_height} coat={args.coat} samples={samples} "
+                      f"denoise={int(args.denoise)}")
+        keep = args.resume and _read_text(hash_path) == render_key
+        for name in os.listdir(clip_dir):
+            stale = FRAME_FILE.match(name) and (
+                not keep or int(name[:3]) >= entry["frames"]
+            )
+            # A rerun with fewer frames must not leave numbered extras behind for the checker.
+            if stale or name.endswith(".tmp"):
+                os.remove(os.path.join(clip_dir, name))
+        _write_text(hash_path, render_key)
         for index in range(entry["frames"]):
+            frame_path = os.path.join(clip_dir, f"{index:03d}.webp")
+            if keep and os.path.isfile(frame_path) and os.path.getsize(frame_path) > 0:
+                continue
             apply_frame(model, _source_frame(clip, index, fps), growth)
             bpy.context.view_layer.update()
             hair = None
             if builder is not None:
                 verts, normals = _evaluated_arrays(model["body"])
                 hair = builder.grow(verts, normals)
-            scene.render.filepath = os.path.join(clip_dir, f"{index:03d}.webp")
+            # Written under a temporary name and renamed, so a frame cut off by a shutdown is
+            # never taken for a finished one on resume.
+            scene.render.filepath = f"{frame_path}.tmp"
             bpy.ops.render.render(write_still=True)
+            os.replace(f"{frame_path}.tmp", frame_path)
             if hair is not None:
                 bpy.data.objects.remove(hair, do_unlink=True)
         timings.append((clip["name"], entry["frames"], fps))

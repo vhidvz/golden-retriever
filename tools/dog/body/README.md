@@ -40,6 +40,8 @@ The production body is now the free EllX6 sculpt in `assets/dog/source/` (licenc
   stills) and `bake.py --coat` (animated frames).
 - `prep_bake.py` — turn the rigged blend to face +Y (the bake's convention) and write the bone
   map that `tools/dog/bake.py --model` reads.
+- `bake_base.sh` — the resumable driver: rig, prepare, record and bake into the git-ignored
+  `assets/dog/build/`, then run `check.mjs` on the set.
 
 ```sh
 blender -b --factory-startup --python tools/dog/body/rig_base.py -- \
