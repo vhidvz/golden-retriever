@@ -19,6 +19,10 @@ DEVICE=GPU COMPUTE=CUDA blender -b --factory-startup --python tools/dog/body/bak
 
 The bake writes `<out>/<clip>/NNN.webp` and a manifest, as `tools/dog/check.mjs` expects.
 
+`--yaw` turns the camera toward his front (0.55 by default); `--pitch` raises or lowers it
+(0.14); `--head-yaw` and `--head-tilt` turn the head, muzzle, jaw, ears and eyes about the head
+pivot (0 at rest). The defaults give the three-quarter still above.
+
 ## The face pass (2026-12-11)
 
 - `build_dog.py`: `HEAD_SIZE` 0.97 -> 1.02.
