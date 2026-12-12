@@ -11,7 +11,9 @@
 
 mod control;
 mod ledger;
+mod models;
 mod state;
+mod upstream;
 
 use std::sync::Arc;
 
@@ -68,6 +70,13 @@ impl Sim {
         self.state.requests_served()
     }
 
+    /// The state the route implementations and the crate's unit tests share. Not part of the
+    /// public surface: a scenario drives the sim over HTTP. The later route tasks call it.
+    #[allow(dead_code)]
+    pub(crate) fn state(&self) -> &Arc<SimState> {
+        &self.state
+    }
+
     /// Every invariant the sim can check. A scenario asserts this is empty (SRV-1 to SRV-10;
     /// the checks grow with the entities each route task adds).
     pub fn check_invariants(&self) -> Vec<Violation> {
@@ -85,9 +94,10 @@ fn router(state: Arc<SimState>) -> Router {
     Router::new()
         .route("/sim/control", post(control::handle))
         // The route prefixes are mounted here so the implementations nest their routers
-        // instead of changing this one. Until then every path beneath is a 404.
+        // instead of changing this one. Identity and payments answer 404 until their tasks
+        // land; the model gateway serves its routes.
         .nest("/id", Router::<Arc<SimState>>::new())
-        .nest("/models/v1", Router::<Arc<SimState>>::new())
+        .nest("/models/v1", models::router())
         .nest("/pay", Router::<Arc<SimState>>::new())
         .fallback(not_implemented)
         .layer(middleware::from_fn_with_state(Arc::clone(&state), count_request))
@@ -124,14 +134,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_route_prefixes_are_mounted_and_answer_404_until_their_tasks_land() {
+    async fn the_route_prefixes_are_mounted_and_each_answers_its_own_task() {
         let sim = Sim::start(SimConfig::default()).await;
         let http = control::loopback_client();
         let before = sim.requests_served();
-        for path in ["id/.well-known/openid-configuration", "models/v1/models", "pay/v1/prices"] {
+        for path in ["id/.well-known/openid-configuration", "pay/v1/prices"] {
             let response = http.get(sim.base_url().join(path).expect("a valid sim path")).send().await.expect("reach the sim");
             assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND, "{path} is not implemented yet");
         }
+        let models = http.get(sim.base_url().join("models/v1/models").expect("a valid sim path")).send().await.expect("reach the sim");
+        assert_eq!(models.status(), reqwest::StatusCode::OK, "the model list is served and may be read anonymously");
         assert_eq!(sim.requests_served(), before + 3, "every request is counted, not only the control endpoint");
         assert!(sim.check_invariants().is_empty());
     }
