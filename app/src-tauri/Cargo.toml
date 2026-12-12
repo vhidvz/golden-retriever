@@ -42,6 +42,12 @@ name = "scenarios"
 path = "tests/scenarios/main.rs"
 required-features = ["scenarios"]
 
+# The staging mode's own checks: the skip list and summary logic, without a live server.
+[[test]]
+name = "staging_mode"
+path = "tests/staging_mode.rs"
+required-features = ["scenarios"]
+
 [dev-dependencies]
 gateway-sim.workspace = true
 http-stub.workspace = true
