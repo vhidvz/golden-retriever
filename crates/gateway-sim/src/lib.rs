@@ -33,7 +33,7 @@ use url::Url;
 pub use control::{Control, ControlCommand, ControlError};
 pub use identity::{SIM_ACCOUNT_ID, SIM_BUDDY_ID, SIM_CLIENT_ID};
 pub use ledger::{CauseType, EntryKind, JournalEntry, JournalLine, Ledger, LedgerError, Posting, Violation, Wallet, WalletStatus, WalletTransaction};
-pub use state::{Fault, Route, ServerSettings, SimConfig, SimModel, SimPlan};
+pub use state::{Fault, RequestCounter, Route, ServerSettings, SimConfig, SimModel, SimPlan};
 
 use crate::state::SimState;
 
@@ -72,6 +72,11 @@ impl Sim {
     /// The number of HTTP requests the sim has answered, control requests included.
     pub fn requests_served(&self) -> u64 {
         self.state.requests_served()
+    }
+
+    /// The same counter as a handle that outlives the `Sim` (SC-72).
+    pub fn request_counter(&self) -> RequestCounter {
+        RequestCounter::new(Arc::clone(&self.state))
     }
 
     /// The state the route implementations and the crate's unit tests share. Not part of the
@@ -138,6 +143,17 @@ mod tests {
         assert!(sim.state.faults().is_empty(), "clearing removes every fault");
         assert_eq!(sim.requests_served(), before + 2);
         assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_request_counter_outlives_the_sim() {
+        let sim = Sim::start(SimConfig::default()).await;
+        let counter = sim.request_counter();
+        sim.control().set_fault(Fault::ClockOffset(1)).await.expect("one control request");
+        let served = counter.served();
+        assert_eq!(served, sim.requests_served(), "the handle reads the same counter");
+        drop(sim);
+        assert_eq!(counter.served(), served, "the handle still reports after the sim is gone");
     }
 
     #[tokio::test]

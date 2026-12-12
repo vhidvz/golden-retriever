@@ -10,7 +10,9 @@ use std::time::Duration;
 use axum::Json;
 use axum::extract::State;
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use url::Url;
 
 use crate::payments::{reconcile, run_control, sign_webhooks_with};
@@ -39,6 +41,16 @@ pub enum ControlCommand {
     /// model that never stops calling tools would (SC-43), until turned off.
     AlwaysCallTools {
         on: bool,
+    },
+    /// Report an account's sessions, purchases and idempotency keys, for the scenarios that
+    /// assert one session was created under one key (SC-01, SC-61).
+    AccountReport {
+        account_id: String,
+    },
+    /// Make the next session reading report this account as its `client_reference_id`, though
+    /// the processor's own row keeps the true owner (SC-15).
+    ClaimNextSessionOwner {
+        account_id: String,
     },
     /// The person pays on the hosted checkout page (an immediate method).
     Pay {
@@ -155,6 +167,23 @@ impl Control {
         self.send(ControlCommand::AlwaysCallTools { on }).await
     }
 
+    /// An account's sessions, purchases and idempotency keys, as the sim's books hold them.
+    pub async fn account_report(&self, account_id: &str) -> Result<serde_json::Value, ControlError> {
+        let response =
+            self.client.post(self.endpoint.clone()).json(&ControlCommand::AccountReport { account_id: account_id.to_owned() }).send().await?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            return Err(ControlError::Refused { status: status.as_u16(), body });
+        }
+        response.json().await.map_err(ControlError::Unreachable)
+    }
+
+    /// Makes the next session reading report another account as its owner.
+    pub async fn claim_next_session_owner(&self, account_id: &str) -> Result<(), ControlError> {
+        self.send(ControlCommand::ClaimNextSessionOwner { account_id: account_id.to_owned() }).await
+    }
+
     /// The person pays on the hosted page; the signed event is delivered before this returns.
     pub async fn pay(&self, session_id: &str) -> Result<(), ControlError> {
         self.send(ControlCommand::Pay { session_id: session_id.to_owned() }).await
@@ -229,7 +258,7 @@ pub(crate) fn loopback_client() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build().expect("build the sim's loopback HTTP client")
 }
 
-pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Json<ControlCommand>) -> StatusCode {
+pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Json<ControlCommand>) -> Response {
     match command {
         ControlCommand::Fault { fault } => state.add_fault(fault),
         ControlCommand::ClearFaults => state.clear_faults(),
@@ -237,11 +266,15 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
         ControlCommand::FailNextWebhookDelivery => state.fail_next_webhook_delivery(),
         ControlCommand::ReportNextGenerationCost { micro } => {
             if micro < 0 {
-                return StatusCode::BAD_REQUEST;
+                return StatusCode::BAD_REQUEST.into_response();
             }
             state.set_next_reported_generation_cost(micro);
         }
         ControlCommand::AlwaysCallTools { on } => state.set_always_call_tools(on),
+        ControlCommand::AccountReport { account_id } => {
+            return Json(json!({"data": state.account_report(&account_id)})).into_response();
+        }
+        ControlCommand::ClaimNextSessionOwner { account_id } => state.claim_next_session_owner(account_id),
         ControlCommand::Pay { session_id } => return control_status(run_control(&state, ProcessorAction::Pay(session_id)).await),
         ControlCommand::Decline { session_id } => return control_status(run_control(&state, ProcessorAction::Decline(session_id)).await),
         ControlCommand::PayAsync { session_id } => return control_status(run_control(&state, ProcessorAction::PayAsync(session_id)).await),
@@ -258,17 +291,17 @@ pub(crate) async fn handle(State(state): State<Arc<SimState>>, Json(command): Js
         ControlCommand::SignWebhooksWith { secret } => sign_webhooks_with(&state, secret),
         ControlCommand::SetTokenLifetimes { access_secs, refresh_secs } => {
             if access_secs < 0 || refresh_secs < 0 {
-                return StatusCode::BAD_REQUEST;
+                return StatusCode::BAD_REQUEST.into_response();
             }
             state.set_token_lifetimes(access_secs, refresh_secs);
         }
     }
-    StatusCode::NO_CONTENT
+    StatusCode::NO_CONTENT.into_response()
 }
 
-fn control_status(result: Result<(), StatusCode>) -> StatusCode {
+fn control_status(result: Result<(), StatusCode>) -> Response {
     match result {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(status) => status,
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(status) => status.into_response(),
     }
 }

@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -245,6 +245,24 @@ pub(crate) struct StoredToken {
     pub family: Option<String>,
 }
 
+/// A clonable view of the sim's request counter that outlives the `Sim`, so a scenario that
+/// kills the mock can still show a later local chat made no request (SC-72).
+#[derive(Clone)]
+pub struct RequestCounter {
+    state: Arc<SimState>,
+}
+
+impl RequestCounter {
+    pub(crate) fn new(state: Arc<SimState>) -> RequestCounter {
+        RequestCounter { state }
+    }
+
+    /// The number of requests the sim has answered, control requests included.
+    pub fn served(&self) -> u64 {
+        self.state.requests_served()
+    }
+}
+
 /// A fault and the moment it was injected. `GenerationNotFoundFor` turns its duration into a
 /// window from this moment; the other effects read only the fault itself.
 #[derive(Clone, Debug)]
@@ -282,6 +300,9 @@ pub(crate) struct SimState {
     /// itself.
     stopped: std::sync::atomic::AtomicBool,
     shutdown: tokio::sync::Notify,
+    /// The account the next session reading reports as its `client_reference_id`, though the
+    /// processor's own row keeps the true owner (SC-15's foreign session).
+    claimed_session_owner: Mutex<Option<String>>,
     requests: AtomicU64,
 }
 
@@ -305,6 +326,7 @@ impl SimState {
             always_call_tools: std::sync::atomic::AtomicBool::new(false),
             stopped: std::sync::atomic::AtomicBool::new(false),
             shutdown: tokio::sync::Notify::new(),
+            claimed_session_owner: Mutex::new(None),
             requests: AtomicU64::new(0),
         }
     }
@@ -541,6 +563,35 @@ impl SimState {
     /// Resolves when the sim shuts down; a stream waits on it beside a fault's silence.
     pub(crate) async fn shutdown_notified(&self) {
         self.shutdown.notified().await;
+    }
+
+    /// Makes the next session reading report this account as its `client_reference_id`: the
+    /// processor's row keeps the true owner, so the gateway's own invariants stay clean and the
+    /// client must refuse the foreign checkout (SC-15).
+    pub(crate) fn claim_next_session_owner(&self, account_id: String) {
+        *self.claimed_session_owner.lock().expect("the claimed-owner slot is not poisoned") = Some(account_id);
+    }
+
+    /// Takes the one-shot claimed owner, if it was armed.
+    pub(crate) fn take_claimed_session_owner(&self) -> Option<String> {
+        self.claimed_session_owner.lock().expect("the claimed-owner slot is not poisoned").take()
+    }
+
+    /// What the scenario asserts about an account's purchases: the processor's sessions, the
+    /// purchases and the idempotency keys they were created under (SC-01, SC-15, SC-61).
+    pub(crate) fn account_report(&self, account_id: &str) -> serde_json::Value {
+        let payments = self.payments();
+        let processor = self.processor();
+        let purchases: Vec<&crate::payments::Purchase> = payments.purchases().iter().filter(|purchase| purchase.account_id == account_id).collect();
+        let sessions: Vec<&str> =
+            processor.sessions().iter().filter(|session| session.account_id == account_id).map(|session| session.id.as_str()).collect();
+        let client_keys: Vec<&str> = purchases.iter().map(|purchase| purchase.client_key.as_str()).collect();
+        serde_json::json!({
+            "sessions": sessions.len(),
+            "session_ids": sessions,
+            "client_keys": client_keys,
+            "purchases": purchases.len(),
+        })
     }
 
     /// Settles one usage event from its generation record. This is the worker's pass after a

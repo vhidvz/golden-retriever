@@ -233,7 +233,6 @@ pub(crate) struct PaymentsBook {
 }
 
 impl PaymentsBook {
-    #[cfg(test)]
     pub(crate) fn purchases(&self) -> &[Purchase] {
         &self.purchases
     }
@@ -1217,7 +1216,14 @@ async fn read_session(State(state): State<Arc<SimState>>, headers: HeaderMap, Pa
         }
         session
     };
-    Json(session_json(&session, &state, expand)).into_response()
+    let mut value = session_json(&session, &state, expand);
+    // SC-15: a scenario can make this one reading name another account's
+    // `client_reference_id`; the processor's row keeps the true owner, so the client must
+    // refuse the foreign checkout and the sim's invariants stay clean.
+    if let Some(owner) = state.take_claimed_session_owner() {
+        value["client_reference_id"] = json!(owner);
+    }
+    Json(value).into_response()
 }
 
 async fn checkout_page(State(state): State<Arc<SimState>>, Path(id): Path<String>) -> Response {
@@ -1675,7 +1681,7 @@ impl From<PurchaseKind> for Route {
 mod tests {
     use std::time::Duration;
 
-    use serde_json::Value;
+    use serde_json::{Value, json};
 
     use super::*;
     use crate::Sim;
@@ -1898,6 +1904,43 @@ mod tests {
         assert_eq!(purchase_state(&sim, &rotated_id), PurchaseState::Fulfilled);
         assert_eq!(balance(&sim), 32_000_000);
         assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_account_report_counts_sessions_and_their_keys() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-report").await;
+        // A replay under the same key returns the same session and creates nothing.
+        let replay = create_top_up(&sim, 1000, "key-report").await;
+        assert_eq!(session_id(&replay), session_id(&session));
+
+        let report = sim.control().account_report(ACCOUNT).await.expect("read the account report");
+        assert_eq!(report["data"]["sessions"], 1, "one processor session");
+        assert_eq!(report["data"]["purchases"], 1, "one purchase");
+        assert_eq!(report["data"]["client_keys"], json!(["key-report"]), "the one key it was created under");
+        assert_eq!(report["data"]["session_ids"], json!([session_id(&session)]));
+
+        let second = create_top_up(&sim, 500, "key-other").await;
+        let report = sim.control().account_report(ACCOUNT).await.expect("read the account report");
+        assert_eq!(report["data"]["sessions"], 2);
+        assert_eq!(report["data"]["client_keys"], json!(["key-report", "key-other"]));
+        assert_eq!(report["data"]["session_ids"], json!([session_id(&session), session_id(&second)]));
+        assert!(sim.check_invariants().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_claimed_session_owner_is_returned_once() {
+        let sim = start(&["secret-a"]).await;
+        let session = create_top_up(&sim, 1000, "key-claim").await;
+        let id = session_id(&session);
+        sim.control().claim_next_session_owner("another-person").await.expect("claim the next reading");
+
+        let (status, reading) = get_json(&sim, Some(TOKEN), &format!("pay/v1/checkout/sessions/{id}?expand[]=payment_intent")).await;
+        assert_eq!(status, reqwest::StatusCode::OK);
+        assert_eq!(reading["client_reference_id"], "another-person", "the reading names another account");
+        let (_, again) = get_json(&sim, Some(TOKEN), &format!("pay/v1/checkout/sessions/{id}")).await;
+        assert_eq!(again["client_reference_id"], ACCOUNT, "the injection is one-shot");
+        assert!(sim.check_invariants().is_empty(), "the processor's own row keeps the true owner");
     }
 
     #[tokio::test]
