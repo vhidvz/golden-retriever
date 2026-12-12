@@ -532,7 +532,9 @@ impl ModelBook {
             }
             Route::TimePass => {
                 push("ai_cost", generation.upstream_cost_micro, 0, format!("upstream cost for {}", generation.id));
-                push("deferred_pass_revenue", 0, generation.upstream_cost_micro, format!("pass allowance used for {}", generation.id));
+                // A pass answer spends supplier credit, not deferred revenue: the design's
+                // pass-cost posting is AI inference cost against supplier credit (T3.3 fix).
+                push("supplier_credit", 0, generation.upstream_cost_micro, format!("pass allowance used for {}", generation.id));
             }
         }
         if lines.is_empty() {
@@ -2134,8 +2136,8 @@ mod tests {
             assert_eq!(debit, credit, "SRV-11: the pass entry balances");
             assert_eq!(debit, 4, "the journal records the upstream cost");
             assert!(
-                entries[0].lines.iter().any(|line| line.account == "deferred_pass_revenue" && line.credit_micro == 4),
-                "the pass cost is charged against deferred pass revenue"
+                entries[0].lines.iter().any(|line| line.account == "supplier_credit" && line.credit_micro == 4),
+                "the pass cost is charged against supplier credit"
             );
         }
         assert_eq!(sim.state().ledger().balance(&wallet_id), 1_000_000, "the credit was not touched");
