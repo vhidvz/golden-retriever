@@ -29,6 +29,7 @@ describe("Settings", () => {
       settings_file_exists: false,
       model_gateway: { state: "configured" },
       payment_gateway: { state: "not_configured" },
+      identity: { state: "configured" },
       language: "en",
     });
     apiMock.setLanguage.mockResolvedValue(undefined);
@@ -55,6 +56,7 @@ describe("Settings", () => {
       settings_file_exists: true,
       model_gateway: { state: "configured" },
       payment_gateway: { state: "invalid", reason: "prices_moved_to_gateway" },
+      identity: { state: "invalid", reason: "identity" },
       language: "en",
     });
     apiMock.setLanguage.mockResolvedValue(undefined);
@@ -73,6 +75,9 @@ describe("Settings", () => {
       "Prices now come from the payment gateway. Remove `plan_prices` and `top_up_product` from the settings file.",
     );
     expect(wrapper.text()).not.toContain("prices_moved_to_gateway");
+    // T4.2: the sign-in connection has its own row, and its invalid state is named.
+    expect(wrapper.text()).toContain("Sign-in service");
+    expect(wrapper.text()).toContain("Invalid settings");
 
     const fa = wrapper.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
     expect(fa).toBeDefined();

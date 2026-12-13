@@ -237,6 +237,49 @@ function runPurchase(run: () => Promise<unknown>): void {
       busy.value = false;
     });
 }
+
+/**
+ * Takes the account the shell answers after sign-in or sign-out. The activity list belongs to
+ * the session, so a change starts it again (signed in) or drops it (signed out), and a late
+ * answer from the previous session is ignored.
+ */
+function adoptSession(value: AccountOverview): void {
+  view.value = value;
+  activity.value = [];
+  activityCursor.value = null;
+  activityMoreFailed.value = false;
+  activityRequest++;
+  if (value.signed_in) {
+    activityState.value = "loading";
+    loadActivity(null);
+  } else {
+    activityState.value = "idle";
+    activityAge.value = null;
+    activityAgeAt = null;
+  }
+}
+
+/** Sign-in opens the system browser; the shell answers once the callback has been handled. */
+function runSession(run: () => Promise<AccountOverview>): void {
+  busy.value = true;
+  error.value = null;
+  run()
+    .then(adoptSession)
+    .catch((err) => {
+      error.value = errorCode(err);
+    })
+    .finally(() => {
+      busy.value = false;
+    });
+}
+
+function signIn(): void {
+  runSession(() => api.signIn());
+}
+
+function signOut(): void {
+  runSession(() => api.signOut());
+}
 </script>
 
 <template>
@@ -244,8 +287,19 @@ function runPurchase(run: () => Promise<unknown>): void {
   <template v-else>
     <header class="page-head">
       <h1>{{ t.account.title }}</h1>
-      <p v-if="view.signed_in" class="muted" dir="auto">{{ fill(t.account.signedInAs, { id: view.account_id ?? "" }) }}</p>
-      <p v-else class="warn">{{ t.account.notSignedIn }}</p>
+      <template v-if="view.signed_in">
+        <p class="muted" dir="auto">{{ fill(t.account.signedInAs, { id: view.account_id ?? "" }) }}</p>
+        <p v-if="view.developer_session" class="muted small">{{ t.account.developerSession }}</p>
+        <p v-if="view.sign_in_unreachable" class="warn">{{ t.account.signInUnreachable }}</p>
+        <button v-if="!view.developer_session" :disabled="busy" @click="signOut">{{ t.account.signOut }}</button>
+      </template>
+      <template v-else>
+        <p class="warn">{{ t.account.notSignedIn }}</p>
+        <p v-if="view.identity.state === 'not_configured'" class="muted">{{ t.account.identityNotSetUp }}</p>
+        <p v-else-if="view.identity.state === 'invalid'" class="warn">{{ t.account.identityInvalid }}</p>
+        <button v-else :disabled="busy" @click="signIn">{{ t.account.signIn }}</button>
+      </template>
+      <p class="muted small">{{ t.account.sessionNote }}</p>
       <p v-if="view.payments.state === 'not_configured'" class="muted">{{ t.account.paymentsNotReady }}</p>
       <p v-if="view.payments.state === 'invalid'" class="warn">{{ t.account.paymentsInvalid }}</p>
       <p v-if="paymentsInvalidDetail" class="warn small">{{ paymentsInvalidDetail }}</p>

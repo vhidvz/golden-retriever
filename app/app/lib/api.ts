@@ -71,7 +71,7 @@ export type Setup = { state: "not_configured" } | { state: "invalid"; reason: st
 export type GatewayState = "not_configured" | "invalid" | "configured" | "reachable" | "unreachable";
 export type Blocker =
   | "local_runtime_not_running" | "gateway_not_configured" | "gateway_invalid" | "gateway_unreachable"
-  | "not_signed_in" | "time_pass_required" | "allowance_exhausted" | "credits_required";
+  | "not_signed_in" | "sign_in_unreachable" | "time_pass_required" | "allowance_exhausted" | "credits_required";
 export type Availability = { state: "ready" } | { state: "blocked"; blocker: Blocker };
 export type Route = "local" | "time_pass" | "metered";
 
@@ -104,8 +104,8 @@ export interface AiOverview {
 
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
-  | "not_signed_in" | "unauthorized" | "time_pass_required" | "allowance_exhausted" | "credits_required" | "refused" | "rate_limited"
-  | "unavailable" | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
+  | "not_signed_in" | "unauthorized" | "sign_in_unreachable" | "time_pass_required" | "allowance_exhausted" | "credits_required"
+  | "refused" | "rate_limited" | "unavailable" | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
 
 export type ModelEvent =
   | { type: "started"; route: Route; model: string }
@@ -234,6 +234,12 @@ export type Attempt = { id: string; purchase: Purchase; created_at: number } & A
 export interface AccountOverview {
   signed_in: boolean;
   account_id: string | null;
+  /** The sign-in connection's setup state: whether the Sign-in button can work at all. */
+  identity: Setup;
+  /** The session comes from the developer environment; sign-in is disabled (`BUDDY_ACCOUNT_*`). */
+  developer_session: boolean;
+  /** The last refresh could not reach the identity service; the session is kept (SC-62). */
+  sign_in_unreachable: boolean;
   payments: Setup;
   plans: Plan[];
   top_up: { min_cents: number; max_cents: number; offered: boolean };
@@ -246,6 +252,7 @@ export interface SetupInfo {
   settings_file_exists: boolean;
   model_gateway: Setup;
   payment_gateway: Setup;
+  identity: Setup;
   language: Language;
 }
 
@@ -281,6 +288,9 @@ export const api = {
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),
+  /** Opens the system browser for sign-in; answers when the callback has been handled. */
+  signIn: () => invoke<AccountOverview>("sign_in"),
+  signOut: () => invoke<AccountOverview>("sign_out"),
   accountActivity: (cursor: string | null = null) => invoke<ActivityView>("account_activity", { cursor }),
   buyPlan: (plan: string) => invoke<Attempt>("purchase_plan", { plan }),
   topUp: (amount: string) => invoke<Attempt>("purchase_top_up", { amount }),

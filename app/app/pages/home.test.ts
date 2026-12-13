@@ -65,6 +65,7 @@ describe("Home", () => {
       settings_file_exists: false,
       model_gateway: { state: "not_configured" },
       payment_gateway: { state: "not_configured" },
+      identity: { state: "not_configured" },
       language: "en",
     });
     apiMock.lifeStatus.mockResolvedValue(STATUS);

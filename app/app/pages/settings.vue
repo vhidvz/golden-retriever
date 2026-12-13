@@ -57,6 +57,8 @@ onMounted(() => {
       <dd>{{ t.settings.setup[info.model_gateway.state] }}</dd>
       <dt>{{ t.settings.paymentGateway }}</dt>
       <dd>{{ t.settings.setup[info.payment_gateway.state] }}</dd>
+      <dt>{{ t.settings.identity }}</dt>
+      <dd>{{ t.settings.setup[info.identity.state] }}</dd>
     </dl>
     <p v-if="paymentSetupDetail" class="warn small">{{ paymentSetupDetail }}</p>
     <p class="muted small" dir="auto">

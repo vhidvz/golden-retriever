@@ -19,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Account model: cents and micro-dollars; the $5/$10/$20 passes; top-ups in Latin, Persian and Arabic-Indic digits. @vhidvz
 - The activity list: pass purchases, top-ups, usage, refunds and disputes, cursor-paged, unknown on failure. @vhidvz
 - Connection settings from `gateways.json`; no built-in addresses; placeholder hosts refused. @vhidvz
+- Signing in through the system browser: PKCE, the session kept in the OS credential store, sign-out. @vhidvz
 - Repository checks: CI on Windows and Linux; a vendor-name guard; an opt-in live local-runtime test. @vhidvz
 
 ### Changed

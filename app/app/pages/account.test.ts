@@ -10,6 +10,8 @@ const apiMock = vi.hoisted(() => ({
   accountOverview: vi.fn(),
   accountRefresh: vi.fn(),
   accountActivity: vi.fn(),
+  signIn: vi.fn(),
+  signOut: vi.fn(),
   buyPlan: vi.fn(),
   topUp: vi.fn(),
   pollPurchase: vi.fn(),
@@ -23,6 +25,8 @@ vi.mock("~/lib/api", () => ({
     accountOverview: apiMock.accountOverview,
     accountRefresh: apiMock.accountRefresh,
     accountActivity: apiMock.accountActivity,
+    signIn: apiMock.signIn,
+    signOut: apiMock.signOut,
     buyPlan: apiMock.buyPlan,
     topUp: apiMock.topUp,
     pollPurchase: apiMock.pollPurchase,
@@ -48,12 +52,16 @@ const SETUP = {
   settings_file_exists: false,
   model_gateway: { state: "not_configured" },
   payment_gateway: { state: "not_configured" },
+  identity: { state: "configured" },
   language: "en",
 };
 
 const SIGNED_OUT = {
   signed_in: false,
   account_id: null,
+  identity: { state: "configured" },
+  developer_session: false,
+  sign_in_unreachable: false,
   payments: { state: "not_configured" },
   plans: [{ key: "month", months: 1, state: "not_offered", reason: "unreachable" }],
   top_up: { min_cents: 500, max_cents: 10_000, offered: true },
@@ -70,6 +78,9 @@ const SIGNED_OUT = {
 const SIGNED_IN = {
   signed_in: true,
   account_id: "acc-1",
+  identity: { state: "configured" },
+  developer_session: false,
+  sign_in_unreachable: false,
   payments: { state: "configured" },
   plans: [
     { key: "month", months: 1, state: "offered", price_id: "price_month", amount_cents: 500 },
@@ -308,7 +319,11 @@ describe("Account", () => {
     await flushPromises();
 
     const text = wrapper.text();
-    expect(text).toContain("Signing in is not available in this version yet.");
+    expect(text).toContain("You are not signed in.");
+    // D-015's one-line note: the session lives in the credential store, or each launch.
+    expect(text).toContain("Your session is kept in this computer's credential store, so it survives a restart.");
+    expect(text).toContain("Without a credential store, you sign in each time you open the app.");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign in")).toBe(true);
     expect(text).toContain("Payment is not set up yet.");
     // No account means no server activity: the card is not shown at all.
     expect(wrapper.find(".activity-card").exists()).toBe(false);
@@ -324,6 +339,127 @@ describe("Account", () => {
     expect(topUp.text()).toBe("Add credit");
 
     wrapper.unmount();
+  });
+
+  // SC-50: sign-in opens the system browser; the shell answers with the signed-in account.
+  it("signs in from the account page and adopts the session", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_OUT));
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_OUT));
+    apiMock.signIn.mockImplementation(respond(SIGNED_IN));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    const signIn = wrapper.findAll("button").find((b) => b.text() === "Sign in");
+    expect(signIn).toBeDefined();
+    await signIn!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.signIn).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("Account acc-1");
+    expect(wrapper.text()).toContain("Sign out");
+    expect(wrapper.text()).not.toContain("You are not signed in.");
+    wrapper.unmount();
+  });
+
+  // SC-52: sign-out ends the session; the account page drops the server activity with it.
+  it("signs out and drops the account's activity", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
+    apiMock.signOut.mockImplementation(respond(SIGNED_OUT));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    expect(wrapper.find(".activity-card").exists()).toBe(true);
+
+    const signOut = wrapper.findAll("button").find((b) => b.text() === "Sign out");
+    expect(signOut).toBeDefined();
+    await signOut!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.signOut).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("You are not signed in.");
+    expect(wrapper.find(".activity-card").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  // BUDDY_ACCOUNT_*: a labelled developer override; sign-in cannot replace it, so neither
+  // button is offered.
+  it("labels a developer session and offers no sign-in or sign-out", async () => {
+    const developer = { ...SIGNED_IN, developer_session: true };
+    apiMock.accountOverview.mockImplementation(respond(developer));
+    apiMock.accountRefresh.mockImplementation(respond(developer));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("This session comes from the developer environment; sign-in is disabled.");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign in")).toBe(false);
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign out")).toBe(false);
+    wrapper.unmount();
+  });
+
+  // SC-62: the session is kept, and the page says sign-in could not be reached; the person
+  // can try again later.
+  it("keeps the session and says sign-in is unreachable", async () => {
+    const unreachable = { ...SIGNED_IN, sign_in_unreachable: true };
+    apiMock.accountOverview.mockImplementation(respond(unreachable));
+    apiMock.accountRefresh.mockImplementation(respond(unreachable));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("Can't reach sign-in. Your session is kept; try again in a moment.");
+    expect(wrapper.text()).toContain("Account acc-1");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign out")).toBe(true);
+    wrapper.unmount();
+  });
+
+  // No identity section: the person is told sign-in is not set up, and no button pretends it
+  // could work.
+  it("says sign-in is not set up without offering the button", async () => {
+    const notConfigured = { ...SIGNED_OUT, identity: { state: "not_configured" } };
+    apiMock.accountOverview.mockImplementation(respond(notConfigured));
+    apiMock.accountRefresh.mockImplementation(respond(notConfigured));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("Sign-in is not set up yet.");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign in")).toBe(false);
+    wrapper.unmount();
+  });
+
+  // Persian: the session words are first-class and the document reads right to left.
+  it("renders the sign-in words in Persian", async () => {
+    const settings = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
+    expect(fa).toBeDefined();
+    await fa!.trigger("click");
+    await flushPromises();
+    settings.unmount();
+
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_OUT));
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_OUT));
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(wrapper.text()).toContain("به حساب وارد نشده‌اید.");
+    expect(wrapper.text()).toContain(
+      "نشست شما در مخزن اعتبارنامهٔ این رایانه نگه داشته می‌شود و پس از راه‌اندازی دوباره باقی می‌ماند.",
+    );
+    expect(wrapper.findAll("button").some((b) => b.text() === "ورود")).toBe(true);
+    wrapper.unmount();
+
+    // Leave the language as the rest of this file expects it.
+    const restore = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+    restore.unmount();
   });
 
   it("shows the pass, balance, freshness and top-up limits from the snapshot", async () => {
@@ -937,7 +1073,7 @@ describe("Account", () => {
 
       // Two minutes after the successful read, Refresh's activity read rejects.
       vi.setSystemTime(new Date(start.getTime() + 120_000));
-      await wrapper.find(".page-head button").trigger("click");
+      await wrapper.findAll("button").find((b) => b.text() === "Refresh")!.trigger("click");
       await flushPromises();
 
       expect(wrapper.text()).toContain("Activity unknown");
@@ -960,7 +1096,7 @@ describe("Account", () => {
       await flushPromises();
 
       vi.setSystemTime(new Date(start.getTime() + 120_000));
-      await persian.find(".page-head button").trigger("click");
+      await persian.findAll("button").find((b) => b.text() === "به‌روزرسانی")!.trigger("click");
       await flushPromises();
 
       const text = persian.text();
@@ -1000,8 +1136,7 @@ describe("Account", () => {
       // time; a real click carries no `_vts`. Dispatch natively while the clock is ahead, then
       // step it back before the activity read's rejection is handled.
       vi.setSystemTime(new Date(start.getTime() + 1_000));
-      const refresh = wrapper.find(".page-head button");
-      expect(refresh.text()).toBe("Refresh");
+      const refresh = wrapper.findAll("button").find((b) => b.text() === "Refresh")!;
       refresh.element.dispatchEvent(new MouseEvent("click"));
       vi.setSystemTime(new Date(start.getTime() - 3_600_000));
       await flushPromises();
@@ -1027,7 +1162,7 @@ describe("Account", () => {
       await flushPromises();
 
       vi.setSystemTime(new Date(start.getTime() + 1_000));
-      persian.find(".page-head button").element.dispatchEvent(new MouseEvent("click"));
+      persian.findAll("button").find((b) => b.text() === "به‌روزرسانی")!.element.dispatchEvent(new MouseEvent("click"));
       vi.setSystemTime(new Date(start.getTime() - 3_600_000));
       await flushPromises();
 

@@ -34,6 +34,7 @@ const SETUP = {
   settings_file_exists: false,
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
+  identity: { state: "configured" },
   language: "en",
 };
 
