@@ -276,6 +276,8 @@ async fn sc_51_the_access_token_expires_and_one_refresh_retries() {
 async fn sc_52_a_failed_refresh_signs_out() {
     // The refresh token revoked: the next refresh is refused.
     let (fixture, store, state) = signed_in("sc52a", Some(60)).await;
+    support::top_up(&state, &fixture.sim, &fixture.opener, 500).await;
+    assert!(matches!(state.account.entitlements().credits, testing::CreditState::Balance { .. }), "a credit is known before the refusal");
     let presented = store.stored().expect("a stored refresh token");
     revoke_on_server(&fixture.sim, &presented).await;
     fixture.sim.control().set_fault(gateway_sim::Fault::ClockOffset(61)).await.expect("expire the access token");
@@ -285,6 +287,11 @@ async fn sc_52_a_failed_refresh_signs_out() {
     assert_eq!(events.failed(), [(testing::FailureCode::NotSignedIn, None)], "signed out with a message");
     assert!(!state.signed_in(), "the session is ended");
     assert!(store.stored().is_none(), "the refused token is deleted from the store");
+    // The refused session leaves no stale pass or balance beside "not signed in".
+    let overview = testing::account_overview(&state).await;
+    assert_eq!(overview["signed_in"], false);
+    assert_eq!(overview["entitlements"]["time_pass"]["state"], "unknown", "no stale pass");
+    assert_eq!(overview["entitlements"]["credits"]["state"], "unknown", "no stale balance");
 
     // Paid routes are blocked; the blocked attempt sends nothing.
     let before = fixture.sim.requests_served();
@@ -317,6 +324,9 @@ async fn sc_52_a_failed_refresh_signs_out() {
     assert_eq!(events.failed(), [(testing::FailureCode::NotSignedIn, None)], "the replay ends the session");
     assert!(!state.signed_in());
     assert!(store.stored().is_none());
+    let overview = testing::account_overview(&state).await;
+    assert_eq!(overview["entitlements"]["time_pass"]["state"], "unknown", "no stale pass after the replay");
+    assert_eq!(overview["entitlements"]["credits"]["state"], "unknown", "no stale balance after the replay");
     assert_clean(&fixture.sim);
 }
 
@@ -431,22 +441,66 @@ async fn sc_62_an_unreachable_identity_keeps_the_session() {
     assert_clean(&fixture.sim);
 }
 
+// SC-51's purchase half: the same one refresh and one retry, with the idempotency key fixed.
+// An expired access token must not create a second checkout, and a later poll must read the
+// same one after its own refresh.
+#[tokio::test]
+async fn a_purchase_refreshes_once_after_an_expired_access_token() {
+    let (fixture, _store, state) = signed_in("sc51-purchase", Some(60)).await;
+    fixture.sim.control().set_fault(gateway_sim::Fault::ClockOffset(61)).await.expect("expire the access token");
+
+    let started = support::start_purchase(&state, &fixture.opener, testing::Purchase::TopUp { amount_cents: 500 }).await;
+
+    assert_eq!(started["state"], "awaiting_payment", "the purchase starts after one refresh");
+    let attempt = support::attempt_id(&started);
+    let session = support::session_id(&started);
+    let attempts = support::persisted_attempts(&fixture.paths);
+    assert_eq!(attempts.len(), 1, "one attempt was recorded");
+    let key = attempts[0]["idempotency_key"].as_str().expect("one idempotency key").to_owned();
+    let report = fixture.sim.control().account_report(gateway_sim::SIM_ACCOUNT_ID).await.expect("read the books");
+    assert_eq!(report["data"]["sessions"], 1, "one checkout");
+    assert_eq!(report["data"]["client_keys"], serde_json::json!([key]), "under the attempt's key");
+
+    // The poll after another expiry refreshes once more and reads the same checkout.
+    fixture.sim.control().set_fault(gateway_sim::Fault::ClockOffset(122)).await.expect("expire the refreshed access token");
+    let polled = testing::advance_purchase(&state, &fixture.opener, &attempt, false).await.expect("the poll succeeds after one refresh");
+    let view = serde_json::to_value(polled).expect("an attempt view");
+    assert_eq!(support::session_id(&view), session, "the same checkout");
+    let report = fixture.sim.control().account_report(gateway_sim::SIM_ACCOUNT_ID).await.expect("read the books");
+    assert_eq!(report["data"]["sessions"], 1, "no second checkout");
+    assert_eq!(report["data"]["client_keys"], serde_json::json!([key]), "still one key");
+    assert_eq!(support::persisted_attempts(&fixture.paths).len(), 1, "still one attempt");
+    assert!(state.signed_in(), "the rotation kept the session");
+    assert_clean(&fixture.sim);
+}
+
 // A token is a secret: after a sign-in, every file under the data and config folders and the
-// log is searched for both tokens; there is no match (SC-50).
+// log is searched for both tokens; there is no match (SC-50). The log sink is process-wide,
+// so the test takes the suite's log lock and points it at this fixture before signing in: the
+// search then really covers the file the sign-in's own lines wrote.
 #[tokio::test]
 async fn refresh_tokens_never_reach_a_file_or_log() {
-    let (_fixture, store, state) = signed_in("sc50-search", None).await;
+    let fixture = Fixture::bare("sc50-search", support::sim_config()).await;
+    support::write_gateways(&fixture.paths, &fixture.sim);
+    let store = Arc::new(support::MemoryStore::default());
+    let state = support::state_with_store(fixture.paths.clone(), None, support::DEAD_LOCAL, fixture.clock.clone(), Arc::clone(&store));
+
+    let _log = testing::log_test_guard().await;
+    testing::redirect_log(fixture.paths.log_dir());
+    let browser = Browser::new(Follow::AsIs);
+    testing::sign_in(&state, &browser, Duration::from_secs(5), 0).await.expect("the sign-in completes");
+    browser_done(&browser).await;
+
     let access = state.session().expect("a session").token.expose().to_owned();
     let refresh = store.stored().expect("the store holds the refresh token");
+    let log = fixture.paths.log_dir().join("golden-retriever.log");
+    let logged = std::fs::read_to_string(&log).expect("the sign-in wrote its log");
+    assert!(logged.contains("signed in"), "the searched log is the one this sign-in wrote: {logged}");
 
     let mut files = Vec::new();
     files_under(&state.paths.data_dir, &mut files);
     files_under(&state.paths.config_dir, &mut files);
-    assert!(!files.is_empty(), "the app wrote files to search");
-    if let Some(log) = testing::log_path().filter(|path| path.exists()) {
-        files.push(log);
-    }
-
+    assert!(files.contains(&log), "the sign-in's log is among the searched files");
     for file in &files {
         let bytes = std::fs::read(file).unwrap_or_default();
         assert!(!contains(&bytes, access.as_bytes()), "{} carries the access token", file.display());

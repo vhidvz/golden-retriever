@@ -377,7 +377,10 @@ async fn sc_27_an_identified_answer_left_open_by_a_crash_reconciles() {
 #[tokio::test]
 async fn sc_28_a_reported_cost_that_differs_is_kept_logged_and_the_server_wins() {
     let fixture = Fixture::start("sc28", support::sim_config()).await;
-    testing::init_log(fixture.paths.log_dir());
+    // The log is one process-wide sink; the suite's log-reading scenarios take turns and
+    // point it at their own folder.
+    let _log = testing::log_test_guard().await;
+    testing::redirect_log(fixture.paths.log_dir());
     let state = fixture.state();
     support::top_up(&state, &fixture.sim, &fixture.opener, 500).await;
     let charged = charged_for_hi();
