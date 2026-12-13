@@ -33,6 +33,9 @@ const activityMoreFailed = ref(false);
 // The newest activity read's ticket: a response from an older read is stale and ignored, so a
 // refresh racing a load-more cannot append to, or overwrite, the wrong list.
 let activityRequest = 0;
+// The same guard for the account snapshot: a read started before a sign-in or sign-out must
+// not overwrite the session that replaced it.
+let overviewRequest = 0;
 
 /** Takes an overview as the page's snapshot and starts the activity read once, from either
  *  the overview or the refresh path. Only a signed-in person has server activity. */
@@ -42,9 +45,15 @@ function adopt(value: AccountOverview): void {
 }
 
 function load(): void {
-  api.accountOverview().then(adopt).catch(() => {
-    error.value = "internal";
-  });
+  const request = ++overviewRequest;
+  api
+    .accountOverview()
+    .then((value) => {
+      if (request === overviewRequest) adopt(value);
+    })
+    .catch(() => {
+      if (request === overviewRequest) error.value = "internal";
+    });
 }
 
 /** Reads one page. A failed first page wipes the list to "unknown"; a failed older page
@@ -145,9 +154,12 @@ watch(view, (current) => {
 
 onMounted(() => {
   load();
+  const request = ++overviewRequest;
   api
     .accountRefresh()
-    .then(adopt)
+    .then((value) => {
+      if (request === overviewRequest) adopt(value);
+    })
     .catch(() => {});
 });
 
@@ -214,14 +226,16 @@ function planActionWord(plan: Plan): string {
 }
 
 function refreshAccount(): void {
+  const request = ++overviewRequest;
   api
     .accountRefresh()
     .then((value) => {
+      if (request !== overviewRequest) return;
       view.value = value;
       if (value.signed_in) loadActivity(null);
     })
     .catch((err) => {
-      error.value = errorCode(err);
+      if (request === overviewRequest) error.value = errorCode(err);
     });
 }
 
@@ -259,14 +273,22 @@ function adoptSession(value: AccountOverview): void {
   }
 }
 
-/** Sign-in opens the system browser; the shell answers once the callback has been handled. */
+/**
+ * Sign-in opens the system browser; the shell answers once the callback has been handled. A
+ * purchase poll or an overview read started under the old session must not land afterwards,
+ * so polling stops and the read ticket advances before the call.
+ */
 function runSession(run: () => Promise<AccountOverview>): void {
   busy.value = true;
   error.value = null;
+  stopPolling();
+  const request = ++overviewRequest;
   run()
-    .then(adoptSession)
+    .then((value) => {
+      if (request === overviewRequest) adoptSession(value);
+    })
     .catch((err) => {
-      error.value = errorCode(err);
+      if (request === overviewRequest) error.value = errorCode(err);
     })
     .finally(() => {
       busy.value = false;
@@ -290,16 +312,18 @@ function signOut(): void {
       <template v-if="view.signed_in">
         <p class="muted" dir="auto">{{ fill(t.account.signedInAs, { id: view.account_id ?? "" }) }}</p>
         <p v-if="view.developer_session" class="muted small">{{ t.account.developerSession }}</p>
-        <p v-if="view.sign_in_unreachable" class="warn">{{ t.account.signInUnreachable }}</p>
         <button v-if="!view.developer_session" :disabled="busy" @click="signOut">{{ t.account.signOut }}</button>
       </template>
       <template v-else>
         <p class="warn">{{ t.account.notSignedIn }}</p>
         <p v-if="view.identity.state === 'not_configured'" class="muted">{{ t.account.identityNotSetUp }}</p>
         <p v-else-if="view.identity.state === 'invalid'" class="warn">{{ t.account.identityInvalid }}</p>
-        <button v-else :disabled="busy" @click="signIn">{{ t.account.signIn }}</button>
+        <button v-else-if="!view.developer_session" :disabled="busy" @click="signIn">{{ t.account.signIn }}</button>
       </template>
-      <p class="muted small">{{ t.account.sessionNote }}</p>
+      <!-- SC-62: shown signed in or with a stored session that launch could not resume. -->
+      <p v-if="view.sign_in_unreachable" class="warn">{{ t.account.signInUnreachable }}</p>
+      <!-- D-015's note is about the credential store; a developer override has none. -->
+      <p v-if="!view.developer_session" class="muted small">{{ t.account.sessionNote }}</p>
       <p v-if="view.payments.state === 'not_configured'" class="muted">{{ t.account.paymentsNotReady }}</p>
       <p v-if="view.payments.state === 'invalid'" class="warn">{{ t.account.paymentsInvalid }}</p>
       <p v-if="paymentsInvalidDetail" class="warn small">{{ paymentsInvalidDetail }}</p>

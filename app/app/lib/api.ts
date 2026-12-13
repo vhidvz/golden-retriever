@@ -104,8 +104,9 @@ export interface AiOverview {
 
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
-  | "not_signed_in" | "unauthorized" | "sign_in_unreachable" | "time_pass_required" | "allowance_exhausted" | "credits_required"
-  | "refused" | "rate_limited" | "unavailable" | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
+  | "not_signed_in" | "unauthorized" | "sign_in_unreachable" | "identity_not_configured" | "identity_invalid"
+  | "time_pass_required" | "allowance_exhausted" | "credits_required" | "refused" | "rate_limited" | "unavailable"
+  | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
 
 export type ModelEvent =
   | { type: "started"; route: Route; model: string }

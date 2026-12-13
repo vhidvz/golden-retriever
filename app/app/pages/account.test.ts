@@ -395,7 +395,74 @@ describe("Account", () => {
     expect(wrapper.text()).toContain("This session comes from the developer environment; sign-in is disabled.");
     expect(wrapper.findAll("button").some((b) => b.text() === "Sign in")).toBe(false);
     expect(wrapper.findAll("button").some((b) => b.text() === "Sign out")).toBe(false);
+    // D-015's note is about the credential store, which a developer override never uses.
+    expect(wrapper.text()).not.toContain("credential store");
     wrapper.unmount();
+  });
+
+  // SC-62 at launch: a stored session the identity service could not resume reads as
+  // "can't reach sign-in", not as "not signed in", and the service is retried later.
+  it("says sign-in is unreachable when a stored session could not be resumed", async () => {
+    const stored = { ...SIGNED_OUT, sign_in_unreachable: true };
+    apiMock.accountOverview.mockImplementation(respond(stored));
+    apiMock.accountRefresh.mockImplementation(respond(stored));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("You are not signed in.");
+    expect(wrapper.text()).toContain("Can't reach sign-in. Your session is kept; try again in a moment.");
+    wrapper.unmount();
+  });
+
+  // A read started before a sign-in must not overwrite the session it was replaced by.
+  it("ignores an overview read a sign-in has superseded", async () => {
+    let resolveStale!: (value: unknown) => void;
+    apiMock.accountOverview.mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_OUT));
+    apiMock.signIn.mockImplementation(respond(SIGNED_IN));
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    await wrapper.findAll("button").find((b) => b.text() === "Sign in")!.trigger("click");
+    await flushPromises();
+    expect(wrapper.text()).toContain("Account acc-1");
+
+    // The pre-sign-in read answers late with the signed-out snapshot.
+    resolveStale(SIGNED_OUT);
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("Account acc-1");
+    expect(wrapper.text()).not.toContain("You are not signed in.");
+    wrapper.unmount();
+  });
+
+  // The checkout poll belongs to the session: sign-out stops it before it can land.
+  it("stops the checkout poll when the session ends", async () => {
+    const timers = installTimers();
+    try {
+      apiMock.accountOverview.mockImplementation(respond(AWAITING));
+      apiMock.accountRefresh.mockImplementation(respond(AWAITING));
+      apiMock.signOut.mockImplementation(respond(SIGNED_OUT));
+
+      const wrapper = await mountSuspended(App, { route: "/account" });
+      await flushPromises();
+      expect(timers.live.size).toBe(1);
+
+      await wrapper.findAll("button").find((b) => b.text() === "Sign out")!.trigger("click");
+      await flushPromises();
+
+      // Sign-out stops the poll: no timer is left to poll the old session.
+      expect(timers.live.size).toBe(0);
+      wrapper.unmount();
+    } finally {
+      timers.restore();
+    }
   });
 
   // SC-62: the session is kept, and the page says sign-in could not be reached; the person
