@@ -125,15 +125,17 @@ impl AppState {
         self.session.read().unwrap_or_else(|p| p.into_inner()).is_some()
     }
 
-    /// How the paid routes see the account: signed out, signed in, or signed in but with an
-    /// identity service that could not be reached for the last refresh (SC-62).
+    /// How the paid routes see the account: signed out, signed in, or held but not usable
+    /// because the identity service could not be reached for the last refresh (SC-62). A
+    /// stored session that could not be resumed at launch reads the same way, so the outage
+    /// is visible instead of looking like no account at all.
     pub fn sign_in_state(&self) -> SignInState {
-        if !self.signed_in() {
-            SignInState::SignedOut
-        } else if self.identity.sign_in_unreachable() {
+        if self.signed_in() {
+            if self.identity.sign_in_unreachable() { SignInState::Unreachable } else { SignInState::SignedIn }
+        } else if self.identity.sign_in_unreachable() && self.identity.holds_refresh_token() {
             SignInState::Unreachable
         } else {
-            SignInState::SignedIn
+            SignInState::SignedOut
         }
     }
 
@@ -357,6 +359,8 @@ pub mod testing {
     pub use crate::identity::{RefreshOutcome, SignInError};
     pub use crate::log::current_path as log_path;
     pub use crate::log::init as init_log;
+    pub use crate::log::redirect as redirect_log;
+    pub use crate::log::test_guard as log_test_guard;
     pub use crate::models::{Ai, RemoteModel};
     pub use crate::paths::Paths;
     pub use crate::ports::{Clock, FakeClock, Opener, SystemClock, TestOpener};
@@ -429,5 +433,11 @@ pub mod testing {
     /// in from it.
     pub async fn resume_session(state: &AppState) -> bool {
         state.identity.resume(state).await
+    }
+
+    /// The account overview as the interface receives it, for the scenarios that check what a
+    /// signed-out or refused session reads (SC-52).
+    pub async fn account_overview(state: &AppState) -> serde_json::Value {
+        serde_json::to_value(state.account.overview(state).await).expect("an account overview is JSON")
     }
 }

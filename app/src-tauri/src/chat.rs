@@ -10,6 +10,7 @@
 use crate::AppState;
 use crate::identity::RefreshOutcome;
 use crate::log::warning;
+use crate::settings::Setup;
 use buddy_ai::{
     AccessInputs, Availability, Blocker, FailureCode, GatewayDriver, GatewayState, Limits, LocalDriver, LocalState, ModelEvent, RoundDriver,
     RoundError, RoundOutcome, RoundRequest, Route, ToolRegistry, availability,
@@ -47,9 +48,10 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
             send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured, required_micro_usd: None });
             return;
         }
-        // SC-62: the last refresh could not reach the identity service. Pressing Send is the
-        // "retry later": ask the service again before saying the route is blocked.
-        if state.identity.sign_in_unreachable() && state.signed_in() {
+        // SC-62: the last refresh could not reach the identity service, possibly before a
+        // stored session could even be resumed. Pressing Send is the "retry later": ask the
+        // service again before saying the route is blocked.
+        if state.identity.sign_in_unreachable() {
             match state.identity.refresh_after(state, None).await {
                 RefreshOutcome::Refreshed => gateway = state.connections().model_gateway.clone(),
                 RefreshOutcome::Unreachable => {
@@ -58,6 +60,19 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
                 }
                 RefreshOutcome::SignedOut => {
                     send(ModelEvent::Failed { code: FailureCode::NotSignedIn, required_micro_usd: None });
+                    return;
+                }
+                RefreshOutcome::NotConfigured => {
+                    send(ModelEvent::Failed { code: FailureCode::IdentityNotConfigured, required_micro_usd: None });
+                    return;
+                }
+                RefreshOutcome::Invalid => {
+                    send(ModelEvent::Failed { code: FailureCode::IdentityInvalid, required_micro_usd: None });
+                    return;
+                }
+                // A developer session is never behind this flag; never invent a refresh.
+                RefreshOutcome::Developer => {
+                    send(ModelEvent::Failed { code: FailureCode::Unauthorized, required_micro_usd: None });
                     return;
                 }
             }
@@ -123,13 +138,19 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
             warning!("model turn failed: {error}");
             let mut code = error.failure_code();
             // SC-51/52/62: a 401 outlived the driver's one refresh. Say why the session could
-            // not be renewed: it ended (a refusal), or the identity service could not be
-            // reached and the session is kept.
+            // not be renewed: it ended (a refusal), the identity service could not be
+            // reached, or the sign-in settings cannot renew it at all.
             if code == FailureCode::Unauthorized {
                 if !state.signed_in() {
                     code = FailureCode::NotSignedIn;
                 } else if state.identity.sign_in_unreachable() {
                     code = FailureCode::SignInUnreachable;
+                } else {
+                    match state.connections().identity {
+                        Setup::NotConfigured => code = FailureCode::IdentityNotConfigured,
+                        Setup::Invalid { .. } => code = FailureCode::IdentityInvalid,
+                        Setup::Configured => {}
+                    }
                 }
             }
             // SC-66: a 404 says the model is gone. Refresh the remote list once for the whole
@@ -199,11 +220,9 @@ impl RoundDriver for RemoteDriver<'_> {
                                     self.inner.gateway = gateway;
                                 }
                             }
-                            // The caller maps these from the identity state; the refusal stays
-                            // the error this round records.
-                            RefreshOutcome::Unreachable | RefreshOutcome::SignedOut => {
-                                return Err(RoundError::Gateway(error));
-                            }
+                            // Every other outcome leaves the session as it was; the caller
+                            // maps the refusal from the identity state and the failure code.
+                            _ => return Err(RoundError::Gateway(error)),
                         }
                     }
                     other => return other,

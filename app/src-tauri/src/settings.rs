@@ -89,7 +89,8 @@ pub struct Connections {
     pub identity_config: Option<Arc<IdentityConfig>>,
 }
 
-/// A development session from the environment, until sign-in exists (requirements OQ-1).
+/// A developer session from `BUDDY_ACCOUNT_*`: a labelled permanent override. While it is
+/// set, sign-in and sign-out are disabled, nothing is stored, and refresh does not touch it.
 /// The token stays in memory only.
 pub fn session_from_env() -> Option<AccountSession> {
     let account_id = std::env::var("BUDDY_ACCOUNT_ID").ok().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty())?;

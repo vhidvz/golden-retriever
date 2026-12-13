@@ -29,6 +29,9 @@ const CREATE_TRIES: usize = 3;
 /// A 401 before the gateway processed anything is retried once after a session refresh
 /// (SC-51); the attempt's fixed key makes that safe. Every other failure is the reading.
 pub async fn start_purchase(state: &AppState, opener: &dyn Opener, purchase: Purchase) -> Result<AttemptView, CmdError> {
+    // SC-62: a session that could not be resumed at launch is retried before the purchase
+    // refuses with "not signed in".
+    state.identity.retry_if_unreachable(state).await;
     let presented = state.session();
     match start_purchase_once(state, opener, purchase.clone()).await {
         Err(error) if error.retry_auth => {
@@ -101,6 +104,7 @@ async fn start_purchase_once(state: &AppState, opener: &dyn Opener, purchase: Pu
 /// Checks an attempt with the payment gateway and records what it says. As
 /// [`start_purchase`], a 401 is retried once after a session refresh.
 pub async fn advance_purchase(state: &AppState, opener: &dyn Opener, attempt_id: &str, reopen: bool) -> Result<AttemptView, CmdError> {
+    state.identity.retry_if_unreachable(state).await;
     let presented = state.session();
     match advance_purchase_once(state, opener, attempt_id, reopen).await {
         Err(error) if error.retry_auth => {
@@ -137,6 +141,11 @@ async fn advance_purchase_once(state: &AppState, opener: &dyn Opener, attempt_id
 
 /// The session's account and the payment gateway, or the code the interface words.
 pub(crate) fn ready(state: &AppState) -> Result<(String, Arc<PaymentGateway>), CmdError> {
+    // A session held but not resumable is not "not signed in": the identity service could not
+    // be reached, and trying again later may work (SC-62).
+    if !state.signed_in() && state.identity.sign_in_unreachable() && state.identity.holds_refresh_token() {
+        return Err(CmdError::new("sign_in_unreachable"));
+    }
     let session = state.session().ok_or(CmdError::new("not_signed_in"))?;
     let gateway = state.connections().payment_gateway.clone().ok_or(CmdError::new("payments_not_configured"))?;
     Ok((session.account_id, gateway))
@@ -151,6 +160,12 @@ async fn refresh_session(state: &AppState, presented: Option<&buddy_account::Acc
         RefreshOutcome::Unreachable => Err(CmdError::new("sign_in_unreachable")),
         // SC-52: the refresh token was refused; the session ended.
         RefreshOutcome::SignedOut => Err(CmdError::new("not_signed_in")),
+        // A developer session is never refreshed; its token is the gateway's answer.
+        RefreshOutcome::Developer => Err(CmdError::new("unauthorized")),
+        // The sign-in connection is missing or broken: a retry cannot renew the session, and
+        // the interface has the settings' own words for each.
+        RefreshOutcome::NotConfigured => Err(CmdError::new("identity_not_configured")),
+        RefreshOutcome::Invalid => Err(CmdError::new("identity_invalid")),
     }
 }
 

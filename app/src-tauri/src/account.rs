@@ -282,6 +282,13 @@ impl Account {
         *self.entitlements.lock().unwrap_or_else(|p| p.into_inner())
     }
 
+    /// Forgets the last server snapshot. A signed-out or refused session must not leave a
+    /// stale pass or balance on screen (SC-52): the page reads "unknown", never the previous
+    /// account's values.
+    pub fn forget_entitlements(&self) {
+        *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements::unknown();
+    }
+
     /// The attempts store, held across a network call so two operations on one attempt cannot
     /// interleave (the second Buy of a purchase waits for the first, then sees its attempt).
     pub(crate) async fn lock_attempts(&self) -> tokio::sync::MutexGuard<'_, Vec<PurchaseAttempt>> {

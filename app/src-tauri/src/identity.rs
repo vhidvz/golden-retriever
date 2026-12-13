@@ -80,11 +80,17 @@ impl From<IdentityError> for SignInError {
 pub enum RefreshOutcome {
     /// A fresh token pair is in place; the caller may retry its request.
     Refreshed,
-    /// The identity service could not be reached (SC-62): the session is kept and the paid
+    /// The identity service could not be used (SC-62): the session is kept and the paid
     /// routes read "can't reach sign-in" until a later attempt succeeds.
     Unreachable,
     /// The service refused the refresh token, so the session is ended (SC-52).
     SignedOut,
+    /// A developer session (`BUDDY_ACCOUNT_*`) is never refreshed or replaced.
+    Developer,
+    /// No identity connection is configured, so the session cannot be renewed.
+    NotConfigured,
+    /// The identity connection's settings are invalid, so the session cannot be renewed.
+    Invalid,
 }
 
 /// The account state the app keeps between requests: the session, the refresh token's home
@@ -121,6 +127,13 @@ impl Identity {
         self.unreachable.load(Ordering::SeqCst)
     }
 
+    /// Whether a refresh token is held (this launch's, or one that could not be resumed at
+    /// launch). The paid routes use it to tell "not signed in" from "a session exists but
+    /// sign-in could not be reached yet".
+    pub fn holds_refresh_token(&self) -> bool {
+        self.refresh.lock().unwrap_or_else(|poison| poison.into_inner()).is_some()
+    }
+
     /// The refresh token to present: the launch's own, or the stored one, read once.
     fn refresh_token(&self) -> Option<SecretToken> {
         if let Some(token) = self.refresh.lock().unwrap_or_else(|poison| poison.into_inner()).clone() {
@@ -132,26 +145,38 @@ impl Identity {
         Some(token)
     }
 
-    /// Takes a fresh pair as the session. The access token goes to the state, the rotated
-    /// refresh token to the store; the settings clients are rebuilt with the new header.
-    fn adopt(&self, state: &AppState, tokens: Tokens) {
-        if let Err(error) = self.store.save(tokens.refresh.expose()) {
+    /// Keeps a rotated refresh token at once: memory and the store. Called before anything
+    /// that can fail after the service has already invalidated the presented token.
+    fn remember(&self, token: SecretToken) {
+        if let Err(error) = self.store.save(token.expose()) {
             // The error text never carries the token. Without a store the session still
             // lasts this launch; the note in the account page says so.
             warning!("{error}");
         }
-        *self.refresh.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(tokens.refresh);
-        *state.session.write().unwrap_or_else(|poison| poison.into_inner()) =
-            Some(AccountSession { account_id: tokens.account_id, token: tokens.access });
+        *self.refresh.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(token);
+    }
+
+    /// Sets the session from a pair whose account is known. The refresh token is already kept.
+    fn install(&self, state: &AppState, access: SecretToken, account_id: String) {
+        *state.session.write().unwrap_or_else(|poison| poison.into_inner()) = Some(AccountSession { account_id, token: access });
         self.unreachable.store(false, Ordering::SeqCst);
         state.reload_connections();
     }
 
-    /// Ends the session everywhere it is kept: the store and the state.
+    /// Takes a fresh pair as the session. The access token goes to the state, the rotated
+    /// refresh token to the store; the settings clients are rebuilt with the new header.
+    fn adopt(&self, state: &AppState, tokens: Tokens) {
+        self.remember(tokens.refresh);
+        self.install(state, tokens.access, tokens.account_id);
+    }
+
+    /// Ends the session everywhere it is kept: the store, the state and the last server
+    /// snapshot. A stale pass or balance must never sit beside "not signed in" (SC-52).
     fn clear(&self, state: &AppState) {
         self.store.delete();
         *self.refresh.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
         *state.session.write().unwrap_or_else(|poison| poison.into_inner()) = None;
+        state.account.forget_entitlements();
         self.unreachable.store(false, Ordering::SeqCst);
         state.reload_connections();
     }
@@ -206,6 +231,11 @@ impl Identity {
     /// token that request presented: when another request already refreshed it, this reuses
     /// that result rather than rotating again.
     pub async fn refresh_after(&self, state: &AppState, rejected: Option<&SecretToken>) -> RefreshOutcome {
+        // A developer session is not ours to replace. Refreshing would rotate a stored token
+        // and overwrite (or clear) the override the environment set.
+        if self.developer {
+            return RefreshOutcome::Developer;
+        }
         let _one_at_a_time = self.refreshing.lock().await;
         if let (Some(rejected), Some(current)) = (rejected, state.session())
             && current.token != *rejected
@@ -214,43 +244,62 @@ impl Identity {
         }
         let config = match Identity::config(state) {
             Ok(config) => config,
-            // A configured-but-invalid or missing sign-in connection cannot renew a token.
-            // The session is kept: it may still be usable, and nothing is claimed about it.
-            Err(_) => {
-                self.unreachable.store(true, Ordering::SeqCst);
-                return RefreshOutcome::Unreachable;
-            }
+            // A missing or invalid sign-in connection cannot renew a token, and trying again
+            // will not change that: the caller reads the settings state's own words.
+            Err(SignInError::Invalid) => return RefreshOutcome::Invalid,
+            Err(_) => return RefreshOutcome::NotConfigured,
         };
         let Some(token) = self.refresh_token() else {
             self.clear(state);
             return RefreshOutcome::SignedOut;
         };
-        match buddy_identity::refresh(&config, &token).await {
-            Ok(tokens) => {
-                self.adopt(state, tokens);
-                RefreshOutcome::Refreshed
-            }
+        let rotated = match buddy_identity::rotate(&config, &token).await {
+            Ok(rotated) => rotated,
             // SC-62: the service could not be used; keep the session and say so until a
             // later attempt reaches it. A broken answer is the same kind of "not now".
             Err(error @ (IdentityError::Unreachable | IdentityError::Protocol(_))) => {
                 info!("the session could not be refreshed: {error}");
                 self.unreachable.store(true, Ordering::SeqCst);
-                RefreshOutcome::Unreachable
+                return RefreshOutcome::Unreachable;
             }
             // SC-52: the service refused the token (revoked, or a rotated token replayed).
             // That is final; the session ends and the store is emptied.
             Err(error) => {
                 info!("the session was refused: {error}");
                 self.clear(state);
-                RefreshOutcome::SignedOut
+                return RefreshOutcome::SignedOut;
+            }
+        };
+        // The service has already invalidated the token just presented. Keep the rotated one
+        // before the account read: if userinfo failed now and the old token were presented
+        // again, the service would read a replayed chain and revoke it (RFC 9700 §4.14).
+        self.remember(rotated.refresh);
+        match buddy_identity::account_for(&config, &rotated.access).await {
+            Ok(account_id) => {
+                self.install(state, rotated.access, account_id);
+                RefreshOutcome::Refreshed
+            }
+            Err(error) => {
+                info!("the account of the rotated token could not be read: {error}");
+                // The pair is valid and the rotated token is kept. When the account is
+                // already known, its fresh access token is used too (the grant is the same
+                // session); otherwise the next attempt renews from the stored token.
+                if let Some(current) = state.session() {
+                    *state.session.write().unwrap_or_else(|poison| poison.into_inner()) =
+                        Some(AccountSession { account_id: current.account_id, token: rotated.access });
+                    state.reload_connections();
+                }
+                self.unreachable.store(true, Ordering::SeqCst);
+                RefreshOutcome::Unreachable
             }
         }
     }
 
     /// Retries a refresh that failed as unreachable, when one did. The account and models
-    /// refresh buttons call this, so "retry later" does not need a chat attempt first.
+    /// refresh buttons call this, so "retry later" does not need a chat attempt first. A
+    /// session that could not be resumed at launch is retried the same way.
     pub async fn retry_if_unreachable(&self, state: &AppState) {
-        if self.sign_in_unreachable() && state.signed_in() {
+        if self.sign_in_unreachable() && self.holds_refresh_token() {
             let _ = self.refresh_after(state, None).await;
         }
     }
@@ -282,6 +331,7 @@ mod tests {
     use crate::paths::Paths;
     use crate::ports::{FakeClock, TestOpener};
     use crate::settings::Setup;
+    use buddy_ai::SignInState;
     use http_stub::{Reply, Stub};
     use std::path::PathBuf;
 
@@ -352,11 +402,14 @@ mod tests {
     }
 
     /// Points the settings at a discovery stub whose document names `service` as the
-    /// identity service. The discovery stub outlives this call: its server task keeps the
-    /// listener alive (the returned handle is not needed after the request is recorded).
+    /// identity service. Each refresh reads the document before the token call and again
+    /// before the account call, so the stub answers the document several times. It outlives
+    /// this call: its server task keeps the listener alive.
     async fn settings_for(paths: &Paths, service: &Stub) {
         let document = discovery(&service.base);
-        let discovery_stub = Stub::start(vec![Reply::json(200, &document)]).await;
+        let discovery_stub =
+            Stub::start(vec![Reply::json(200, &document), Reply::json(200, &document), Reply::json(200, &document), Reply::json(200, &document)])
+                .await;
         settings(paths, &format!("{}/id", discovery_stub.base));
     }
 
@@ -443,6 +496,105 @@ mod tests {
         assert!(!state.identity.sign_in_unreachable());
     }
 
+    // The token endpoint rotates before the account is read. A userinfo failure must keep the
+    // rotated token, or the next attempt would replay the used one and the service would
+    // revoke the chain (SC-52's replay case).
+    #[tokio::test]
+    async fn a_userinfo_failure_keeps_the_rotated_token() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let service = Stub::start(vec![
+            Reply::json(
+                200,
+                r#"{"access_token":"access-2","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-2","scope":"openid offline_access"}"#,
+            ),
+            Reply::json(503, ""),
+        ])
+        .await;
+        settings_for(&paths, &service).await;
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-1").unwrap();
+        let state = state(paths.clone(), Arc::clone(&store));
+        *state.session.write().unwrap() = Some(AccountSession { account_id: "account-1".into(), token: SecretToken::new("access-1").unwrap() });
+
+        let outcome = state.identity.refresh_after(&state, None).await;
+
+        assert_eq!(outcome, RefreshOutcome::Unreachable);
+        assert_eq!(store.load().as_deref(), Some("refresh-2"), "the rotated token is kept although the account read failed");
+        assert_eq!(state.session().expect("a session").token.expose(), "access-2", "the account is known, so the fresh pair is used");
+        assert!(state.signed_in());
+
+        // The retry presents the rotated token, never the used one.
+        let healthy = Stub::start(vec![
+            Reply::json(
+                200,
+                r#"{"access_token":"access-3","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-3","scope":"openid offline_access"}"#,
+            ),
+            Reply::json(200, r#"{"sub":"account-1"}"#),
+        ])
+        .await;
+        settings_for(&paths, &healthy).await;
+        state.reload_connections();
+        assert_eq!(state.identity.refresh_after(&state, None).await, RefreshOutcome::Refreshed);
+        assert!(healthy.requests()[0].body_text().contains("refresh_token=refresh-2"), "the rotated token is the one presented");
+        assert_eq!(store.load().as_deref(), Some("refresh-3"));
+    }
+
+    // SC-62 at launch: a stored token whose service is down leaves no session, but the outage
+    // is visible and the attempt is retried, not treated as "not signed in" forever.
+    #[tokio::test]
+    async fn a_launch_outage_is_visible_and_retried() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let down = Stub::start(vec![Reply::json(503, "")]).await;
+        settings(&paths, &format!("{}/id", down.base));
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-1").unwrap();
+        let state = state(paths.clone(), Arc::clone(&store));
+
+        assert!(!state.identity.resume(&state).await, "the service is down");
+        assert!(!state.signed_in());
+        assert!(state.identity.sign_in_unreachable());
+        assert!(state.identity.holds_refresh_token(), "the stored token is kept for a later try");
+        assert_eq!(state.sign_in_state(), SignInState::Unreachable, "the outage is not 'not signed in'");
+
+        let healthy = Stub::start(vec![
+            Reply::json(
+                200,
+                r#"{"access_token":"access-2","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-2","scope":"openid offline_access"}"#,
+            ),
+            Reply::json(200, r#"{"sub":"account-1"}"#),
+        ])
+        .await;
+        settings_for(&paths, &healthy).await;
+        state.reload_connections();
+        state.identity.retry_if_unreachable(&state).await;
+
+        assert!(state.signed_in(), "the retry later resumes the session");
+        assert_eq!(state.sign_in_state(), SignInState::SignedIn);
+    }
+
+    // A sign-in connection that is missing or invalid cannot be renewed by retrying: its own
+    // state is named, and no outage flag is set.
+    #[tokio::test]
+    async fn a_broken_identity_connection_is_not_an_outage() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-1").unwrap();
+        let state = state(paths.clone(), Arc::clone(&store));
+        *state.session.write().unwrap() = Some(AccountSession { account_id: "account-1".into(), token: SecretToken::new("access-1").unwrap() });
+
+        assert_eq!(state.identity.refresh_after(&state, None).await, RefreshOutcome::NotConfigured);
+        assert!(!state.identity.sign_in_unreachable(), "a missing section is not an outage");
+
+        std::fs::write(paths.settings_file(), r#"{ "identity": { "issuer": "https://example.com/id", "client_id": "x" } }"#).unwrap();
+        state.reload_connections();
+        assert_eq!(state.identity.refresh_after(&state, None).await, RefreshOutcome::Invalid);
+        assert!(!state.identity.sign_in_unreachable());
+        assert!(state.signed_in(), "the session is kept either way");
+    }
+
     #[tokio::test]
     async fn sign_out_revokes_on_the_server_and_empties_the_store() {
         let dir = TempDir::new();
@@ -484,8 +636,14 @@ mod tests {
         let error = state.identity.sign_in(&state, &TestOpener::new(), Duration::from_millis(100), 0).await.err();
 
         assert_eq!(error, Some(SignInError::Disabled));
-        assert_eq!(state.session(), Some(developer), "the developer session is untouched");
+        assert_eq!(state.session(), Some(developer.clone()), "the developer session is untouched");
         assert!(store.load().is_none(), "nothing is persisted for the override");
+
+        // A 401 behind a developer session never rotates a stored token or ends the override.
+        assert_eq!(state.identity.refresh_after(&state, None).await, RefreshOutcome::Developer);
+        assert_eq!(state.session(), Some(developer), "the refresh path leaves the override alone");
+        assert!(store.load().is_none(), "and stores nothing");
+
         state.identity.sign_out(&state).await;
         assert!(state.signed_in(), "sign-out does not clear the developer's session either");
     }
