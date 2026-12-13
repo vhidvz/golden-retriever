@@ -18,7 +18,7 @@ use gateway_sim::{
     SimModel, SimPlan, Violation,
 };
 use golden_retriever_lib::testing::{
-    self, AccountSession, AppState, ChatMessage, ChatTurn, FakeClock, ModelEvent, Opener, Paths, Purchase, Route, SecretToken,
+    self, AccountSession, AppState, ChatMessage, ChatTurn, FakeClock, ModelEvent, Opener, Paths, Purchase, RefreshStore, Route, SecretToken,
 };
 use http_stub::{Reply, Stub};
 use std::fmt;
@@ -175,6 +175,7 @@ fn is_loopback_url(url: &Url) -> bool {
 
 /// Every scenario test the suite runs, sorted by name.
 pub const ALL_SCENARIOS: &[&str] = &[
+    "refresh_tokens_never_reach_a_file_or_log",
     "sc_01_a_checkout_is_created_once",
     "sc_02_paid_by_card_grants_access",
     "sc_03_a_declined_card_then_a_paid_one_fulfils_once",
@@ -218,8 +219,13 @@ pub const ALL_SCENARIOS: &[&str] = &[
     "sc_42_a_local_tool_call_gets_a_synthesized_id",
     "sc_43_the_last_round_forbids_tools_and_answers",
     "sc_44_bad_tool_calls_become_error_results",
+    "sc_50_sign_in",
+    "sc_51_the_access_token_expires_and_one_refresh_retries",
+    "sc_52_a_failed_refresh_signs_out",
+    "sc_53_an_interrupted_sign_in_leaves_no_session",
     "sc_60_failures_before_the_stream_map_to_their_codes",
     "sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating",
+    "sc_62_an_unreachable_identity_keeps_the_session",
     "sc_63_a_failing_processor_reads_as_unavailable_and_changes_nothing",
     "sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides",
     "sc_65_a_route_with_sales_off_keeps_the_other_routes",
@@ -249,8 +255,13 @@ pub const FAULT_SCENARIOS: &[&str] = &[
     "sc_32_the_allowance_window_resets_and_an_extension_continues_the_chain",
     "sc_33_a_pass_that_ends_during_use_stops_the_next_answer",
     "sc_41_a_fragmented_tool_call_is_reassembled",
+    // The identity scenarios move the sim's clock or fail its service to expire a token and
+    // take the identity service down: the real services have no equivalent control.
+    "sc_51_the_access_token_expires_and_one_refresh_retries",
+    "sc_52_a_failed_refresh_signs_out",
     "sc_60_failures_before_the_stream_map_to_their_codes",
     "sc_61_an_unavailable_payment_gateway_leaves_the_attempt_creating",
+    "sc_62_an_unreachable_identity_keeps_the_session",
     "sc_63_a_failing_processor_reads_as_unavailable_and_changes_nothing",
     "sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides",
     "sc_65_a_route_with_sales_off_keeps_the_other_routes",
@@ -636,6 +647,15 @@ impl ControlTarget {
             ControlTarget::Staging(control) => control.done(ControlCommand::Reconcile).await,
         }
     }
+
+    /// The identity tokens' lifetimes for the tokens issued afterwards. The scenario suite
+    /// uses a short access token to exercise one refresh and retry (SC-51).
+    pub async fn set_token_lifetimes(&self, access_secs: i64, refresh_secs: i64) -> Result<(), ControlError> {
+        match self {
+            ControlTarget::Local(control) => control.set_token_lifetimes(access_secs, refresh_secs).await,
+            ControlTarget::Staging(_) => Err(staging_has_no("token lifetime control")),
+        }
+    }
 }
 
 /// The staging test-control client: the sim's command bodies, bearer-authenticated.
@@ -930,6 +950,9 @@ pub fn write_gateways_with_payment_base(paths: &Paths, sim: &SimTarget, payment_
 
 fn write_gateways_with(paths: &Paths, sim: &SimTarget, payment_base: &str, min_cents: i64) {
     let models = sim.base_url().join("models/v1").expect("a valid models url");
+    // The identity service is nested at `/id` on the same server; `join` keeps the trailing
+    // slash of the base from doubling the path.
+    let identity = sim.base_url().join("id").expect("a valid identity url");
     let text = serde_json::json!({
         "model_gateway": { "base_url": models.as_str(), "contract": "v1" },
         "payment_gateway": {
@@ -940,7 +963,8 @@ fn write_gateways_with(paths: &Paths, sim: &SimTarget, payment_base: &str, min_c
             "currency": "USD",
             "top_up_min_cents": min_cents,
             "top_up_max_cents": 50_000
-        }
+        },
+        "identity": { "issuer": identity.as_str(), "client_id": gateway_sim::SIM_CLIENT_ID }
     });
     std::fs::write(paths.settings_file(), serde_json::to_vec_pretty(&text).expect("the settings are JSON")).expect("write gateways.json");
 }
@@ -955,6 +979,41 @@ pub fn write_model_gateway(paths: &Paths, base_url: &str) {
 /// The app's state in `paths`, with the local runtime at `local_url` and the test's clock.
 pub fn app_state(paths: Paths, session: Option<AccountSession>, local_url: &str, clock: Arc<FakeClock>) -> AppState {
     testing::state_with(paths, session, testing::ai_at(local_url), clock).expect("build the app state")
+}
+
+/// The refresh token's home for the identity scenarios: in memory, so no test opens the
+/// machine's real credential store (D-015). A scenario reads what it holds to prove the
+/// rotation and the sign-out.
+#[derive(Default)]
+pub struct MemoryStore {
+    token: Mutex<Option<String>>,
+}
+
+impl MemoryStore {
+    pub fn stored(&self) -> Option<String> {
+        self.token.lock().unwrap_or_else(|poison| poison.into_inner()).clone()
+    }
+}
+
+impl RefreshStore for MemoryStore {
+    fn load(&self) -> Option<String> {
+        self.stored()
+    }
+
+    fn save(&self, token: &str) -> Result<(), String> {
+        *self.token.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(token.to_owned());
+        Ok(())
+    }
+
+    fn delete(&self) {
+        *self.token.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    }
+}
+
+/// The app's state with an explicit refresh-token store: the sign-in scenarios drive the
+/// real flow without touching the machine's credential store.
+pub fn state_with_store(paths: Paths, session: Option<AccountSession>, local_url: &str, clock: Arc<FakeClock>, store: Arc<MemoryStore>) -> AppState {
+    testing::state_with_store(paths, session, testing::ai_at(local_url), clock, store).expect("build the app state")
 }
 
 /// A dead loopback address, for a state that must never read the local runtime.

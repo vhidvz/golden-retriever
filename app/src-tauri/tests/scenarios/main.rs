@@ -1,14 +1,15 @@
 //! The scenario suite: the app driven end to end against the in-process sim (D-020).
 //!
 //! Each file owns its SC- ids (verification.md): `purchases` SC-01 to SC-17, `usage` SC-20 to
-//! SC-29, `pass` SC-30 to SC-34, `tools` SC-40 to SC-44, `outages` SC-60, SC-61 and SC-63 to
-//! SC-66, `local` SC-70 to SC-72. `support` is the one place the sim, the stub local runtime,
-//! `gateways.json` and the app's `AppState` are set up.
+//! SC-29, `pass` SC-30 to SC-34, `tools` SC-40 to SC-44, `identity` SC-50 to SC-53 and SC-62,
+//! `outages` SC-60, SC-61 and SC-63 to SC-66, `local` SC-70 to SC-72. `support` is the one
+//! place the sim, the stub local runtime, `gateways.json` and the app's `AppState` are set up.
 //!
 //! Every scenario that runs against the sim asserts `check_invariants()` is empty. SC-72 is
 //! the one exception to "at the end": it stops the mock mid-answer, so it asserts clean just
 //! before the drop; a dropped sim can no longer report.
 
+mod identity;
 mod local;
 mod outages;
 mod pass;

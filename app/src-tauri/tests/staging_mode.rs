@@ -24,6 +24,7 @@ const SCENARIO_FILES: &[(&str, &str)] = &[
     ("tools.rs", include_str!("scenarios/tools.rs")),
     ("outages.rs", include_str!("scenarios/outages.rs")),
     ("local.rs", include_str!("scenarios/local.rs")),
+    ("identity.rs", include_str!("scenarios/identity.rs")),
 ];
 
 /// Every `#[tokio::test]` in `source`, as its name and the source of its body.
@@ -215,4 +216,6 @@ fn staging_gateways_point_at_the_staging_base() {
         serde_json::from_slice(&std::fs::read(paths.settings_file()).expect("the settings file")).expect("the settings are JSON");
     assert_eq!(file["model_gateway"]["base_url"], "https://staging.buddy.app/models/v1");
     assert_eq!(file["payment_gateway"]["base_url"], "https://staging.buddy.app/pay");
+    assert_eq!(file["identity"]["issuer"], "https://staging.buddy.app/id", "the sign-in service joins the base without doubling its slash");
+    assert_eq!(file["identity"]["client_id"], gateway_sim::SIM_CLIENT_ID);
 }
