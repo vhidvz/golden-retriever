@@ -227,7 +227,7 @@ mod tests {
     use http_stub::{Reply, Stub};
 
     fn config(issuer: &str) -> IdentityConfig {
-        IdentityConfig { issuer: Url::parse(issuer).expect("the issuer is a url"), client_id: CLIENT_ID.into() }
+        IdentityConfig { issuer: Url::parse(issuer).expect("the issuer is a url"), client_id: CLIENT_ID.into(), language: None }
     }
 
     #[test]

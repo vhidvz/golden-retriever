@@ -39,11 +39,17 @@ impl SignIn {
     /// Downloads the discovery document, binds `127.0.0.1:0` and builds the authorization URL
     /// for the system browser.
     pub async fn begin(cfg: &IdentityConfig) -> Result<(SignIn, Url), IdentityError> {
+        Self::begin_at(cfg, 0).await
+    }
+
+    /// [`SignIn::begin`] on a chosen loopback port instead of an ephemeral one. Port 0 asks
+    /// the OS for a free one; a test uses a held port to exercise the unavailable case.
+    pub async fn begin_at(cfg: &IdentityConfig, port: u16) -> Result<(SignIn, Url), IdentityError> {
         let http = tokens::client(cfg)?;
         let discovery = tokens::discover(cfg, &http).await?;
         let pkce = pkce::new_pkce();
         let state = random_secret();
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.map_err(|_| IdentityError::PortUnavailable)?;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.map_err(|_| IdentityError::PortUnavailable)?;
         let address = listener.local_addr().map_err(|_| IdentityError::PortUnavailable)?;
         let redirect_uri = format!("http://{address}/callback");
         let mut authorize = discovery.authorization_endpoint.clone();
@@ -61,7 +67,9 @@ impl SignIn {
     }
 
     /// Waits for the callback, checks its `state`, exchanges its code and reads the account
-    /// id. The listener is closed when this returns, whatever the outcome.
+    /// id. The listener is closed when this returns, whatever the outcome. `timeout` bounds
+    /// the whole attempt, not only the wait: a callback that arrives in time but whose
+    /// exchange never answers ends as [`IdentityError::Timeout`] too.
     pub async fn finish(self, timeout: Duration) -> Result<Tokens, IdentityError> {
         match tokio::time::timeout(timeout, self.serve_callback()).await {
             Ok(result) => result,
@@ -76,14 +84,14 @@ impl SignIn {
                 Ok(Some(head)) => head,
                 _ => continue,
             };
-            let language = Language::of(&head);
+            let language = Language::of(&head, self.cfg.language.as_deref());
             let Some(target) = request_target(&head) else {
                 write_page(&mut stream, 400, &failure_page(language)).await;
                 continue;
             };
             let (path, query) = split_target(target);
             if path != "/callback" {
-                write_page(&mut stream, 404, &not_found_page()).await;
+                write_page(&mut stream, 404, &not_found_page(language)).await;
                 continue;
             }
             let fields = query_fields(query);
@@ -174,8 +182,8 @@ async fn write_page(stream: &mut TcpStream, status: u16, body: &str) {
     let _ = stream.shutdown().await;
 }
 
-/// The language the browser asks for, which is the only signal available to the loopback
-/// page: Persian when it prefers `fa`, English otherwise.
+/// The language of the loopback page: the app's own language when it names one (D-036),
+/// otherwise the browser's, Persian when it prefers `fa`, English otherwise.
 #[derive(Clone, Copy)]
 enum Language {
     English,
@@ -183,14 +191,45 @@ enum Language {
 }
 
 impl Language {
-    fn of(head: &str) -> Language {
+    /// The app's language wins; without one (or with one this build does not know) the
+    /// browser's `Accept-Language` decides. The tags are ranked by their `q` values, not by
+    /// their order (RFC 9110, section 12.5.4), and a `q=0` tag is not acceptable at all.
+    fn of(head: &str, app_language: Option<&str>) -> Language {
+        if let Some(language) = app_language.and_then(Language::of_tag) {
+            return language;
+        }
         let preferred = head.lines().find_map(|line| {
             let (name, value) = line.split_once(':')?;
             name.eq_ignore_ascii_case("accept-language").then_some(value)
         });
-        let first = preferred.and_then(|value| value.split(',').next()).map(str::trim).unwrap_or_default();
-        let tag = first.split(';').next().unwrap_or_default().trim();
-        if tag.to_ascii_lowercase().starts_with("fa") { Language::Persian } else { Language::English }
+        let Some(value) = preferred else { return Language::English };
+        let mut best: Option<(f32, Language)> = None;
+        for item in value.split(',') {
+            let mut parts = item.split(';');
+            let Some(language) = parts.next().and_then(Language::of_tag) else { continue };
+            let quality = parts
+                .filter_map(|parameter| parameter.trim().strip_prefix("q=").or_else(|| parameter.trim().strip_prefix("Q=")))
+                .find_map(|value| value.trim().parse::<f32>().ok())
+                .unwrap_or(1.0);
+            if quality <= 0.0 {
+                continue;
+            }
+            if best.is_none_or(|(best_quality, _)| quality > best_quality) {
+                best = Some((quality, language));
+            }
+        }
+        best.map_or(Language::English, |(_, language)| language)
+    }
+
+    fn of_tag(tag: &str) -> Option<Language> {
+        let tag = tag.trim().to_ascii_lowercase();
+        if tag == "fa" || tag.starts_with("fa-") {
+            Some(Language::Persian)
+        } else if tag == "en" || tag.starts_with("en-") {
+            Some(Language::English)
+        } else {
+            None
+        }
     }
 }
 
@@ -208,8 +247,11 @@ fn failure_page(language: Language) -> String {
     }
 }
 
-fn not_found_page() -> String {
-    page("en", "ltr", "Not found", "The app is not waiting for this page.")
+fn not_found_page(language: Language) -> String {
+    match language {
+        Language::English => page("en", "ltr", "Not found", "The app is not waiting for this page."),
+        Language::Persian => page("fa", "rtl", "پیدا نشد", "برنامه منتظر این صفحه نیست."),
+    }
 }
 
 fn page(language: &str, direction: &str, title: &str, line: &str) -> String {
@@ -236,7 +278,11 @@ mod tests {
     use crate::tokens::now_unix;
 
     fn config(issuer: &str) -> IdentityConfig {
-        IdentityConfig { issuer: Url::parse(issuer).expect("the issuer is a url"), client_id: CLIENT_ID.into() }
+        IdentityConfig { issuer: Url::parse(issuer).expect("the issuer is a url"), client_id: CLIENT_ID.into(), language: None }
+    }
+
+    fn config_in(issuer: &str, language: &str) -> IdentityConfig {
+        IdentityConfig { language: Some(language.into()), ..config(issuer) }
     }
 
     fn param(url: &Url, name: &str) -> String {
@@ -363,5 +409,70 @@ mod tests {
         assert!(answer.contains("dir=\"rtl\""), "the Persian page reads right to left: {answer}");
         assert!(answer.contains("برنامه"), "the Persian page is in Persian: {answer}");
         assert_eq!(finish.await.expect("the sign-in task finishes").err(), Some(IdentityError::StateMismatch));
+    }
+
+    /// D-036: the app's own language chooses the page, so a Persian app does not show an
+    /// English page just because the browser prefers English.
+    #[tokio::test]
+    async fn the_callback_page_follows_the_apps_language_first() {
+        let stub = Stub::start(vec![Reply::json(200, &placeholder_discovery_document())]).await;
+        let (signin, authorize) = SignIn::begin(&config_in(&format!("{}/id", stub.base), "fa")).await.expect("begin a sign-in");
+        let redirect = Url::parse(&param(&authorize, "redirect_uri")).expect("the redirect is a url");
+        let finish = tokio::spawn(async move { signin.finish(Duration::from_secs(5)).await });
+
+        // The browser asks for English; the app is in Persian, and the app wins.
+        let answer = send_callback(address_of(&redirect), "/callback?code=the-code&state=wrong", Some("en-US,en;q=0.9")).await;
+
+        assert!(answer.contains("dir=\"rtl\""), "the app's language wins over the browser's: {answer}");
+        assert!(answer.contains("برنامه"), "the page is in the app's language: {answer}");
+        assert_eq!(finish.await.expect("the sign-in task finishes").err(), Some(IdentityError::StateMismatch));
+    }
+
+    /// Accept-Language ranks its tags by quality; the first listed is not always the preferred.
+    /// A tag with `q=0` is not acceptable at all.
+    #[tokio::test]
+    async fn the_browser_languages_are_ranked_by_quality() {
+        let stub = Stub::start(vec![Reply::json(200, &placeholder_discovery_document()), Reply::json(200, &placeholder_discovery_document())]).await;
+        let (signin, authorize) = begin_with(&stub).await;
+        let redirect = Url::parse(&param(&authorize, "redirect_uri")).expect("the redirect is a url");
+        let finish = tokio::spawn(async move { signin.finish(Duration::from_secs(5)).await });
+        let answer = send_callback(address_of(&redirect), "/callback?code=the-code&state=wrong", Some("en;q=0.4,fa;q=0.9")).await;
+        assert!(answer.contains("dir=\"rtl\""), "the higher-quality tag wins, not the first: {answer}");
+        assert_eq!(finish.await.expect("the sign-in task finishes").err(), Some(IdentityError::StateMismatch));
+
+        let (signin, authorize) = begin_with(&stub).await;
+        let redirect = Url::parse(&param(&authorize, "redirect_uri")).expect("the redirect is a url");
+        let finish = tokio::spawn(async move { signin.finish(Duration::from_secs(5)).await });
+        let answer = send_callback(address_of(&redirect), "/callback?code=the-code&state=wrong", Some("fa;q=0,en;q=0.5")).await;
+        assert!(answer.contains("lang=\"en\""), "a q=0 language is not acceptable: {answer}");
+        assert_eq!(finish.await.expect("the sign-in task finishes").err(), Some(IdentityError::StateMismatch));
+    }
+
+    /// A request for another path is a 404 in the language the person reads, not always English.
+    #[tokio::test]
+    async fn the_not_found_page_follows_the_browsers_language() {
+        let stub = Stub::start(vec![Reply::json(200, &placeholder_discovery_document())]).await;
+        let (signin, authorize) = begin_with(&stub).await;
+        let redirect = Url::parse(&param(&authorize, "redirect_uri")).expect("the redirect is a url");
+        let finish = tokio::spawn(async move { signin.finish(Duration::from_millis(200)).await });
+
+        let answer = send_callback(address_of(&redirect), "/elsewhere", Some("fa-IR,fa;q=0.9")).await;
+
+        assert!(answer.starts_with("HTTP/1.1 404"), "an unknown path is not found: {answer}");
+        assert!(answer.contains("dir=\"rtl\""), "the 404 page reads in the browser's language: {answer}");
+        assert!(answer.contains("پیدا نشد"), "the 404 page is in Persian: {answer}");
+        assert_eq!(finish.await.expect("the sign-in task finishes").err(), Some(IdentityError::Timeout));
+    }
+
+    /// A port that another listener holds is unavailable, reported before a browser is opened.
+    #[tokio::test]
+    async fn a_busy_port_is_unavailable() {
+        let held = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.expect("hold a loopback port");
+        let port = held.local_addr().expect("the held port").port();
+        let stub = Stub::start(vec![Reply::json(200, &placeholder_discovery_document())]).await;
+
+        let error = SignIn::begin_at(&config(&format!("{}/id", stub.base)), port).await.err();
+
+        assert_eq!(error, Some(IdentityError::PortUnavailable));
     }
 }

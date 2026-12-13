@@ -33,6 +33,9 @@ pub struct IdentityConfig {
     pub issuer: Url,
     /// The registered public client id. This client holds no secret.
     pub client_id: String,
+    /// The language of the app's interface (`en`, `fa`), which the loopback page follows
+    /// (D-036). `None` falls back to the browser's `Accept-Language`.
+    pub language: Option<String>,
 }
 
 /// Why signing in, refreshing or revoking did not finish.
@@ -47,7 +50,8 @@ pub enum IdentityError {
     StateMismatch,
     /// The listener stopped accepting before a callback arrived.
     Cancelled,
-    /// No callback arrived within the attempt's timeout.
+    /// The attempt did not finish within its timeout: the wait for the callback, or the
+    /// token exchange that follows it.
     Timeout,
     /// The loopback port could not be bound.
     PortUnavailable,
@@ -62,7 +66,7 @@ impl fmt::Display for IdentityError {
             IdentityError::Refused => f.write_str("the identity service refused the request"),
             IdentityError::StateMismatch => f.write_str("the callback did not belong to this sign-in"),
             IdentityError::Cancelled => f.write_str("the sign-in listener stopped before the callback"),
-            IdentityError::Timeout => f.write_str("no callback arrived within the sign-in timeout"),
+            IdentityError::Timeout => f.write_str("the sign-in attempt did not finish within its timeout"),
             IdentityError::PortUnavailable => f.write_str("no loopback port could be bound for the callback"),
             IdentityError::Protocol(detail) => write!(f, "the identity service's answer was not understood: {detail}"),
         }
