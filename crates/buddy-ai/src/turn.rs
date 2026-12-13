@@ -17,6 +17,7 @@ use gateway_models::{
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::time::Duration;
 
 /// What one turn may spend on tools. `max_calls` caps the whole turn, not one round.
@@ -207,8 +208,13 @@ async fn run_call(call: &ToolCall, registry: &ToolRegistry, limits: &Limits, on_
 }
 
 /// The model gateway's [`RoundDriver`]: one streamed chat round, with the turn's tools.
-pub struct GatewayDriver<'g> {
-    pub gateway: &'g ModelGateway,
+///
+/// The gateway is held in an `Arc` rather than borrowed so a caller can keep one driver
+/// alive across the rounds of a turn and replace the gateway between them (a session
+/// refresh rebuilds the client with a fresh token), while a stopped round still leaves its
+/// last identification and acceptance behind (D-017).
+pub struct GatewayDriver {
+    pub gateway: Arc<ModelGateway>,
     pub model: String,
     pub max_tokens: u32,
     /// What the current or last round identified. It survives a failed round so the app can
@@ -219,20 +225,20 @@ pub struct GatewayDriver<'g> {
     accepted: bool,
 }
 
-impl<'g> GatewayDriver<'g> {
-    pub fn new(gateway: &'g ModelGateway, model: String, max_tokens: u32) -> Self {
+impl GatewayDriver {
+    pub fn new(gateway: Arc<ModelGateway>, model: String, max_tokens: u32) -> Self {
         GatewayDriver { gateway, model, max_tokens, identification: (None, None), accepted: false }
     }
 }
 
-impl RoundDriver for GatewayDriver<'_> {
+impl RoundDriver for GatewayDriver {
     fn round<'a>(
         &'a mut self,
         req: RoundRequest<'a>,
         round: u32,
         on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
     ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>> {
-        let gateway = self.gateway;
+        let gateway = Arc::clone(&self.gateway);
         let model = self.model.clone();
         let max_tokens = self.max_tokens;
         Box::pin(async move {

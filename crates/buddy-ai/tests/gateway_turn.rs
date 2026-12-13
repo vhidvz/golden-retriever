@@ -43,7 +43,7 @@ async fn a_round_outcome_carries_the_generation_id_and_served_model() {
     .await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
+    let mut driver = GatewayDriver::new(Arc::new(gateway), "vendor/asked".into(), 64);
     let messages = [user("hi")];
     let on_event = |_event: ModelEvent| {};
 
@@ -68,7 +68,7 @@ async fn a_failed_round_keeps_the_identification_it_saw() {
     let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks).header("X-Generation-Id", "gen-header").truncated()]).await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
+    let mut driver = GatewayDriver::new(Arc::new(gateway), "vendor/asked".into(), 64);
     let messages = [user("hi")];
     let on_event = |_event: ModelEvent| {};
 
@@ -91,7 +91,7 @@ async fn a_new_round_starts_unidentified() {
     let stub = Stub::start(vec![Reply::stream("text/event-stream", &chunks), Reply::json(500, r#"{"error":{"code":500,"message":"boom"}}"#)]).await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver::new(&gateway, "vendor/asked".into(), 64);
+    let mut driver = GatewayDriver::new(Arc::new(gateway), "vendor/asked".into(), 64);
     let messages = [user("hi")];
     let on_event = |_event: ModelEvent| {};
 
@@ -124,7 +124,7 @@ async fn a_remote_turn_sends_tools_the_assistant_message_and_the_tool_result() {
     let stub = Stub::start(vec![Reply::stream("text/event-stream", &first), Reply::stream("text/event-stream", &second)]).await;
     let config = ModelGatewayConfig::new(&format!("{}/api/v1", stub.base), "v1", Some("test-token".into())).unwrap();
     let gateway = ModelGateway::new(config).unwrap();
-    let mut driver = GatewayDriver::new(&gateway, "vendor/model".into(), 256);
+    let mut driver = GatewayDriver::new(Arc::new(gateway), "vendor/model".into(), 256);
     let registry = ToolRegistry::new(vec![Arc::new(StateTool) as Arc<dyn ToolHandler>]);
 
     let events = Arc::new(Mutex::new(Vec::new()));
