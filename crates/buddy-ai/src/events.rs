@@ -52,6 +52,11 @@ pub enum FailureCode {
     /// The identity service could not be reached to refresh the session (SC-62). The session
     /// is kept; the interface says "can't reach sign-in" and a later attempt may succeed.
     SignInUnreachable,
+    /// The session cannot be renewed because the settings have no sign-in connection. The
+    /// identity-invalid and not-configured sentences already exist for these codes.
+    IdentityNotConfigured,
+    /// The session cannot be renewed because the sign-in connection's settings are invalid.
+    IdentityInvalid,
     TimePassRequired,
     /// The pass's usage allowance is used up until it resets (D-016).
     AllowanceExhausted,
@@ -132,5 +137,9 @@ mod tests {
         assert_eq!(serde_json::to_value(FailureCode::SignInUnreachable).unwrap(), "sign_in_unreachable");
         assert_eq!(serde_json::to_value(FailureCode::Unauthorized).unwrap(), "unauthorized");
         assert_eq!(serde_json::to_value(FailureCode::NotSignedIn).unwrap(), "not_signed_in");
+        // A sign-in connection that cannot be renewed because it is missing or broken reads
+        // with the words the interface already has for those settings states.
+        assert_eq!(serde_json::to_value(FailureCode::IdentityNotConfigured).unwrap(), "identity_not_configured");
+        assert_eq!(serde_json::to_value(FailureCode::IdentityInvalid).unwrap(), "identity_invalid");
     }
 }
