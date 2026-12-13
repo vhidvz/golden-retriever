@@ -9,6 +9,8 @@
     "allow-life-rename",
     "allow-setup-info",
     "allow-set-language",
+    "allow-sign-in",
+    "allow-sign-out",
     "allow-ai-overview",
     "allow-ai-refresh",
     "allow-ai-chat",

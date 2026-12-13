@@ -9,6 +9,7 @@ mod account;
 mod assets;
 mod chat;
 mod error;
+mod identity;
 mod life;
 mod log;
 mod models;
@@ -22,8 +23,11 @@ mod tools;
 mod tray;
 
 use buddy_account::AccountSession;
+use buddy_ai::SignInState;
+use buddy_identity::RefreshStore;
 use buddy_usage::UsageStore;
 use error::CmdError;
+use identity::Identity;
 use life::{Life, LifeStatus};
 use log::{info, warning};
 use paths::Paths;
@@ -37,8 +41,11 @@ use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 pub struct AppState {
     pub paths: Paths,
     pub life: Arc<Life>,
-    /// Fixed for the run until sign-in exists (requirements OQ-1).
-    pub session: Option<AccountSession>,
+    /// The signed-in account, if any. The access token lives only in memory and reaches the
+    /// gateways as a header; the refresh token's home is the credential store (D-015).
+    pub session: RwLock<Option<AccountSession>>,
+    /// Sign-in, refresh and sign-out, and the state SC-62 reads.
+    pub identity: Identity,
     connections: RwLock<Arc<Connections>>,
     pub ai: models::Ai,
     pub account: account::Account,
@@ -59,6 +66,21 @@ impl AppState {
     /// client and the system clock; a test can point the local runtime at a stub and move the
     /// clock by hand, without a process-wide environment variable.
     pub(crate) fn with_ai(paths: Paths, session: Option<AccountSession>, ai: models::Ai, clock: Arc<dyn Clock>) -> anyhow::Result<AppState> {
+        Self::with_identity(paths, session, ai, clock, Arc::new(buddy_identity::KeyringStore))
+    }
+
+    /// The same with an explicit refresh-token store. The app passes [`buddy_identity::KeyringStore`];
+    /// the scenario suite passes an in-memory store so no test opens the machine's real one.
+    /// An explicit session is the developer override, as `BUDDY_ACCOUNT_*` is: sign-in cannot
+    /// replace it.
+    pub(crate) fn with_identity(
+        paths: Paths,
+        session: Option<AccountSession>,
+        ai: models::Ai,
+        clock: Arc<dyn Clock>,
+        store: Arc<dyn RefreshStore>,
+    ) -> anyhow::Result<AppState> {
+        let developer = session.is_some();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
         let account = account::Account::open(paths.purchases());
@@ -70,7 +92,17 @@ impl AppState {
                 None
             }
         };
-        Ok(AppState { paths, life, session, connections: RwLock::new(Arc::new(connections)), ai, account, usage, clock })
+        Ok(AppState {
+            paths,
+            life,
+            session: RwLock::new(session),
+            identity: Identity::new(store, developer),
+            connections: RwLock::new(Arc::new(connections)),
+            ai,
+            account,
+            usage,
+            clock,
+        })
     }
 
     /// Seconds on a clock that never jumps, for anything measured against the server's time.
@@ -83,13 +115,36 @@ impl AppState {
         self.clock.now_unix()
     }
 
+    /// The signed-in account, if one is held. Cloned out of the lock so no guard is held
+    /// across an await point.
+    pub fn session(&self) -> Option<AccountSession> {
+        self.session.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn signed_in(&self) -> bool {
+        self.session.read().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// How the paid routes see the account: signed out, signed in, or signed in but with an
+    /// identity service that could not be reached for the last refresh (SC-62).
+    pub fn sign_in_state(&self) -> SignInState {
+        if !self.signed_in() {
+            SignInState::SignedOut
+        } else if self.identity.sign_in_unreachable() {
+            SignInState::Unreachable
+        } else {
+            SignInState::SignedIn
+        }
+    }
+
     pub fn connections(&self) -> Arc<Connections> {
         Arc::clone(&self.connections.read().unwrap_or_else(|p| p.into_inner()))
     }
 
     /// Reads the settings file again, so an edit takes effect on the next refresh.
     pub fn reload_connections(&self) {
-        let fresh = Arc::new(Connections::load(&self.paths.settings_file(), self.session.as_ref()));
+        let session = self.session();
+        let fresh = Arc::new(Connections::load(&self.paths.settings_file(), session.as_ref()));
         *self.connections.write().unwrap_or_else(|p| p.into_inner()) = fresh;
     }
 
@@ -143,6 +198,7 @@ struct SetupInfo {
     settings_file_exists: bool,
     model_gateway: Setup,
     payment_gateway: Setup,
+    identity: Setup,
     language: String,
 }
 
@@ -154,8 +210,28 @@ fn setup_info(state: State<'_, Arc<AppState>>) -> SetupInfo {
         settings_file_exists: c.file_exists,
         model_gateway: c.models.clone(),
         payment_gateway: c.payments.clone(),
+        identity: c.identity.clone(),
         language: state.life.language().filter(|l| l == "fa" || l == "en").unwrap_or_else(|| "en".into()),
     }
+}
+
+/// Signs in through the system browser and answers the account as it now stands. A refused,
+/// interrupted or unreachable attempt leaves the session as it was; the interface words the
+/// code.
+#[tauri::command]
+async fn sign_in(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<account::AccountOverview, CmdError> {
+    let opener = ports::AppOpener::new(app);
+    state.identity.sign_in(&state, &opener, identity::SIGN_IN_TIMEOUT, 0).await.map_err(|error| CmdError::new(error.code()))?;
+    state.account.refresh_entitlements(&state).await;
+    Ok(state.account.overview(&state).await)
+}
+
+/// Signs out: the refresh token is revoked on the server when it can be reached, and deleted
+/// locally either way. Never touches a developer session.
+#[tauri::command]
+async fn sign_out(state: State<'_, Arc<AppState>>) -> Result<account::AccountOverview, CmdError> {
+    state.identity.sign_out(&state).await;
+    Ok(state.account.overview(&state).await)
 }
 
 #[tauri::command]
@@ -182,6 +258,14 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // settled ones past their keep.
     state.startup_maintenance(state.now_unix());
     state.life.spawn(handle.clone());
+    // D-015: a stored refresh token resumes the session on launch. A developer session skips
+    // the store entirely; a failed resume leaves the person signed out with the reason shown.
+    let resume_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        if resume_state.identity.resume(&resume_state).await {
+            info!("session resumed");
+        }
+    });
     // Once a minute, settle the cost of finished answers from the gateway's own record
     // (D-017). A failed tick is logged by the reconciler and never stops the loop; `Delay`
     // keeps a slow tick from being followed by a burst of catch-up ticks.
@@ -229,6 +313,8 @@ pub fn run() {
             life_rename,
             setup_info,
             set_language,
+            sign_in,
+            sign_out,
             assets::dog_assets_base,
             models::ai_overview,
             models::ai_refresh,
@@ -268,6 +354,8 @@ pub mod testing {
 
     pub use crate::AppState;
     pub use crate::chat::{ChatTurn, run_turn};
+    pub use crate::identity::{RefreshOutcome, SignInError};
+    pub use crate::log::current_path as log_path;
     pub use crate::log::init as init_log;
     pub use crate::models::{Ai, RemoteModel};
     pub use crate::paths::Paths;
@@ -277,7 +365,8 @@ pub mod testing {
     // The functions above take these types; re-exporting them keeps a scenario free of extra
     // crates of its own.
     pub use buddy_account::{AccountSession, CreditState, MicroUsd, PassAllowance, SecretToken, TimePassState};
-    pub use buddy_ai::{FailureCode, ModelEvent, Route};
+    pub use buddy_ai::{FailureCode, ModelEvent, Route, SignInState};
+    pub use buddy_identity::RefreshStore;
     pub use buddy_usage::{CheckResult, NewRecord, Observed, RequestState, Settlement, UsageRecord, UsageRoute};
     pub use gateway_models::ChatMessage;
     pub use gateway_payments::Purchase;
@@ -316,5 +405,29 @@ pub mod testing {
     /// runtime chosen by the test.
     pub fn state_with(paths: Paths, session: Option<AccountSession>, ai: Ai, clock: Arc<dyn Clock>) -> anyhow::Result<AppState> {
         AppState::with_ai(paths, session, ai, clock)
+    }
+
+    /// The state with an explicit refresh-token store: the scenario suite keeps it in memory
+    /// so no test touches the machine's credential store (D-015).
+    pub fn state_with_store(
+        paths: Paths,
+        session: Option<AccountSession>,
+        ai: Ai,
+        clock: Arc<dyn Clock>,
+        store: Arc<dyn RefreshStore>,
+    ) -> anyhow::Result<AppState> {
+        AppState::with_identity(paths, session, ai, clock, store)
+    }
+
+    /// The app's real sign-in flow, with the browser substituted by the opener the scenario
+    /// gives and a short timeout where the scenario needs one. `port` 0 is ephemeral.
+    pub async fn sign_in(state: &AppState, opener: &dyn Opener, timeout: std::time::Duration, port: u16) -> Result<(), SignInError> {
+        state.identity.sign_in(state, opener, timeout, port).await
+    }
+
+    /// Resumes the session from the store, as launch does. `true` when a session was signed
+    /// in from it.
+    pub async fn resume_session(state: &AppState) -> bool {
+        state.identity.resume(state).await
     }
 }

@@ -11,12 +11,13 @@
 use crate::AppState;
 use crate::account::AttemptView;
 use crate::error::CmdError;
+use crate::identity::RefreshOutcome;
 use crate::log::{info, warning};
 use crate::ports::Opener;
 use buddy_account::{CLOUD_PASS_PLANS, PlanKey};
 use gateway_payments::{
-    AttemptState, CheckoutLine, Offer, PaymentError, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY, offer_for_plan,
-    safe_checkout_url, top_up_product,
+    AttemptState, CheckoutLine, Offer, PaymentError, PaymentErrorKind, PaymentGateway, PlanPricing, Purchase, PurchaseAttempt, TOP_UP_LOOKUP_KEY,
+    offer_for_plan, safe_checkout_url, top_up_product,
 };
 use std::sync::Arc;
 
@@ -25,10 +26,29 @@ const CREATE_TRIES: usize = 3;
 
 /// Starts a purchase, or resumes the open attempt the same account already has for it.
 ///
-/// Two Buy presses must yield one checkout (SC-17): an open attempt for the same purchase is
-/// read first, and only a reading that closes it (`Confirmed`, `Expired`, `Failed`) lets a new
-/// attempt start. If the reading itself fails, nothing new is created.
+/// A 401 before the gateway processed anything is retried once after a session refresh
+/// (SC-51); the attempt's fixed key makes that safe. Every other failure is the reading.
 pub async fn start_purchase(state: &AppState, opener: &dyn Opener, purchase: Purchase) -> Result<AttemptView, CmdError> {
+    let presented = state.session();
+    match start_purchase_once(state, opener, purchase.clone()).await {
+        Err(error) if error.retry_auth => {
+            refresh_session(state, presented.as_ref()).await?;
+            let mut result = start_purchase_once(state, opener, purchase).await;
+            // A second 401 is final: the interface reads the plain refusal.
+            if let Err(error) = &mut result {
+                error.retry_auth = false;
+            }
+            result
+        }
+        result => result,
+    }
+}
+
+/// The body of [`start_purchase`]: two Buy presses must yield one checkout (SC-17). An open
+/// attempt for the same purchase is read first, and only a reading that closes it
+/// (`Confirmed`, `Expired`, `Failed`) lets a new attempt start. If the reading itself fails,
+/// nothing new is created.
+async fn start_purchase_once(state: &AppState, opener: &dyn Opener, purchase: Purchase) -> Result<AttemptView, CmdError> {
     let (account_id, gateway) = ready(state)?;
     let mut attempts = state.account.lock_attempts().await;
     // The guard is held across the reading and the creation, so a second press waits and then
@@ -78,8 +98,24 @@ pub async fn start_purchase(state: &AppState, opener: &dyn Opener, purchase: Pur
     Ok((&attempt).into())
 }
 
-/// Checks an attempt with the payment gateway and records what it says.
+/// Checks an attempt with the payment gateway and records what it says. As
+/// [`start_purchase`], a 401 is retried once after a session refresh.
 pub async fn advance_purchase(state: &AppState, opener: &dyn Opener, attempt_id: &str, reopen: bool) -> Result<AttemptView, CmdError> {
+    let presented = state.session();
+    match advance_purchase_once(state, opener, attempt_id, reopen).await {
+        Err(error) if error.retry_auth => {
+            refresh_session(state, presented.as_ref()).await?;
+            let mut result = advance_purchase_once(state, opener, attempt_id, reopen).await;
+            if let Err(error) = &mut result {
+                error.retry_auth = false;
+            }
+            result
+        }
+        result => result,
+    }
+}
+
+async fn advance_purchase_once(state: &AppState, opener: &dyn Opener, attempt_id: &str, reopen: bool) -> Result<AttemptView, CmdError> {
     let (account_id, gateway) = ready(state)?;
     let mut attempts = state.account.lock_attempts().await;
     let index = attempts.iter().position(|a| a.id == attempt_id && a.account_id == account_id).ok_or(CmdError::new("unknown_attempt"))?;
@@ -101,9 +137,21 @@ pub async fn advance_purchase(state: &AppState, opener: &dyn Opener, attempt_id:
 
 /// The session's account and the payment gateway, or the code the interface words.
 pub(crate) fn ready(state: &AppState) -> Result<(String, Arc<PaymentGateway>), CmdError> {
-    let session = state.session.as_ref().ok_or(CmdError::new("not_signed_in"))?;
+    let session = state.session().ok_or(CmdError::new("not_signed_in"))?;
     let gateway = state.connections().payment_gateway.clone().ok_or(CmdError::new("payments_not_configured"))?;
-    Ok((session.account_id.clone(), gateway))
+    Ok((session.account_id, gateway))
+}
+
+/// One refresh after a 401, shared by the two purchase operations. `presented` is the access
+/// token the refused request used, so a request that lost a refresh race reuses the winner's.
+async fn refresh_session(state: &AppState, presented: Option<&buddy_account::AccountSession>) -> Result<(), CmdError> {
+    match state.identity.refresh_after(state, presented.map(|session| &session.token)).await {
+        RefreshOutcome::Refreshed => Ok(()),
+        // SC-62: the session is kept; the interface says sign-in could not be reached.
+        RefreshOutcome::Unreachable => Err(CmdError::new("sign_in_unreachable")),
+        // SC-52: the refresh token was refused; the session ended.
+        RefreshOutcome::SignedOut => Err(CmdError::new("not_signed_in")),
+    }
 }
 
 /// The gateway lookup keys of everything the app sells: every plan's key and the top-up.
@@ -173,6 +221,12 @@ async fn create(gateway: &PaymentGateway, line: &CheckoutLine, attempt: &mut Pur
             Err(e) if e.is_transient() => {
                 info!("checkout creation will be retried: {:?} {}", e.kind, e.detail);
                 last = Some(e);
+            }
+            // A 401 was refused before the gateway processed anything: the attempt keeps its
+            // key and stays resumable for the session refresh's one retry. A 403 is a policy
+            // refusal (a foreign account) and closes the attempt like any other final answer.
+            Err(e) if e.kind == PaymentErrorKind::Unauthorized && e.status == Some(401) => {
+                return Err(failure(&e));
             }
             Err(e) => {
                 let code = failure(&e);

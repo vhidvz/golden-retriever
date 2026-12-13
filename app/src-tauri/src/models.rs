@@ -239,7 +239,7 @@ fn overview(state: &AppState) -> AiOverview {
     let entitlements = state.account.entitlements();
     let cache = state.ai.cache();
     let local = if cache.local_running == Some(true) { LocalState::Running } else { LocalState::NotRunning };
-    let inputs = AccessInputs { local, gateway, signed_in: state.session.is_some(), entitlements: &entitlements, monotonic_now: state.mono() };
+    let inputs = AccessInputs { local, gateway, sign_in: state.sign_in_state(), entitlements: &entitlements, monotonic_now: state.mono() };
     let routes = Routes {
         local: availability(Route::Local, &inputs),
         time_pass: availability(Route::TimePass, &inputs),
@@ -253,7 +253,7 @@ fn overview(state: &AppState) -> AiOverview {
             models: cache.local_models.clone(),
         },
         gateway: GatewayView { setup: connections.models.clone(), state: gateway, models: cache.remote_models.clone() },
-        signed_in: state.session.is_some(),
+        signed_in: state.signed_in(),
         routes,
     }
 }
@@ -269,8 +269,10 @@ pub async fn ai_overview(state: State<'_, Arc<AppState>>) -> Result<AiOverview, 
 #[tauri::command]
 pub async fn ai_refresh(state: State<'_, Arc<AppState>>) -> Result<AiOverview, CmdError> {
     state.reload_connections();
+    // SC-62's retry: Refresh after "can't reach sign-in" asks the identity service again.
+    state.identity.retry_if_unreachable(&state).await;
     refresh(&state).await;
-    if state.session.is_some() {
+    if state.signed_in() {
         state.account.refresh_entitlements(&state).await;
     }
     Ok(overview(&state))

@@ -8,13 +8,14 @@
 //! never consults an account, a gateway or a balance.
 
 use crate::AppState;
+use crate::identity::RefreshOutcome;
 use crate::log::warning;
 use buddy_ai::{
     AccessInputs, Availability, Blocker, FailureCode, GatewayDriver, GatewayState, Limits, LocalDriver, LocalState, ModelEvent, RoundDriver,
     RoundError, RoundOutcome, RoundRequest, Route, ToolRegistry, availability,
 };
 use buddy_usage::{NewRecord, Observed, RequestState, UsageRoute};
-use gateway_models::ChatMessage;
+use gateway_models::{ChatMessage, ErrorKind, ModelGateway};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -40,18 +41,33 @@ pub struct ChatTurn {
 /// row closes as `Stopped`.
 pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEvent) + Send + Sync), cancel: Arc<Notify>) {
     let connections = state.connections();
-    let gateway = connections.model_gateway.clone();
+    let mut gateway = connections.model_gateway.clone();
     if turn.route != Route::Local {
         if gateway.is_none() {
             send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured, required_micro_usd: None });
             return;
+        }
+        // SC-62: the last refresh could not reach the identity service. Pressing Send is the
+        // "retry later": ask the service again before saying the route is blocked.
+        if state.identity.sign_in_unreachable() && state.signed_in() {
+            match state.identity.refresh_after(state, None).await {
+                RefreshOutcome::Refreshed => gateway = state.connections().model_gateway.clone(),
+                RefreshOutcome::Unreachable => {
+                    send(ModelEvent::Failed { code: FailureCode::SignInUnreachable, required_micro_usd: None });
+                    return;
+                }
+                RefreshOutcome::SignedOut => {
+                    send(ModelEvent::Failed { code: FailureCode::NotSignedIn, required_micro_usd: None });
+                    return;
+                }
+            }
         }
         // A remembered "unreachable" is stale by the time someone presses Send: try again.
         let entitlements = state.account.entitlements();
         let inputs = AccessInputs {
             local: LocalState::NotRunning,
             gateway: GatewayState::Configured,
-            signed_in: state.session.is_some(),
+            sign_in: state.sign_in_state(),
             entitlements: &entitlements,
             monotonic_now: state.mono(),
         };
@@ -67,8 +83,8 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
     let inner: Box<dyn RoundDriver + '_> = if turn.route == Route::Local {
         Box::new(LocalDriver::new(&state.ai.local, turn.model.clone()))
     } else {
-        match gateway.as_ref() {
-            Some(gateway) => Box::new(GatewayDriver::new(gateway, turn.model.clone(), MAX_TOKENS)),
+        match gateway {
+            Some(gateway) => Box::new(RemoteDriver::new(state, gateway, turn.model.clone(), MAX_TOKENS)),
             // The check above already refused this; kept so a changed order cannot panic.
             None => {
                 send(ModelEvent::Failed { code: FailureCode::GatewayNotConfigured, required_micro_usd: None });
@@ -105,7 +121,17 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
         }
         Some(Err(error)) => {
             warning!("model turn failed: {error}");
-            let code = error.failure_code();
+            let mut code = error.failure_code();
+            // SC-51/52/62: a 401 outlived the driver's one refresh. Say why the session could
+            // not be renewed: it ended (a refusal), or the identity service could not be
+            // reached and the session is kept.
+            if code == FailureCode::Unauthorized {
+                if !state.signed_in() {
+                    code = FailureCode::NotSignedIn;
+                } else if state.identity.sign_in_unreachable() {
+                    code = FailureCode::SignInUnreachable;
+                }
+            }
             // SC-66: a 404 says the model is gone. Refresh the remote list once for the whole
             // turn, before the interface hears the failure, so the page's re-read of the
             // overview already shows the model removed; a turn with several rounds still
@@ -124,6 +150,74 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
     // finished answer nor send `Cancelled` after `Finished`.
     if answered && turn.route == Route::Metered {
         state.account.refresh_entitlements(state).await;
+    }
+}
+
+/// The remote route's round driver: the model gateway with the session's access token.
+///
+/// SC-51: a request refused with 401 before any stream is retried once after a refresh. The
+/// refused request was refused before processing, so the gateway never meters it, and the
+/// retry is the same logical round: the usage recorder sees one row, not two.
+struct RemoteDriver<'a> {
+    state: &'a AppState,
+    /// One gateway driver kept across the turn's rounds, so a stopped round still leaves its
+    /// identification and acceptance behind (D-017). A refresh replaces its gateway.
+    inner: GatewayDriver,
+}
+
+impl<'a> RemoteDriver<'a> {
+    fn new(state: &'a AppState, gateway: Arc<ModelGateway>, model: String, max_tokens: u32) -> RemoteDriver<'a> {
+        RemoteDriver { state, inner: GatewayDriver::new(gateway, model, max_tokens) }
+    }
+}
+
+impl RoundDriver for RemoteDriver<'_> {
+    fn round<'a>(
+        &'a mut self,
+        req: RoundRequest<'a>,
+        round: u32,
+        on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
+    ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>> {
+        Box::pin(async move {
+            let messages = req.messages;
+            let tools = req.tools;
+            let choice = req.choice;
+            let mut refreshed = false;
+            loop {
+                // The token the request presents; a refresh that loses the race to another
+                // request must not rotate it again (RFC 9700, section 4.14).
+                let presented = self.state.session();
+                let attempt = self.inner.round(RoundRequest { messages, tools, choice: choice.clone() }, round, on_event).await;
+                match attempt {
+                    // A 401 is a refusal before the stream started: no answer was metered.
+                    Err(RoundError::Gateway(error)) if error.kind == ErrorKind::Unauthorized && !refreshed && !self.inner.last_accepted() => {
+                        refreshed = true;
+                        match self.state.identity.refresh_after(self.state, presented.as_ref().map(|session| &session.token)).await {
+                            RefreshOutcome::Refreshed => {
+                                // The refreshed settings rebuilt the client with the new token.
+                                if let Some(gateway) = self.state.connections().model_gateway.clone() {
+                                    self.inner.gateway = gateway;
+                                }
+                            }
+                            // The caller maps these from the identity state; the refusal stays
+                            // the error this round records.
+                            RefreshOutcome::Unreachable | RefreshOutcome::SignedOut => {
+                                return Err(RoundError::Gateway(error));
+                            }
+                        }
+                    }
+                    other => return other,
+                }
+            }
+        })
+    }
+
+    fn last_identification(&self) -> (Option<String>, Option<String>) {
+        self.inner.last_identification()
+    }
+
+    fn last_accepted(&self) -> bool {
+        self.inner.last_accepted()
     }
 }
 
@@ -301,6 +395,7 @@ fn blocked_code(blocker: Blocker) -> FailureCode {
         Blocker::GatewayNotConfigured | Blocker::GatewayInvalid => FailureCode::GatewayNotConfigured,
         Blocker::GatewayUnreachable => FailureCode::GatewayUnreachable,
         Blocker::NotSignedIn => FailureCode::NotSignedIn,
+        Blocker::SignInUnreachable => FailureCode::SignInUnreachable,
         Blocker::TimePassRequired => FailureCode::TimePassRequired,
         Blocker::AllowanceExhausted => FailureCode::AllowanceExhausted,
         Blocker::CreditsRequired => FailureCode::CreditsRequired,

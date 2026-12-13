@@ -20,7 +20,7 @@ mod toolcalls;
 mod wire;
 
 pub use client::{ChatEvent, FinishReason, ModelGateway, StreamOutcome};
-pub use config::{ConfigError, ModelGatewayConfig, SUPPORTED_CONTRACTS};
+pub use config::{ConfigError, ModelGatewayConfig, SUPPORTED_CONTRACTS, validate_base_url};
 pub use error::{ErrorKind, GatewayError};
 pub use wire::{
     AccessClass, ActivityEntry, ActivityKind, ActivityPage, Allowance, ChatMessage, ChatRequest, Credits, FunctionCall, FunctionDefinition,

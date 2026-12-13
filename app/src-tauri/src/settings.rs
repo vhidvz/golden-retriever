@@ -7,7 +7,8 @@
 
 use crate::log::{info, warning};
 use buddy_account::{AccountSession, Cents, SecretToken, TopUpLimits};
-use gateway_models::{ModelGateway, ModelGatewayConfig};
+use buddy_identity::IdentityConfig;
+use gateway_models::{ModelGateway, ModelGatewayConfig, validate_base_url};
 use gateway_payments::{PaymentGateway, PaymentGatewayConfig, PaymentSettings};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -35,6 +36,9 @@ struct File {
     model_gateway: Option<ModelSection>,
     #[serde(default)]
     payment_gateway: Option<PaymentSection>,
+    /// Where the person signs in (T4.2). A public client: no secret is ever configured here.
+    #[serde(default)]
+    identity: Option<IdentitySection>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -45,6 +49,16 @@ struct ModelSection {
     /// Sent as attribution so the gateway can tell this app's traffic apart.
     #[serde(default)]
     app_url: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IdentitySection {
+    /// The issuer root, e.g. `https://accounts.buddy.app/id`. The client appends the
+    /// discovery path; a path here is kept.
+    issuer: String,
+    /// The registered public client id. There is no client secret (D-015).
+    client_id: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -71,6 +85,8 @@ pub struct Connections {
     pub payments: Setup,
     pub payment_gateway: Option<Arc<PaymentGateway>>,
     pub top_up: TopUpLimits,
+    pub identity: Setup,
+    pub identity_config: Option<Arc<IdentityConfig>>,
 }
 
 /// A development session from the environment, until sign-in exists (requirements OQ-1).
@@ -92,6 +108,8 @@ impl Connections {
             payments: Setup::NotConfigured,
             payment_gateway: None,
             top_up: TopUpLimits::default(),
+            identity: Setup::NotConfigured,
+            identity_config: None,
         };
         if !out.file_exists {
             info!("no connection settings at {}", file.display());
@@ -126,6 +144,18 @@ impl Connections {
                 Err(reason) => {
                     warning!("model connection settings invalid: {reason}");
                     out.models = Setup::Invalid { reason };
+                }
+            }
+        }
+        if let Some(section) = parsed.identity {
+            match identity_config(&section) {
+                Ok(cfg) => {
+                    out.identity = Setup::Configured;
+                    out.identity_config = Some(Arc::new(cfg));
+                }
+                Err(reason) => {
+                    warning!("identity connection settings invalid: {reason}");
+                    out.identity = Setup::Invalid { reason: "identity".into() };
                 }
             }
         }
@@ -164,6 +194,18 @@ fn parse(text: &str) -> Result<(File, bool), String> {
     }
     let parsed = serde_json::from_value(value).map_err(|e| e.to_string())?;
     Ok((parsed, old_prices))
+}
+
+/// The sign-in connection: an issuer and a public client id, validated with the gateways'
+/// own address rule (https, or plain http only to this computer; no documentation
+/// placeholders). No secret is accepted here (D-015).
+fn identity_config(s: &IdentitySection) -> Result<IdentityConfig, String> {
+    let issuer = validate_base_url(&s.issuer).map_err(|e| e.to_string())?;
+    let client_id = s.client_id.trim();
+    if client_id.is_empty() {
+        return Err("the client id is empty".into());
+    }
+    Ok(IdentityConfig { issuer, client_id: client_id.to_owned(), language: None })
 }
 
 fn model_gateway(s: &ModelSection, token: Option<String>) -> Result<ModelGateway, String> {
@@ -210,7 +252,51 @@ mod tests {
         assert!(!c.file_exists);
         assert_eq!(c.models, Setup::NotConfigured);
         assert_eq!(c.payments, Setup::NotConfigured);
-        assert!(c.model_gateway.is_none() && c.payment_gateway.is_none());
+        assert_eq!(c.identity, Setup::NotConfigured);
+        assert!(c.model_gateway.is_none() && c.payment_gateway.is_none() && c.identity_config.is_none());
+    }
+
+    // T4.2: the sign-in connection is its own section, validated like the others.
+    #[test]
+    fn a_well_formed_identity_section_is_configured() {
+        let (dir, file) = write(r#"{ "identity": { "issuer": "http://127.0.0.1:9/id", "client_id": "golden-retriever-desktop" } }"#);
+        let c = Connections::load(&file, None);
+        assert_eq!(c.identity, Setup::Configured);
+        let cfg = c.identity_config.as_ref().expect("a sign-in client");
+        assert_eq!(cfg.issuer.as_str(), "http://127.0.0.1:9/id", "the issuer keeps its path");
+        assert_eq!(cfg.client_id, "golden-retriever-desktop");
+        assert_eq!(cfg.language, None, "the settings name no interface language");
+        assert_eq!(c.models, Setup::NotConfigured, "one section does not configure another");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn placeholder_or_cleartext_issuers_are_invalid_not_configured() {
+        for issuer in ["https://example.com/id", "http://id.buddy.app", "not a url", ""] {
+            let (dir, file) = write(&format!(r#"{{ "identity": {{ "issuer": "{issuer}", "client_id": "golden-retriever-desktop" }} }}"#));
+            let c = Connections::load(&file, None);
+            assert!(matches!(c.identity, Setup::Invalid { .. }), "{issuer}: {:?}", c.identity);
+            assert!(c.identity_config.is_none(), "{issuer}: nothing is built from an invalid issuer");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+
+    #[test]
+    fn an_empty_client_id_is_invalid_and_an_identity_secret_is_refused_whole() {
+        let (dir, file) = write(r#"{ "identity": { "issuer": "http://127.0.0.1:9/id", "client_id": "   " } }"#);
+        let c = Connections::load(&file, None);
+        assert!(matches!(c.identity, Setup::Invalid { .. }), "{:?}", c.identity);
+        assert!(c.identity_config.is_none());
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A credential-looking key is not ignored: the whole file is refused, so no section
+        // claims to be set up from a file this build does not fully understand.
+        let (dir, file) = write(r#"{ "identity": { "issuer": "http://127.0.0.1:9/id", "client_id": "x", "client_secret": "y" } }"#);
+        let c = Connections::load(&file, None);
+        assert!(matches!(c.models, Setup::Invalid { .. }), "the file is unreadable: {:?}", c.models);
+        assert_eq!(c.identity, Setup::NotConfigured);
+        assert!(c.identity_config.is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

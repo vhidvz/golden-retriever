@@ -7,18 +7,24 @@ use serde::Serialize;
 #[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 pub struct CmdError {
     pub code: &'static str,
+    /// Internal, never serialized: a paid gateway answered 401, so the session may be
+    /// refreshed once and the same request retried once (SC-51). A 403 shares the
+    /// `unauthorized` kind but is a policy refusal, not an expired token, so it never sets
+    /// this. The interface reads `code` alone.
+    #[serde(skip)]
+    pub retry_auth: bool,
 }
 
 impl CmdError {
     pub fn new(code: &'static str) -> Self {
-        CmdError { code }
+        CmdError { code, retry_auth: false }
     }
 }
 
 impl From<&gateway_payments::PaymentError> for CmdError {
     fn from(e: &gateway_payments::PaymentError) -> Self {
         use gateway_payments::PaymentErrorKind as K;
-        CmdError::new(match e.kind {
+        let code = match e.kind {
             K::NotSignedIn => "not_signed_in",
             K::NotOffered => "not_offered",
             K::Unreachable => "unreachable",
@@ -28,7 +34,8 @@ impl From<&gateway_payments::PaymentError> for CmdError {
             K::RateLimited => "rate_limited",
             K::Unavailable => "unavailable",
             K::IdempotencyConflict | K::NotFound | K::Protocol => "protocol",
-        })
+        };
+        CmdError { code, retry_auth: e.status == Some(401) }
     }
 }
 

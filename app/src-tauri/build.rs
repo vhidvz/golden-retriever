@@ -6,6 +6,8 @@ const COMMANDS: &[&str] = &[
     "life_rename",
     "setup_info",
     "set_language",
+    "sign_in",
+    "sign_out",
     "dog_assets_base",
     "ai_overview",
     "ai_refresh",

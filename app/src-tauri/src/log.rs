@@ -23,6 +23,13 @@ pub fn init(dir: PathBuf) {
     let _ = SINK.set(Mutex::new(Sink { path, file }));
 }
 
+/// The file the log writes to, when it was initialized. A test uses it to search the log for
+/// a secret; it never changes the sink.
+#[cfg(any(test, feature = "scenarios"))]
+pub fn current_path() -> Option<PathBuf> {
+    SINK.get().and_then(|sink| sink.lock().ok().map(|sink| sink.path.clone()))
+}
+
 pub fn write(level: &str, message: &str) {
     let line = format!("{} {level} {message}\n", chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ"));
     if cfg!(debug_assertions) {

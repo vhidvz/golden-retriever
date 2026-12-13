@@ -216,6 +216,13 @@ pub struct AttemptView {
 pub struct AccountOverview {
     signed_in: bool,
     account_id: Option<String>,
+    /// The sign-in connection's setup state, so the page knows whether a Sign-in button can
+    /// work before it is pressed.
+    identity: Setup,
+    /// The session comes from `BUDDY_ACCOUNT_*`; sign-in is disabled and this is labelled.
+    developer_session: bool,
+    /// The last refresh could not reach the identity service; the session is kept (SC-62).
+    sign_in_unreachable: bool,
     payments: Setup,
     plans: Vec<PlanView>,
     top_up: TopUpView,
@@ -372,7 +379,7 @@ impl Account {
         self.activity.lock().unwrap_or_else(|p| p.into_inner()).unknown(state.mono())
     }
 
-    async fn overview(&self, state: &AppState) -> AccountOverview {
+    pub(crate) async fn overview(&self, state: &AppState) -> AccountOverview {
         let connections = state.connections();
         // Re-read on every refresh (T2.1): an offer is what the gateway says now, not a
         // value cached when the app started.
@@ -390,13 +397,16 @@ impl Account {
         let top_up = TopUpView { min_cents: limits.min.0, max_cents: limits.max.0, offered: catalogue.top_up_product(&currency).is_some() };
         let e = self.entitlements();
         let entitlements = EntitlementsView::from_entitlements(&e, state.mono());
-        let account_id = state.session.as_ref().map(|s| s.account_id.clone());
+        let account_id = state.session().map(|s| s.account_id);
         let attempts = self.attempts.lock().await;
         let mut attempts: Vec<AttemptView> = attempts.iter().filter(|a| Some(&a.account_id) == account_id.as_ref()).map(AttemptView::from).collect();
         attempts.sort_by_key(|a| std::cmp::Reverse(a.created_at));
         AccountOverview {
-            signed_in: state.session.is_some(),
+            signed_in: account_id.is_some(),
             account_id,
+            identity: connections.identity.clone(),
+            developer_session: state.identity.developer(),
+            sign_in_unreachable: state.identity.sign_in_unreachable(),
             payments: connections.payments.clone(),
             plans,
             top_up,
@@ -408,7 +418,7 @@ impl Account {
 
 #[tauri::command]
 pub async fn account_overview(state: State<'_, Arc<AppState>>) -> Result<AccountOverview, CmdError> {
-    if state.session.is_some() && state.account.entitlements().server_time == 0 {
+    if state.signed_in() && state.account.entitlements().server_time == 0 {
         state.account.refresh_entitlements(&state).await;
     }
     Ok(state.account.overview(&state).await)
@@ -417,6 +427,9 @@ pub async fn account_overview(state: State<'_, Arc<AppState>>) -> Result<Account
 #[tauri::command]
 pub async fn account_refresh(state: State<'_, Arc<AppState>>) -> Result<AccountOverview, CmdError> {
     state.reload_connections();
+    // SC-62's retry: a refresh pressed after "can't reach sign-in" tries the identity
+    // service again before the entitlement reads.
+    state.identity.retry_if_unreachable(&state).await;
     state.account.refresh_entitlements(&state).await;
     Ok(state.account.overview(&state).await)
 }

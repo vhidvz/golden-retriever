@@ -1600,6 +1600,7 @@ dependencies = [
  "buddy-account",
  "buddy-ai",
  "buddy-core",
+ "buddy-identity",
  "buddy-usage",
  "chrono",
  "gateway-models",
