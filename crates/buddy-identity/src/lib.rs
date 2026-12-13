@@ -23,7 +23,7 @@ pub use buddy_account::SecretToken;
 pub use loopback::SignIn;
 pub use pkce::{Pkce, new_pkce, pkce_from_verifier};
 pub use store::{KeyringStore, RefreshStore};
-pub use tokens::{Tokens, refresh, revoke};
+pub use tokens::{Rotated, Tokens, account_for, refresh, revoke, rotate};
 
 /// Where the identity service is and which public client this app is.
 #[derive(Clone, Debug, PartialEq, Eq)]

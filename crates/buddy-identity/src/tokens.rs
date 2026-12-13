@@ -46,6 +46,19 @@ pub struct Tokens {
     pub account_id: String,
 }
 
+/// A rotated token pair, before the account is read.
+///
+/// The token endpoint rotates the refresh token on every use, so a failure *after* its answer
+/// (the userinfo call) would otherwise lose the new token: presenting the old one again reads
+/// to the service as a replayed chain (RFC 9700, section 4.14). [`rotate`] hands the pair back
+/// first so the caller can keep it; [`account_for`] reads the account separately.
+#[derive(Debug)]
+pub struct Rotated {
+    pub access: SecretToken,
+    pub access_expires_at: i64,
+    pub refresh: SecretToken,
+}
+
 /// The HTTP client every exchange uses. The issuer decides the proxy: loopback traffic is
 /// never sent through one. A redirect is not followed: the identity service has no reason to
 /// redirect these calls, and following one could carry a token somewhere else.
@@ -124,6 +137,37 @@ pub async fn refresh(cfg: &IdentityConfig, refresh: &SecretToken) -> Result<Toke
     refresh_with(&http, &discovery, cfg, refresh).await
 }
 
+/// Rotates the refresh token *without* reading the account. The caller must keep
+/// [`Rotated::refresh`] before anything else can fail: the service has already invalidated the
+/// presented token, and presenting it again reads as theft and revokes the whole chain.
+pub async fn rotate(cfg: &IdentityConfig, refresh: &SecretToken) -> Result<Rotated, IdentityError> {
+    let http = client(cfg)?;
+    let discovery = discover(cfg, &http).await?;
+    let response = post_form(
+        &http,
+        &discovery.token_endpoint,
+        &[("grant_type", "refresh_token"), ("refresh_token", refresh.expose()), ("client_id", cfg.client_id.as_str())],
+    )
+    .await?;
+    let answer = token_answer(response).await?;
+    pair_from(answer)
+}
+
+/// The account a fresh access token acts for: the userinfo endpoint's `sub`.
+pub async fn account_for(cfg: &IdentityConfig, access: &SecretToken) -> Result<String, IdentityError> {
+    let http = client(cfg)?;
+    let discovery = discover(cfg, &http).await?;
+    userinfo(&http, &discovery, access).await
+}
+
+fn pair_from(answer: TokenAnswer) -> Result<Rotated, IdentityError> {
+    let access =
+        SecretToken::new(answer.access_token).ok_or_else(|| IdentityError::Protocol("the token endpoint returned an empty access token".into()))?;
+    let refresh =
+        SecretToken::new(answer.refresh_token).ok_or_else(|| IdentityError::Protocol("the token endpoint returned an empty refresh token".into()))?;
+    Ok(Rotated { access, access_expires_at: now_unix().saturating_add(answer.expires_in.max(0)), refresh })
+}
+
 pub(crate) async fn refresh_with(
     http: &reqwest::Client,
     discovery: &Discovery,
@@ -152,12 +196,9 @@ pub async fn revoke(cfg: &IdentityConfig, refresh: &SecretToken) -> Result<(), I
 }
 
 async fn tokens_from(http: &reqwest::Client, discovery: &Discovery, answer: TokenAnswer) -> Result<Tokens, IdentityError> {
-    let access =
-        SecretToken::new(answer.access_token).ok_or_else(|| IdentityError::Protocol("the token endpoint returned an empty access token".into()))?;
-    let refresh =
-        SecretToken::new(answer.refresh_token).ok_or_else(|| IdentityError::Protocol("the token endpoint returned an empty refresh token".into()))?;
+    let Rotated { access, access_expires_at, refresh } = pair_from(answer)?;
     let account_id = userinfo(http, discovery, &access).await?;
-    Ok(Tokens { access, access_expires_at: now_unix().saturating_add(answer.expires_in.max(0)), refresh, account_id })
+    Ok(Tokens { access, access_expires_at, refresh, account_id })
 }
 
 async fn userinfo(http: &reqwest::Client, discovery: &Discovery, access: &SecretToken) -> Result<String, IdentityError> {
@@ -290,6 +331,52 @@ mod tests {
         let body = requests[0].body_text();
         assert!(body.contains("token=refresh-1"), "the token is revoked: {body}");
         assert!(body.contains("token_type_hint=refresh_token"), "the hint names a refresh token: {body}");
+    }
+
+    // The token endpoint rotates the presented token before the account is read. A userinfo
+    // failure after that must not lose the rotated token: the caller keeps it from `rotate`
+    // and presents it next time, never the used one (RFC 9700, section 4.14).
+    #[tokio::test]
+    async fn a_rotation_is_kept_before_the_account_is_read() {
+        let service = Stub::start(vec![
+            Reply::json(
+                200,
+                r#"{"access_token":"access-2","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-2","scope":"openid offline_access"}"#,
+            ),
+            Reply::json(503, ""),
+        ])
+        .await;
+        let discovery =
+            Stub::start(vec![Reply::json(200, &discovery_document(&service.base)), Reply::json(200, &discovery_document(&service.base))]).await;
+        let cfg = config(&format!("{}/id", discovery.base));
+        let before = now_unix();
+
+        let rotated = rotate(&cfg, &SecretToken::new("refresh-1").expect("a token")).await.expect("the pair rotates");
+
+        assert_eq!(rotated.refresh.expose(), "refresh-2", "the rotation is handed back before the account is read");
+        assert_eq!(rotated.access.expose(), "access-2");
+        assert!(rotated.access_expires_at >= before + 3600);
+        let requests = service.requests();
+        assert_eq!(requests.len(), 1, "a rotation reads no account");
+        assert_eq!((requests[0].method.as_str(), requests[0].path.as_str()), ("POST", "/id/token"));
+
+        let error = account_for(&cfg, &rotated.access).await.err();
+        assert_eq!(error, Some(IdentityError::Unreachable), "the account read can fail after the rotation is safe");
+    }
+
+    #[tokio::test]
+    async fn account_for_reads_the_userinfo_subject() {
+        let service = Stub::start(vec![Reply::json(200, r#"{"sub":"account-2"}"#)]).await;
+        let discovery = Stub::start(vec![Reply::json(200, &discovery_document(&service.base))]).await;
+        let cfg = config(&format!("{}/id", discovery.base));
+
+        let subject = account_for(&cfg, &SecretToken::new("access-2").expect("a token")).await.expect("read the account");
+
+        assert_eq!(subject, "account-2");
+        let requests = service.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].path, "/id/userinfo");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer access-2"));
     }
 
     #[tokio::test]
