@@ -291,6 +291,8 @@ export const api = {
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),
   /** Opens the system browser for sign-in; answers when the callback has been handled. */
   signIn: () => invoke<AccountOverview>("sign_in"),
+  /** Ends a waiting sign-in attempt; its listener closes and `sign_in` answers interrupted. */
+  cancelSignIn: () => invoke<void>("sign_in_cancel"),
   signOut: () => invoke<AccountOverview>("sign_out"),
   accountActivity: (cursor: string | null = null) => invoke<ActivityView>("account_activity", { cursor }),
   buyPlan: (plan: string) => invoke<Attempt>("purchase_plan", { plan }),

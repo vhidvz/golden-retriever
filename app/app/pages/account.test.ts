@@ -11,6 +11,7 @@ const apiMock = vi.hoisted(() => ({
   accountRefresh: vi.fn(),
   accountActivity: vi.fn(),
   signIn: vi.fn(),
+  cancelSignIn: vi.fn(),
   signOut: vi.fn(),
   buyPlan: vi.fn(),
   topUp: vi.fn(),
@@ -26,6 +27,7 @@ vi.mock("~/lib/api", () => ({
     accountRefresh: apiMock.accountRefresh,
     accountActivity: apiMock.accountActivity,
     signIn: apiMock.signIn,
+    cancelSignIn: apiMock.cancelSignIn,
     signOut: apiMock.signOut,
     buyPlan: apiMock.buyPlan,
     topUp: apiMock.topUp,
@@ -34,7 +36,8 @@ vi.mock("~/lib/api", () => ({
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
-  errorCode: () => "internal",
+  // A command error crosses as `{ code }`, as the real bridge does.
+  errorCode: (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "internal"),
 }));
 
 /** Every command answers with a fresh snapshot, as a real IPC response would. */
@@ -412,6 +415,40 @@ describe("Account", () => {
 
     expect(wrapper.text()).toContain("You are not signed in.");
     expect(wrapper.text()).toContain("Can't reach sign-in. Your session is kept; try again in a moment.");
+    wrapper.unmount();
+  });
+
+  // Finding 3: a closed browser no longer pins the page for the shipping bound; Cancel ends
+  // the waiting attempt and the page offers Sign in again with the interruption message.
+  it("cancels a waiting sign-in from the account page", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_OUT));
+    apiMock.accountRefresh.mockImplementation(respond(SIGNED_OUT));
+    let rejectSignIn!: (reason: unknown) => void;
+    apiMock.signIn.mockImplementation(
+      () =>
+        new Promise((_resolve, reject) => {
+          rejectSignIn = reject;
+        }),
+    );
+    apiMock.cancelSignIn.mockResolvedValue(undefined);
+
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    await wrapper.findAll("button").find((b) => b.text() === "Sign in")!.trigger("click");
+    await flushPromises();
+
+    const cancel = wrapper.findAll("button").find((b) => b.text() === "Cancel sign-in");
+    expect(cancel).toBeDefined();
+    await cancel!.trigger("click");
+    expect(apiMock.cancelSignIn).toHaveBeenCalledTimes(1);
+
+    // The shell's waiting command then answers with the interruption.
+    rejectSignIn({ code: "sign_in_interrupted" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("The sign-in did not complete. Try again.");
+    expect(wrapper.findAll("button").some((b) => b.text() === "Sign in")).toBe(true);
+    expect(wrapper.findAll("button").some((b) => b.text() === "Cancel sign-in")).toBe(false);
     wrapper.unmount();
   });
 

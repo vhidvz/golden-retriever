@@ -10,6 +10,7 @@
     "allow-setup-info",
     "allow-set-language",
     "allow-sign-in",
+    "allow-sign-in-cancel",
     "allow-sign-out",
     "allow-ai-overview",
     "allow-ai-refresh",

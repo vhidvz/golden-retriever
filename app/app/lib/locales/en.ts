@@ -119,6 +119,7 @@ export const en = {
     notSignedIn: "You are not signed in.",
     signedInAs: "Account {id}",
     signIn: "Sign in",
+    cancelSignIn: "Cancel sign-in",
     signOut: "Sign out",
     // D-015: the refresh token lives in the OS credential store; without one, each launch.
     sessionNote:

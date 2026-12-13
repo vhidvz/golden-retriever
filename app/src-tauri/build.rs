@@ -7,6 +7,7 @@ const COMMANDS: &[&str] = &[
     "setup_info",
     "set_language",
     "sign_in",
+    "sign_in_cancel",
     "sign_out",
     "dog_assets_base",
     "ai_overview",

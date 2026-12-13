@@ -18,6 +18,8 @@ const view = ref<AccountOverview | null>(null);
 const amount = ref("");
 const error = ref<string | null>(null);
 const busy = ref(false);
+// A sign-in waits for the person in the system browser; this shows its Cancel while it does.
+const signingIn = ref(false);
 
 // The activity list (T2.3). Its pages arrive from the server; a failed read is "unknown",
 // never "empty", and a failed "load more" keeps the rows already shown.
@@ -278,7 +280,7 @@ function adoptSession(value: AccountOverview): void {
  * purchase poll or an overview read started under the old session must not land afterwards,
  * so polling stops and the read ticket advances before the call.
  */
-function runSession(run: () => Promise<AccountOverview>): void {
+function runSession(run: () => Promise<AccountOverview>, isSignIn = false): void {
   busy.value = true;
   error.value = null;
   stopPolling();
@@ -292,11 +294,18 @@ function runSession(run: () => Promise<AccountOverview>): void {
     })
     .finally(() => {
       busy.value = false;
+      if (isSignIn) signingIn.value = false;
     });
 }
 
 function signIn(): void {
-  runSession(() => api.signIn());
+  signingIn.value = true;
+  runSession(() => api.signIn(), true);
+}
+
+/** Stops waiting for the browser; the shell closes the listener and the attempt interrupts. */
+function cancelSignIn(): void {
+  api.cancelSignIn().catch(() => {});
 }
 
 function signOut(): void {
@@ -319,6 +328,7 @@ function signOut(): void {
         <p v-if="view.identity.state === 'not_configured'" class="muted">{{ t.account.identityNotSetUp }}</p>
         <p v-else-if="view.identity.state === 'invalid'" class="warn">{{ t.account.identityInvalid }}</p>
         <button v-else-if="!view.developer_session" :disabled="busy" @click="signIn">{{ t.account.signIn }}</button>
+        <button v-if="signingIn" @click="cancelSignIn">{{ t.account.cancelSignIn }}</button>
       </template>
       <!-- SC-62: shown signed in or with a stored session that launch could not resume. -->
       <p v-if="view.sign_in_unreachable" class="warn">{{ t.account.signInUnreachable }}</p>

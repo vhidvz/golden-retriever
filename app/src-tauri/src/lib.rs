@@ -228,8 +228,16 @@ async fn sign_in(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<acco
     Ok(state.account.overview(&state).await)
 }
 
-/// Signs out: the refresh token is revoked on the server when it can be reached, and deleted
-/// locally either way. Never touches a developer session.
+/// Ends a waiting sign-in attempt: its loopback listener closes and the attempt reads as
+/// interrupted. The account page's Cancel button uses it, so a closed browser need not wait
+/// for the attempt's bound.
+#[tauri::command]
+fn sign_in_cancel(state: State<'_, Arc<AppState>>) {
+    state.identity.cancel_sign_in();
+}
+
+/// Signs out: the local session ends first, then the refresh token is revoked on the server
+/// when it can be reached. Never touches a developer session.
 #[tauri::command]
 async fn sign_out(state: State<'_, Arc<AppState>>) -> Result<account::AccountOverview, CmdError> {
     state.identity.sign_out(&state).await;
@@ -316,6 +324,7 @@ pub fn run() {
             setup_info,
             set_language,
             sign_in,
+            sign_in_cancel,
             sign_out,
             assets::dog_assets_base,
             models::ai_overview,

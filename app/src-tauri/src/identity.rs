@@ -21,8 +21,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// How long the person has to finish signing in in the browser before the loopback listener
-/// gives up: long enough to read the service's page and approve, and never open-ended.
-pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+/// gives up: long enough to read the service's page and approve, short enough that a closed
+/// browser does not leave the page waiting. The page also offers Cancel, which ends the
+/// attempt at once.
+pub const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Why signing in did not finish, as a code the interface words in each language.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +109,8 @@ pub struct Identity {
     /// whole chain (RFC 9700, section 4.14); and a refresh or resume that began earlier must
     /// never write the session back after a sign-out, or replace the account a sign-in chose.
     refreshing: tokio::sync::Mutex<()>,
+    /// The sign-in attempt waiting for its callback, so Cancel can end it at once.
+    cancel: Mutex<Option<Arc<tokio::sync::Notify>>>,
     /// The last refresh could not reach the identity service; the session is kept.
     unreachable: AtomicBool,
     /// The session came from `BUDDY_ACCOUNT_*`.
@@ -119,6 +123,7 @@ impl Identity {
             store,
             refresh: Mutex::new(None),
             refreshing: tokio::sync::Mutex::new(()),
+            cancel: Mutex::new(None),
             unreachable: AtomicBool::new(false),
             developer,
         }
@@ -208,20 +213,49 @@ impl Identity {
     /// Signs the person in through the system browser: begins the attempt, opens it, and
     /// waits for the one loopback callback. `port` 0 asks for an ephemeral one; a test uses a
     /// held port for the unavailable case, and `timeout` bounds the whole attempt.
+    ///
+    /// A second attempt retires the first (its listener closes rather than waiting beside the
+    /// new one), and [`Identity::cancel_sign_in`] ends a waiting attempt at once.
     pub async fn sign_in(&self, state: &AppState, opener: &dyn Opener, timeout: Duration, port: u16) -> Result<(), SignInError> {
         if self.developer {
             return Err(SignInError::Disabled);
         }
         let config = Identity::config(state)?;
-        let (attempt, authorize) = SignIn::begin_at(&config, port).await.map_err(SignInError::from)?;
-        if let Err(error) = opener.open_url(&authorize) {
-            warning!("could not open the sign-in page: {error}");
-            return Err(SignInError::OpenFailed);
+        self.cancel_sign_in();
+        let cancel = Arc::new(tokio::sync::Notify::new());
+        *self.cancel.lock().unwrap_or_else(|poison| poison.into_inner()) = Some(Arc::clone(&cancel));
+        let outcome = async {
+            let (attempt, authorize) = SignIn::begin_at(&config, port).await.map_err(SignInError::from)?;
+            if let Err(error) = opener.open_url(&authorize) {
+                warning!("could not open the sign-in page: {error}");
+                return Err(SignInError::OpenFailed);
+            }
+            // Dropping the attempt on a cancel closes the loopback listener.
+            tokio::select! {
+                result = attempt.finish(timeout) => result.map_err(SignInError::from),
+                () = cancel.notified() => Err(SignInError::Interrupted),
+            }
         }
-        let tokens = attempt.finish(timeout).await.map_err(SignInError::from)?;
+        .await;
+        // Clear only our own handle: a later attempt may already have replaced it.
+        {
+            let mut slot = self.cancel.lock().unwrap_or_else(|poison| poison.into_inner());
+            if slot.as_ref().is_some_and(|current| Arc::ptr_eq(current, &cancel)) {
+                *slot = None;
+            }
+        }
+        let tokens = outcome?;
         self.adopt_locked(state, tokens).await;
         info!("signed in");
         Ok(())
+    }
+
+    /// Ends a waiting sign-in attempt: its listener closes and its caller reads an
+    /// interruption. The page's Cancel button uses this; a later attempt needs no notification.
+    pub fn cancel_sign_in(&self) {
+        if let Some(cancel) = self.cancel.lock().unwrap_or_else(|poison| poison.into_inner()).as_ref() {
+            cancel.notify_one();
+        }
     }
 
     /// Adopts a completed sign-in under the session lock: a refresh or launch resume that
@@ -725,6 +759,40 @@ mod tests {
 
         assert!(store.load().is_none());
         assert!(!state.signed_in());
+    }
+
+    // Finding 3: a closed browser no longer pins the page for the whole shipping bound, and
+    // Cancel ends the attempt at once and closes the listener.
+    #[tokio::test]
+    async fn a_cancelled_sign_in_ends_at_once_and_closes_the_listener() {
+        assert!(SIGN_IN_TIMEOUT <= Duration::from_secs(120), "the shipping bound must not leave the page waiting for minutes");
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let service = Stub::start(vec![]).await;
+        settings_for(&paths, &service).await;
+        let store = Arc::new(MemoryStore::default());
+        let state = state(paths, Arc::clone(&store));
+        let opener = TestOpener::new();
+
+        let started = std::time::Instant::now();
+        let sign_in = state.identity.sign_in(&state, &opener, SIGN_IN_TIMEOUT, 0);
+        let cancel = async {
+            wait_until(|| !opener.opened().is_empty()).await;
+            state.identity.cancel_sign_in();
+        };
+        let (result, ()) = tokio::join!(sign_in, cancel);
+
+        assert_eq!(result.err(), Some(SignInError::Interrupted));
+        assert!(started.elapsed() < Duration::from_secs(5), "Cancel ends the attempt at once, not at the shipping bound");
+        assert!(!state.signed_in());
+        assert!(store.load().is_none());
+        let authorize = opener.opened().remove(0);
+        let redirect = Url::parse(&authorize.query_pairs().find(|(key, _)| key == "redirect_uri").expect("the authorize URL names its redirect").1)
+            .expect("the redirect is a url");
+        assert!(
+            tokio::net::TcpStream::connect((redirect.host_str().expect("a host"), redirect.port().expect("a port"))).await.is_err(),
+            "the listener is closed when the attempt is cancelled"
+        );
     }
 
     // The launch resume and a fresh sign-in are serialized: the resume installs its account
