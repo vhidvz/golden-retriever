@@ -683,6 +683,12 @@ pub async fn staging_session(target: &StagingTarget) -> AccountSession {
     AccountSession { account_id, token: target.token.clone() }
 }
 
+/// The bound on one staging request. A server that accepts a connection and then never answers
+/// fails the suite in bounded time instead of hanging it. Ten seconds leaves room for a
+/// deployed staging server's ledger report; the suite's own held answers last two seconds and
+/// are driven through the app, not this client.
+pub const STAGING_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// An HTTP client for the staging server: loopback bypasses the system proxy, as the sim's
 /// own clients do; a deployed server may use it.
 fn staging_client(base_url: &Url) -> reqwest::Client {
@@ -690,9 +696,38 @@ fn staging_client(base_url: &Url) -> reqwest::Client {
 }
 
 fn staging_client_for(loopback: bool) -> reqwest::Client {
-    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10));
+    staging_client_with_timeout(loopback, STAGING_REQUEST_TIMEOUT)
+}
+
+fn staging_client_with_timeout(loopback: bool, request_timeout: Duration) -> reqwest::Client {
+    let builder = reqwest::Client::builder().connect_timeout(Duration::from_secs(10)).timeout(request_timeout);
     let builder = if loopback { builder.no_proxy() } else { builder };
     builder.build().expect("build the staging HTTP client")
+}
+
+/// The request bound is real: a server that accepts the connection and never answers makes the
+/// client fail as a timeout, so an unresponsive staging server cannot hang the suite.
+#[tokio::test]
+async fn a_staging_request_times_out_when_the_server_never_answers() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind a hanging server");
+    let address = listener.local_addr().expect("the hanging server's address");
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept the request");
+        // Keep the connection open without answering until the client gives up.
+        let _open = stream;
+        std::future::pending::<()>().await;
+    });
+    let url = Url::parse(&format!("http://{address}/sim/report")).expect("a valid hanging path");
+    let client = staging_client_with_timeout(true, Duration::from_millis(100));
+    let started = std::time::Instant::now();
+
+    let error = client.get(url).send().await.expect_err("a held connection is not an answer");
+
+    assert!(error.is_timeout(), "the client enforces its own bound: {error}");
+    assert!(started.elapsed() < Duration::from_secs(2), "the test's bound is short in wall time");
+    assert!(STAGING_REQUEST_TIMEOUT > Duration::from_secs(2), "the suite's two-second held answers fit inside the staging bound");
+    assert!(STAGING_REQUEST_TIMEOUT <= Duration::from_secs(30), "the staging bound stays a bound");
+    server.abort();
 }
 
 // --- The fixture ---------------------------------------------------------------------------
