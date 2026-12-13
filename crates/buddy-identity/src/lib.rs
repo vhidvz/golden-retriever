@@ -10,6 +10,7 @@
 
 mod loopback;
 mod pkce;
+mod store;
 mod tokens;
 
 use std::fmt;
@@ -21,6 +22,7 @@ use url::Url;
 pub use buddy_account::SecretToken;
 pub use loopback::SignIn;
 pub use pkce::{Pkce, new_pkce, pkce_from_verifier};
+pub use store::{KeyringStore, RefreshStore};
 pub use tokens::{Tokens, refresh, revoke};
 
 /// Where the identity service is and which public client this app is.
