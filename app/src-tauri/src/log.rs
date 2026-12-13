@@ -31,7 +31,7 @@ pub fn init(dir: PathBuf) {
 
 /// The file the log writes to, when it was initialized. A test uses it to search the log for
 /// a secret; it never changes the sink.
-#[cfg(any(test, feature = "scenarios"))]
+#[cfg(feature = "scenarios")]
 pub fn current_path() -> Option<PathBuf> {
     SINK.get().and_then(|sink| sink.lock().ok().map(|sink| sink.path.clone()))
 }
@@ -39,7 +39,7 @@ pub fn current_path() -> Option<PathBuf> {
 /// Points the log at `dir`, replacing the sink. Only a test uses it: the scenario suite's
 /// log-reading tests each redirect the process-wide sink to their own folder. They take
 /// [`test_guard`] first, so two of them can never redirect each other's log mid-assertion.
-#[cfg(any(test, feature = "scenarios"))]
+#[cfg(feature = "scenarios")]
 pub fn redirect(dir: PathBuf) {
     match SINK.get() {
         Some(sink) => {
@@ -54,10 +54,10 @@ pub fn redirect(dir: PathBuf) {
 
 /// Serializes the tests that redirect and read the process-wide log sink. Async because the
 /// scenario tests hold it across awaits.
-#[cfg(any(test, feature = "scenarios"))]
+#[cfg(feature = "scenarios")]
 static TEST_GUARD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-#[cfg(any(test, feature = "scenarios"))]
+#[cfg(feature = "scenarios")]
 pub async fn test_guard() -> tokio::sync::MutexGuard<'static, ()> {
     TEST_GUARD.lock().await
 }
