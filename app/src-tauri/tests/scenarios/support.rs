@@ -663,7 +663,7 @@ impl StagingControl {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_slice(&bytes)
-            .map_err(|error| ControlError::Refused { status: status.as_u16(), body: format!("the staging control answer is not JSON: {error}") })
+            .map_err(|error| ControlError::InvalidAnswer { detail: format!("the staging control answer is not JSON: {error}") })
     }
 
     async fn done(&self, command: ControlCommand) -> Result<(), ControlError> {

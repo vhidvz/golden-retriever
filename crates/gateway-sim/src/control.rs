@@ -121,6 +121,10 @@ pub enum ControlError {
     Unreachable(#[from] reqwest::Error),
     #[error("the sim refused the control command with status {status}: {body}")]
     Refused { status: u16, body: String },
+    /// The endpoint answered with a success status but a body that is not the command's JSON
+    /// answer: an endpoint or contract fault, not a network one.
+    #[error("the sim's control answer is not the expected JSON: {detail}")]
+    InvalidAnswer { detail: String },
 }
 
 impl Control {
@@ -176,7 +180,8 @@ impl Control {
             let body = response.text().await.unwrap_or_default();
             return Err(ControlError::Refused { status: status.as_u16(), body });
         }
-        response.json().await.map_err(ControlError::Unreachable)
+        let bytes = response.bytes().await?;
+        serde_json::from_slice(&bytes).map_err(|error| ControlError::InvalidAnswer { detail: error.to_string() })
     }
 
     /// Makes the next session reading report another account as its owner.
@@ -303,5 +308,26 @@ fn control_status(result: Result<(), StatusCode>) -> Response {
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(status) => status.into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A control endpoint that answers 200 with a body that is not JSON is a protocol fault:
+    /// reported as unreachable, it would send a reader looking at the network instead.
+    #[tokio::test]
+    async fn an_unreadable_success_answer_is_a_protocol_error_not_an_unreachable_one() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind a fake control endpoint");
+        let address = listener.local_addr().expect("the fake endpoint's address");
+        let app = axum::Router::new().route("/sim/control", axum::routing::post(|| async { "not json" }));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.expect("serve the fake endpoint") });
+        let endpoint = Url::parse(&format!("http://{address}/sim/control")).expect("a valid fake control url");
+
+        let error = Control::new(endpoint).account_report("acct").await.expect_err("a body that is not JSON is an error");
+
+        assert!(matches!(error, ControlError::InvalidAnswer { .. }), "a protocol error, not an unreachable endpoint: {error:?}");
+        server.abort();
     }
 }
