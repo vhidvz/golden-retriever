@@ -102,9 +102,10 @@ pub struct Identity {
     /// This launch's refresh token. The store is its long-term home; this keeps a session on
     /// a machine without a store and avoids reading the store on every refresh.
     refresh: Mutex<Option<SecretToken>>,
-    /// One refresh at a time. A refresh rotates the token, so two concurrent presentations
-    /// of the same token would read to the service as theft and revoke the whole chain
-    /// (RFC 9700, section 4.14). A request that lost the race reuses the winner's result.
+    /// One session mutation at a time: a refresh rotates the token, so two concurrent
+    /// presentations of the same token would read to the service as theft and revoke the
+    /// whole chain (RFC 9700, section 4.14); and a refresh or resume that began earlier must
+    /// never write the session back after a sign-out, or replace the account a sign-in chose.
     refreshing: tokio::sync::Mutex<()>,
     /// The last refresh could not reach the identity service; the session is kept.
     unreachable: AtomicBool,
@@ -114,7 +115,13 @@ pub struct Identity {
 
 impl Identity {
     pub fn new(store: Arc<dyn RefreshStore>, developer: bool) -> Identity {
-        Identity { store, refresh: Mutex::new(None), refreshing: tokio::sync::Mutex::new(()), unreachable: AtomicBool::new(false), developer }
+        Identity {
+            store,
+            refresh: Mutex::new(None),
+            refreshing: tokio::sync::Mutex::new(()),
+            unreachable: AtomicBool::new(false),
+            developer,
+        }
     }
 
     /// Whether the session comes from `BUDDY_ACCOUNT_*`; sign-in is disabled while it is.
@@ -212,9 +219,17 @@ impl Identity {
             return Err(SignInError::OpenFailed);
         }
         let tokens = attempt.finish(timeout).await.map_err(SignInError::from)?;
-        self.adopt(state, tokens);
+        self.adopt_locked(state, tokens).await;
         info!("signed in");
         Ok(())
+    }
+
+    /// Adopts a completed sign-in under the session lock: a refresh or launch resume that
+    /// began earlier cannot overwrite the account the person just chose, and a sign-out
+    /// cannot be undone by one.
+    async fn adopt_locked(&self, state: &AppState, tokens: Tokens) {
+        let _one_at_a_time = self.refreshing.lock().await;
+        self.adopt(state, tokens);
     }
 
     /// Resumes the session from the store at launch. `false` for a developer session, no
@@ -304,22 +319,29 @@ impl Identity {
         }
     }
 
-    /// Signs out: revokes the refresh token on the server when it can be reached, and always
-    /// deletes it locally. A developer session is left alone.
+    /// Signs out: the local session ends first, then the refresh token is revoked on the
+    /// server when it can be reached. A developer session is left alone.
     pub async fn sign_out(&self, state: &AppState) {
         if self.developer {
             return;
         }
-        let token = self.refresh_token();
+        // The local session ends first, under the session lock: an in-flight refresh cannot
+        // write it back, and a hung identity service cannot keep the token on this computer
+        // while the person waits. The captured token is revoked afterwards, best effort.
+        let token = {
+            let _one_at_a_time = self.refreshing.lock().await;
+            let token = self.refresh_token();
+            self.clear(state);
+            token
+        };
         if let Some(token) = &token
             && let Ok(config) = Identity::config(state)
             && let Err(error) = buddy_identity::revoke(&config, token).await
         {
-            // The local deletion is what makes the next launch signed out; the server's copy
+            // The local deletion already made the next launch signed out; the server's copy
             // is unreachable and will expire on its own.
             info!("could not revoke the session on the server: {error}");
         }
-        self.clear(state);
         info!("signed out");
     }
 }
@@ -331,12 +353,37 @@ mod tests {
     use crate::paths::Paths;
     use crate::ports::{FakeClock, TestOpener};
     use crate::settings::Setup;
+    use buddy_account::Entitlements;
     use buddy_ai::SignInState;
     use http_stub::{Reply, Stub};
     use std::path::PathBuf;
+    use url::Url;
 
     /// A loopback address nothing listens on, for the app's unused local runtime.
     const DEAD_LOCAL: &str = "http://127.0.0.1:9";
+
+    /// A JSON answer whose body is split, with a pause before its second half: the request is
+    /// recorded and the answer is in flight for `pause`.
+    fn delayed_json(body: &str, pause: Duration) -> Reply {
+        let split = body.len() / 2;
+        let (first, second) = body.split_at(split);
+        Reply {
+            status: 200,
+            headers: vec![("Content-Type".into(), "application/json".into())],
+            chunks: vec![first.as_bytes().to_vec(), second.as_bytes().to_vec()],
+            pause,
+            truncate: false,
+        }
+    }
+
+    /// Waits for a stub to record a request, failing the test instead of hanging.
+    async fn wait_until(mut condition: impl FnMut() -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !condition() {
+            assert!(tokio::time::Instant::now() < deadline, "the condition was not reached in time");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
 
     /// An in-memory store: the scenario suite's stand-in for the credential store, so no
     /// test opens the machine's real one.
@@ -614,6 +661,109 @@ mod tests {
         assert_eq!(requests.len(), 1);
         assert_eq!((requests[0].method.as_str(), requests[0].path.as_str()), ("POST", "/id/revoke"));
         assert!(requests[0].body_text().contains("token=refresh-1"));
+    }
+
+    // The session lock is the authority: a refresh that began before a sign-out finishes
+    // first, and the sign-out then ends the session it produced. The rotated token is the one
+    // revoked, so the server's chain ends even when the refresh had already rotated it.
+    #[tokio::test]
+    async fn a_sign_out_cannot_be_undone_by_an_in_flight_refresh() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let token_body =
+            r#"{"access_token":"access-2","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-2","scope":"openid offline_access"}"#;
+        let service = Stub::start(vec![
+            delayed_json(token_body, Duration::from_millis(150)),
+            Reply::json(200, r#"{"sub":"account-1"}"#),
+            Reply::json(200, "{}"),
+        ])
+        .await;
+        settings_for(&paths, &service).await;
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-1").unwrap();
+        let state = state(paths, Arc::clone(&store));
+        *state.session.write().unwrap() = Some(AccountSession { account_id: "account-1".into(), token: SecretToken::new("access-1").unwrap() });
+
+        let refresh = state.identity.refresh_after(&state, None);
+        let sign_out = async {
+            wait_until(|| !service.requests().is_empty()).await;
+            state.identity.sign_out(&state).await;
+        };
+        let (outcome, ()) = tokio::join!(refresh, sign_out);
+
+        assert_eq!(outcome, RefreshOutcome::Refreshed, "the refresh finished first");
+        assert!(!state.signed_in(), "the sign-out wins over the refresh that began before it");
+        assert!(store.load().is_none(), "the session is gone from the store");
+        let requests = service.requests();
+        let revoke = requests.last().expect("the revoke was sent");
+        assert_eq!(revoke.path, "/id/revoke");
+        assert!(revoke.body_text().contains("token=refresh-2"), "the rotated token is revoked, ending the server's chain");
+    }
+
+    // Finding 2: the local session ends before the server is asked, so a hung or unreachable
+    // identity service cannot leave the refresh token on this computer while the person waits.
+    #[tokio::test]
+    async fn sign_out_clears_locally_before_the_server_answers() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let document = discovery("http://127.0.0.1:9");
+        let slow = Stub::start(vec![delayed_json(&document, Duration::from_millis(250))]).await;
+        settings(&paths, &format!("{}/id", slow.base));
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-1").unwrap();
+        let state = state(paths, Arc::clone(&store));
+        *state.session.write().unwrap() = Some(AccountSession { account_id: "account-1".into(), token: SecretToken::new("access-1").unwrap() });
+
+        let sign_out = state.identity.sign_out(&state);
+        let observe = async {
+            wait_until(|| !slow.requests().is_empty()).await;
+            assert!(store.load().is_none(), "the store is cleared before the revoke answers");
+            assert!(!state.signed_in(), "and the session is gone");
+            assert_eq!(state.account.entitlements(), Entitlements::unknown(), "and the snapshot is forgotten");
+        };
+        let ((), ()) = tokio::join!(sign_out, observe);
+
+        assert!(store.load().is_none());
+        assert!(!state.signed_in());
+    }
+
+    // The launch resume and a fresh sign-in are serialized: the resume installs its account
+    // first, then the sign-in replaces it. The store ends with the sign-in's token, never the
+    // slower resume's.
+    #[tokio::test]
+    async fn a_slow_resume_cannot_replace_a_fresh_sign_in() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let token_body = r#"{"access_token":"access-old","token_type":"Bearer","expires_in":3600,"refresh_token":"refresh-old-2","scope":"openid offline_access"}"#;
+        let service = Stub::start(vec![delayed_json(token_body, Duration::from_millis(150)), Reply::json(200, r#"{"sub":"account-old"}"#)]).await;
+        settings_for(&paths, &service).await;
+        let store = Arc::new(MemoryStore::default());
+        store.save("refresh-old-1").unwrap();
+        let state = state(paths, Arc::clone(&store));
+
+        let resume = state.identity.resume(&state);
+        let sign_in = async {
+            wait_until(|| !service.requests().is_empty()).await;
+            state
+                .identity
+                .adopt_locked(
+                    &state,
+                    Tokens {
+                        access: SecretToken::new("access-new").unwrap(),
+                        access_expires_at: 0,
+                        refresh: SecretToken::new("refresh-new").unwrap(),
+                        account_id: "account-new".into(),
+                    },
+                )
+                .await;
+        };
+        let (resumed, ()) = tokio::join!(resume, sign_in);
+
+        assert!(resumed, "the resume finished first");
+        let session = state.session().expect("a session");
+        assert_eq!(session.account_id, "account-new", "the sign-in wins over the slower resume");
+        assert_eq!(session.token.expose(), "access-new");
+        assert_eq!(store.load().as_deref(), Some("refresh-new"), "the store holds the sign-in's token");
     }
 
     #[tokio::test]
