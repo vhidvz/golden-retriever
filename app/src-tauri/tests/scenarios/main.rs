@@ -5,7 +5,9 @@
 //! SC-66, `local` SC-70 to SC-72. `support` is the one place the sim, the stub local runtime,
 //! `gateways.json` and the app's `AppState` are set up.
 //!
-//! Every scenario that runs against the sim ends by asserting `check_invariants()` is empty.
+//! Every scenario that runs against the sim asserts `check_invariants()` is empty. SC-72 is
+//! the one exception to "at the end": it stops the mock mid-answer, so it asserts clean just
+//! before the drop; a dropped sim can no longer report.
 
 mod local;
 mod outages;

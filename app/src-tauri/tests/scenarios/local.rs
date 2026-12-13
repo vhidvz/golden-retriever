@@ -180,7 +180,11 @@ async fn sc_71_a_local_chat_under_every_remote_failure_at_once() {
 }
 
 // SC-72: the mock stops mid-answer; the remote answer ends interrupted, the local chat still
-// completes, and the panel keeps working.
+// completes, and the panel keeps working. This is the one scenario that drops the sim mid-run,
+// so the invariant check is made just before the drop, while the held answer's reservation and
+// usage are open (which the invariants allow). It cannot be made after the drop: a dead sim
+// cannot report. The post-drop evidence is the counter handle, the interrupted record and the
+// Unknown entitlements.
 #[tokio::test]
 async fn sc_72_the_mock_stopping_mid_answer_leaves_the_local_route_working() {
     let fixture = Fixture::start("sc72", support::sim_config()).await;
