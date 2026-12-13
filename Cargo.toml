@@ -3,6 +3,7 @@ members = [
     "crates/buddy-core",
     "crates/buddy-account",
     "crates/buddy-ai",
+    "crates/buddy-identity",
     "crates/buddy-usage",
     "crates/gateway-models",
     "crates/gateway-payments",
@@ -44,6 +45,7 @@ sha2 = "0.11.3"
 buddy-core = { path = "crates/buddy-core" }
 buddy-account = { path = "crates/buddy-account" }
 buddy-ai = { path = "crates/buddy-ai" }
+buddy-identity = { path = "crates/buddy-identity" }
 buddy-usage = { path = "crates/buddy-usage" }
 gateway-models = { path = "crates/gateway-models" }
 gateway-payments = { path = "crates/gateway-payments" }

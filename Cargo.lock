@@ -398,6 +398,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "buddy-identity"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "buddy-account",
+ "http-stub",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "url",
+ "uuid",
+]
+
+[[package]]
 name = "buddy-usage"
 version = "0.1.0"
 dependencies = [
