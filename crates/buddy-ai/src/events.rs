@@ -49,6 +49,9 @@ pub enum FailureCode {
     GatewayUnreachable,
     NotSignedIn,
     Unauthorized,
+    /// The identity service could not be reached to refresh the session (SC-62). The session
+    /// is kept; the interface says "can't reach sign-in" and a later attempt may succeed.
+    SignInUnreachable,
     TimePassRequired,
     /// The pass's usage allowance is used up until it resets (D-016).
     AllowanceExhausted,
@@ -120,5 +123,14 @@ mod tests {
         assert_eq!(FailureCode::from(&gateway_error(ErrorKind::NotFound, Some(404))), FailureCode::ModelGone);
         assert_eq!(FailureCode::from(&gateway_error(ErrorKind::BadRequest, Some(400))), FailureCode::Internal);
         assert_eq!(FailureCode::from(&gateway_error(ErrorKind::Protocol, Some(302))), FailureCode::Internal);
+    }
+
+    // SC-62: an identity service that cannot be reached is its own reading, distinct from a
+    // refusal (which ends the session) and from a gateway that cannot be reached.
+    #[test]
+    fn an_unreachable_sign_in_has_its_own_serialized_code() {
+        assert_eq!(serde_json::to_value(FailureCode::SignInUnreachable).unwrap(), "sign_in_unreachable");
+        assert_eq!(serde_json::to_value(FailureCode::Unauthorized).unwrap(), "unauthorized");
+        assert_eq!(serde_json::to_value(FailureCode::NotSignedIn).unwrap(), "not_signed_in");
     }
 }

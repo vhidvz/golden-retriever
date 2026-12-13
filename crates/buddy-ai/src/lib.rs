@@ -19,7 +19,7 @@ pub mod ndjson;
 pub mod tools;
 pub mod turn;
 
-pub use access::{AccessInputs, Availability, Blocker, GatewayState, LocalState, Route, availability};
+pub use access::{AccessInputs, Availability, Blocker, GatewayState, LocalState, Route, SignInState, availability};
 pub use events::{FailureCode, ModelEvent};
 pub use local::{LocalDriver, LocalError, LocalModel, LocalRuntime, to_local_messages};
 pub use tools::{ToolError, ToolHandler, ToolRegistry, ToolSpec};
