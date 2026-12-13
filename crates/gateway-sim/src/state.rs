@@ -652,6 +652,8 @@ impl SimState {
         out
     }
 
+    /// Aggregates the checks of every entity the sim models. The SRV rows this covers, and the
+    /// rows it does not, are named on the public `Sim::check_invariants`.
     pub(crate) fn check_invariants(&self) -> Vec<Violation> {
         let now = self.now_unix();
         let ledger = self.ledger();

@@ -86,8 +86,11 @@ impl Sim {
         &self.state
     }
 
-    /// Every invariant the sim can check. A scenario asserts this is empty (SRV-1 to SRV-10;
-    /// the checks grow with the entities each route task adds).
+    /// Every invariant the sim can check. A scenario asserts this is empty. The checker covers
+    /// SRV-1 to SRV-6, SRV-8, SRV-10, SRV-11 and SRV-25, plus the identity code and
+    /// token-family invariants. Of the rest, SRV-7 (route-switch independence) is scenario-only
+    /// (SC-65 and SC-66), SRV-9 (no upstream key, rate or margin leaves the server) has no check
+    /// here, and SRV-12 to SRV-24 are not checked here; some are asserted by their scenarios.
     pub fn check_invariants(&self) -> Vec<Violation> {
         self.state.check_invariants()
     }
