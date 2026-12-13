@@ -131,7 +131,7 @@ async function togglePrivacy(event: Event): Promise<void> {
         <button @click="act(asleep ? 'wake' : 'sleep')">
           {{ asleep ? t.actions.wake : t.actions.sleep }}
         </button>
-        <button @click="act(status.state.hidden ? 'show' : 'hide')">
+        <button v-if="status.show_desktop_dog" @click="act(status.state.hidden ? 'show' : 'hide')">
           {{ status.state.hidden ? t.actions.show : t.actions.hide }}
         </button>
       </div>

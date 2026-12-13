@@ -34,11 +34,6 @@ fn menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     let w = words(state.life.language().as_deref());
     let status = state.life.status();
     let open = MenuItem::with_id(app, "open", w.open, true, None::<&str>)?;
-    let visible = if status.state.hidden {
-        MenuItem::with_id(app, "show", w.show, true, None::<&str>)?
-    } else {
-        MenuItem::with_id(app, "hide", w.hide, true, None::<&str>)?
-    };
     let quiet = if status.state.quiet {
         MenuItem::with_id(app, "quiet_off", w.quiet_off, true, None::<&str>)?
     } else {
@@ -46,6 +41,16 @@ fn menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     };
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", w.quit, true, None::<&str>)?;
+    // With the desktop dog off (D-039), hiding or showing him would change nothing on
+    // screen, so the item is left out rather than offered as a dead click.
+    if !status.show_desktop_dog {
+        return Menu::with_items(app, &[&open, &quiet, &separator, &quit]);
+    }
+    let visible = if status.state.hidden {
+        MenuItem::with_id(app, "show", w.show, true, None::<&str>)?
+    } else {
+        MenuItem::with_id(app, "hide", w.hide, true, None::<&str>)?
+    };
     Menu::with_items(app, &[&open, &visible, &quiet, &separator, &quit])
 }
 

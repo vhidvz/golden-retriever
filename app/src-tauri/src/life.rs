@@ -57,6 +57,9 @@ pub struct LifeStatus {
     pub state: StateMsg,
     pub needs: buddy_core::needs::Needs,
     pub asleep_by_user: bool,
+    /// Whether the desktop dog is on (D-039). The panel hides the hide/show action while it
+    /// is off; the setting is read at launch and changes on the next start.
+    pub show_desktop_dog: bool,
     pub data_dir: String,
 }
 
@@ -117,8 +120,14 @@ impl Life {
             state: inner.sim.snapshot(now()),
             needs: inner.sim.needs.clone(),
             asleep_by_user: inner.sim.settings.asleep_by_user,
+            show_desktop_dog: inner.sim.settings.show_desktop_dog,
             data_dir: self.data_dir.clone(),
         }
+    }
+
+    /// The simulation's settings as they stand. A copy, so no lock outlives the call.
+    pub fn settings(&self) -> Settings {
+        self.lock().sim.settings.clone()
     }
 
     /// Applies a command from the panel or tray, journals what it produced, and returns the
@@ -316,6 +325,24 @@ mod tests {
         let second = Life::open(&db, dir.display().to_string()).unwrap();
         assert!(second.status().state.age_days >= born, "the same dog, not a new one");
         second.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // D-039: the setting is persisted with the rest of his settings and reaches both the
+    // launch decision (through `settings`) and the panel (through `status`).
+    #[test]
+    fn the_desktop_dog_setting_is_read_back_from_the_saved_settings() {
+        let dir = std::env::temp_dir().join(format!("gr-life-dog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        {
+            let store = Store::open(&db).unwrap();
+            store.save("settings", &Settings { show_desktop_dog: true, ..Settings::default() }, 0).unwrap();
+        }
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        assert!(life.settings().show_desktop_dog, "the launch decision reads the saved setting");
+        assert!(life.status().show_desktop_dog, "the panel is told the same thing");
+        life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

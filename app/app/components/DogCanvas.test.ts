@@ -56,6 +56,7 @@ const STATUS: LifeStatus = {
   state: state(),
   needs: { fatigue: 0.1, hunger: 0.2, thirst: 0.3, boredom: 0.4, social: 0.5, itch: 0.6, stiffness: 0.7 },
   asleep_by_user: false,
+  show_desktop_dog: true,
   data_dir: "",
 };
 

@@ -60,6 +60,8 @@ export interface LifeStatus {
   state: StateMsg;
   needs: Needs;
   asleep_by_user: boolean;
+  /** Whether the desktop dog is drawn (D-039). Off hides the hide/show action. */
+  show_desktop_dog: boolean;
   data_dir: string;
 }
 

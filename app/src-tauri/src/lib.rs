@@ -280,6 +280,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // (D-017). A failed tick is logged by the reconciler and never stops the loop; `Delay`
     // keeps a slow tick from being followed by a burst of catch-up ticks.
     let reconciler_state = Arc::clone(&state);
+    // D-039: the desktop dog is a setting, read once at launch. Off, the overlay window is
+    // never built; his life, the panel and the tray continue without a body on screen.
+    let show_desktop_dog = overlay::wanted(&state.life.settings());
     app.manage(state);
     tauri::async_runtime::spawn(async move {
         let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
@@ -293,9 +296,13 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tray::create(&handle)?;
-    if let Err(e) = overlay::place(&handle) {
-        // He keeps living without a body on screen; the panel still works.
-        warning!("overlay unavailable: {e:#}");
+    if show_desktop_dog {
+        if let Err(e) = overlay::spawn(&handle) {
+            // He keeps living without a body on screen; the panel still works.
+            warning!("overlay unavailable: {e:#}");
+        }
+    } else {
+        info!("the desktop dog is off; the overlay window is not created");
     }
     Ok(())
 }

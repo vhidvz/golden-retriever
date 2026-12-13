@@ -55,6 +55,7 @@ const STATUS = {
   },
   needs: { fatigue: 0.1, hunger: 0.2, thirst: 0.3, boredom: 0.4, social: 0.5, itch: 0.6, stiffness: 0.7 },
   asleep_by_user: false,
+  show_desktop_dog: false,
   data_dir: "/tmp/buddy",
 };
 
@@ -88,5 +89,30 @@ describe("Home", () => {
     expect(wrapper.find("[role='alert']").text()).toContain("Something went wrong");
 
     wrapper.unmount();
+  });
+
+  // D-039: with the desktop dog off, the hide/show action would change nothing on screen,
+  // so the panel does not offer it; turning the setting on brings the action back.
+  it("offers the hide/show action only while the desktop dog is on", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "",
+      settings_file_exists: false,
+      model_gateway: { state: "not_configured" },
+      payment_gateway: { state: "not_configured" },
+      identity: { state: "not_configured" },
+      language: "en",
+    });
+    apiMock.lifeStatus.mockResolvedValue(STATUS);
+
+    const off = await mountSuspended(App, { route: "/" });
+    await flushPromises();
+    expect(off.findAll("button").some((button) => button.text() === "Hide")).toBe(false);
+    off.unmount();
+
+    apiMock.lifeStatus.mockResolvedValue({ ...STATUS, show_desktop_dog: true });
+    const on = await mountSuspended(App, { route: "/" });
+    await flushPromises();
+    expect(on.findAll("button").some((button) => button.text() === "Hide")).toBe(true);
+    on.unmount();
   });
 });

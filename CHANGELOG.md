@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A negative credit balance reads with its minus and a top-up hint; only metered models are blocked. @vhidvz
 - A failed delayed payment is recognised, and pressing Buy again resumes the open checkout. @vhidvz
 - Dog sounds rise slightly in pitch with intensity; puppy recordings stay as recorded. @vhidvz
+- The desktop dog is off by default; the panel and his life keep working, and the setting brings him back. @vhidvz
 
 ### Removed
 

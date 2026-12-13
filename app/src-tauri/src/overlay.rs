@@ -10,11 +10,28 @@
 
 use crate::AppState;
 use anyhow::{Context, Result};
+use buddy_core::Settings;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindowBuilder};
 
 /// Room above his standing height, in logical pixels, for ears, jumps and a raised tail.
 const HEADROOM: f64 = 80.0;
+
+/// Whether the desktop dog exists this run (D-039). The setting is the only input; it is
+/// read at launch, so a change takes effect on the next start.
+pub fn wanted(settings: &Settings) -> bool {
+    settings.show_desktop_dog
+}
+
+/// Builds the overlay window from its `tauri.conf.json` entry and places it. The entry has
+/// `"create": false`, so Tauri does not build it at startup; when the desktop dog is off
+/// this is never called and no window, page or drawing loop exists at all.
+pub fn spawn(app: &AppHandle) -> Result<()> {
+    let config = app.config().app.windows.iter().find(|w| w.label == "overlay").cloned().context("the overlay window is not configured")?;
+    let builder = WebviewWindowBuilder::from_config(app, &config).context("the overlay window could not be created")?;
+    builder.build().context("the overlay window could not be created")?;
+    place(app)
+}
 
 pub fn place(app: &AppHandle) -> Result<()> {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
@@ -40,4 +57,17 @@ pub fn place(app: &AppHandle) -> Result<()> {
     window.set_ignore_cursor_events(true)?;
     state.life.set_walk_width(f64::from(area.size.width) / scale);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // D-039: the only decision behind the overlay window is the setting, and its default
+    // (asserted in `buddy-core`) keeps the dog off the desktop.
+    #[test]
+    fn the_overlay_is_wanted_only_when_the_setting_is_on() {
+        assert!(!wanted(&Settings::default()), "off by default (D-039)");
+        assert!(wanted(&Settings { show_desktop_dog: true, ..Settings::default() }), "the setting restores him");
+    }
 }

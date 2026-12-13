@@ -26,6 +26,7 @@
       {
         "label": "overlay",
         "title": "Golden Retriever",
+        "create": false,
         "url": "overlay",
         "width": 800,
         "height": 500,
