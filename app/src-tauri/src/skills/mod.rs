@@ -277,6 +277,10 @@ fn read_file(path: &str, permissions: &Permissions) -> Result<Executed, SkillFai
         return Err(SkillFailure::new("too_large", real.display().to_string()));
     }
     let bytes = fs::read(&real).map_err(|error| SkillFailure::new("not_found", format!("{}: {error}", real.display())))?;
+    // The metadata check avoids loading a huge file; this one covers a file that grew after it.
+    if bytes.len() > 20_000 {
+        return Err(SkillFailure::new("too_large", real.display().to_string()));
+    }
     let content = String::from_utf8(bytes).map_err(|_| SkillFailure::new("not_a_text_file", real.display().to_string()))?;
     Ok(done("read_file", "read", json!({ "path": real.display().to_string(), "lines": content.lines().count() }), content, None))
 }

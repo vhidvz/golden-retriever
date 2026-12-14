@@ -463,7 +463,7 @@ export const en = {
       sandbox_unavailable: "It asks for a sandbox this computer cannot provide.",
       duplicate_name: "Another helper has the same name.",
     } as Record<string, string>,
-    last: { title: "The last result", undo: "Undo" },
+    last: { title: "The last result", undo: "Undo the last change" },
     results: {
       found: "He found {count} files.",
       found_nothing: "He found nothing by that name.",

@@ -452,7 +452,7 @@ export const fa: Dictionary = {
       sandbox_unavailable: "جعبهٔ شنی می‌خواهد که این رایانه فراهم نمی‌کند.",
       duplicate_name: "راهنمای دیگری همان نام را دارد.",
     } as Record<string, string>,
-    last: { title: "آخرین نتیجه", undo: "بازگرداندن" },
+    last: { title: "آخرین نتیجه", undo: "بازگرداندن آخرین تغییر" },
     results: {
       found: "او {count} فایل پیدا کرد.",
       found_nothing: "چیزی با آن نام پیدا نکرد.",
