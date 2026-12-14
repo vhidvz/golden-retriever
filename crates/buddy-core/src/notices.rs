@@ -1,0 +1,536 @@
+//! The notice board: what he wants the person to see, and what they did about it.
+//!
+//! The rules are pure and live here, beside the needs and the activities they read. The host
+//! builds a [`NoticeInput`] from the simulation, persists the board as one named document, and
+//! words the structured cards in the interface language. Nothing here opens a window, plays a
+//! sound or knows a file.
+
+use crate::model::Activity;
+use crate::needs::Needs;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// At most this many cards are held; the newest are kept.
+pub const MAX_NOTICES: usize = 9;
+/// A spoken request waits this long for an answer before it is let go.
+pub const PROPOSAL_LAPSE_SECS: f64 = 600.0;
+
+const MINUTE: f64 = 60.0;
+/// A need is noticed when it is past `threshold`; it is forgotten when it falls below
+/// `threshold - RELEASE_MARGIN`.
+const RELEASE_MARGIN: f64 = 0.12;
+
+/// name, threshold, cooldown after "later", the state field that means it is already supplied.
+const NEEDS: [(&str, f64, f64, Option<&str>); 5] = [
+    ("hunger", 0.66, 20.0 * MINUTE, Some("food_out")),
+    ("thirst", 0.66, 15.0 * MINUTE, Some("water_out")),
+    ("boredom", 0.70, 20.0 * MINUTE, None),
+    ("social", 0.72, 20.0 * MINUTE, None),
+    ("fatigue", 0.78, 60.0 * MINUTE, None),
+];
+
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeKind {
+    Need,
+    WelcomeBack,
+    Proposal,
+    Result,
+    Offer,
+    Error,
+}
+
+/// One card, structured for an interface to word in either language.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Notice {
+    pub key: String,
+    pub kind: NoticeKind,
+    pub created: f64,
+    #[serde(default)]
+    pub read: bool,
+    #[serde(default)]
+    pub quiet: bool,
+    pub data: Value,
+}
+
+/// What the host tells the board about the simulation this time.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct NoticeInput {
+    pub needs: Needs,
+    pub activity: Activity,
+    pub user_here: bool,
+    pub quiet: bool,
+    pub food_out: bool,
+    pub water_out: bool,
+    #[serde(default)]
+    pub welcome_back: bool,
+    #[serde(default)]
+    pub offer: Option<OfferInput>,
+}
+
+/// His own idea, waiting for the person's answer.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct OfferInput {
+    pub id: String,
+    pub habit: String,
+    pub app: String,
+    pub his_idea: bool,
+}
+
+/// A spoken request the person has not answered yet.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Proposal {
+    pub skill: String,
+    pub arguments: Value,
+}
+
+/// Every card and the little the rules need to remember between updates.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct NoticeBoard {
+    /// Newest first.
+    notices: Vec<Notice>,
+    /// `key` to the time before which it is not shown again.
+    cooldowns: BTreeMap<String, f64>,
+    /// Offer ids the person said "never" to.
+    dismissed_offers: BTreeSet<String>,
+    next_id: u64,
+}
+
+fn need_value(input: &NoticeInput, name: &str) -> f64 {
+    match name {
+        "hunger" => input.needs.hunger,
+        "thirst" => input.needs.thirst,
+        "boredom" => input.needs.boredom,
+        "social" => input.needs.social,
+        "fatigue" => input.needs.fatigue,
+        _ => 0.0,
+    }
+}
+
+fn need_cooldown(name: &str) -> Option<f64> {
+    NEEDS.iter().find(|(known, ..)| *known == name).map(|(_, _, cooldown, _)| *cooldown)
+}
+
+impl NoticeBoard {
+    /// Adds and clears the cards this snapshot calls for. True when the board changed.
+    pub fn update(&mut self, input: &NoticeInput, now: f64) -> bool {
+        let mut changed = self.expire(now);
+
+        if input.welcome_back && !self.has("welcome-back") {
+            changed |= self.push(Notice {
+                key: "welcome-back".into(),
+                kind: NoticeKind::WelcomeBack,
+                created: now,
+                read: false,
+                quiet: input.quiet,
+                data: json!({}),
+            });
+        }
+
+        // An offer that is no longer waiting loses its card; a dismissed one never returns.
+        let waiting = input.offer.as_ref().map(|offer| format!("offer-{}", offer.id));
+        let stale: Vec<String> =
+            self.notices.iter().filter(|n| n.kind == NoticeKind::Offer && Some(&n.key) != waiting.as_ref()).map(|n| n.key.clone()).collect();
+        for key in stale {
+            changed |= self.remove(&key);
+        }
+        if let Some(offer) = &input.offer {
+            let key = format!("offer-{}", offer.id);
+            if !self.dismissed_offers.contains(&offer.id) && !self.has(&key) && input.user_here && input.activity != Activity::Sleep && !input.quiet {
+                changed |= self.push(Notice {
+                    key,
+                    kind: NoticeKind::Offer,
+                    created: now,
+                    read: false,
+                    quiet: false,
+                    data: json!({
+                        "id": offer.id,
+                        "habit": offer.habit,
+                        "app": offer.app,
+                        "his_idea": offer.his_idea,
+                    }),
+                });
+            }
+        }
+
+        for (name, threshold, _, supplied_by) in NEEDS {
+            let key = format!("need-{name}");
+            let value = need_value(input, name);
+            let supplied = match supplied_by {
+                Some("food_out") => input.food_out,
+                Some("water_out") => input.water_out,
+                _ => false,
+            } || (name == "fatigue" && input.activity == Activity::Sleep);
+            if value < threshold - RELEASE_MARGIN || supplied {
+                changed |= self.remove(&key);
+                if self.cooldowns.remove(&key).is_some() {
+                    changed = true;
+                }
+                continue;
+            }
+            if value < threshold || self.has(&key) {
+                continue;
+            }
+            if self.cooldowns.get(&key).is_some_and(|until| now < *until) {
+                continue;
+            }
+            changed |= self.push(Notice {
+                key,
+                kind: NoticeKind::Need,
+                created: now,
+                read: false,
+                quiet: input.quiet,
+                data: json!({ "need": name, "value": value }),
+            });
+        }
+        changed
+    }
+
+    /// Drops proposals older than [`PROPOSAL_LAPSE_SECS`]. True when one went.
+    pub fn expire(&mut self, now: f64) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|n| !(n.kind == NoticeKind::Proposal && now - n.created > PROPOSAL_LAPSE_SECS));
+        self.notices.len() != before
+    }
+
+    /// Adds a proposal and answers its key.
+    pub fn propose(&mut self, skill: &str, arguments: &Value, quiet: bool, now: f64) -> (String, Proposal) {
+        self.next_id += 1;
+        let key = format!("proposal-{}", self.next_id);
+        let proposal = Proposal { skill: skill.to_string(), arguments: arguments.clone() };
+        self.push(Notice {
+            key: key.clone(),
+            kind: NoticeKind::Proposal,
+            created: now,
+            read: false,
+            quiet,
+            data: json!({ "skill": proposal.skill, "arguments": proposal.arguments }),
+        });
+        (key, proposal)
+    }
+
+    pub fn proposal(&self, key: &str) -> Option<Proposal> {
+        let notice = self.notice(key)?;
+        (notice.kind == NoticeKind::Proposal)
+            .then(|| Proposal { skill: notice.data["skill"].as_str().unwrap_or_default().to_string(), arguments: notice.data["arguments"].clone() })
+    }
+
+    /// Replaces a proposal with the result card; answers the result's key.
+    pub fn resolve_proposal(&mut self, key: &str, ok: bool, code: &str, now: f64) -> Option<String> {
+        let proposal = self.proposal(key)?;
+        self.remove(key);
+        self.next_id += 1;
+        let result = format!("result-{}", self.next_id);
+        self.push(Notice {
+            key: result.clone(),
+            kind: NoticeKind::Result,
+            created: now,
+            read: false,
+            quiet: false,
+            data: json!({
+                "skill": proposal.skill,
+                "arguments": proposal.arguments,
+                "ok": ok,
+                "code": code,
+            }),
+        });
+        Some(result)
+    }
+
+    pub fn notice(&self, key: &str) -> Option<&Notice> {
+        self.notices.iter().find(|notice| notice.key == key)
+    }
+
+    pub fn has(&self, key: &str) -> bool {
+        self.notice(key).is_some()
+    }
+
+    pub fn remove(&mut self, key: &str) -> bool {
+        let before = self.notices.len();
+        self.notices.retain(|notice| notice.key != key);
+        self.notices.len() != before
+    }
+
+    /// "Later": starts the need's cooldown and removes its card.
+    pub fn later(&mut self, key: &str, now: f64) -> bool {
+        let Some(notice) = self.notice(key).cloned() else { return false };
+        if notice.kind == NoticeKind::Need
+            && let Some(name) = notice.data["need"].as_str()
+            && let Some(cooldown) = need_cooldown(name)
+        {
+            self.cooldowns.insert(key.to_string(), now + cooldown);
+        }
+        self.remove(key)
+    }
+
+    /// "Clear all": starts every need's cooldown and empties the board.
+    pub fn clear(&mut self, now: f64) -> bool {
+        if self.notices.is_empty() {
+            return false;
+        }
+        for notice in &self.notices {
+            if notice.kind != NoticeKind::Need {
+                continue;
+            }
+            if let Some(name) = notice.data["need"].as_str()
+                && let Some(cooldown) = need_cooldown(name)
+            {
+                self.cooldowns.insert(notice.key.clone(), now + cooldown);
+            }
+        }
+        self.notices.clear();
+        true
+    }
+
+    /// The person looked: every card is read. True when something changed.
+    pub fn seen(&mut self) -> bool {
+        let mut changed = false;
+        for notice in &mut self.notices {
+            if !notice.read {
+                notice.read = true;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn unread(&self) -> usize {
+        self.notices.iter().filter(|notice| !notice.read).count()
+    }
+
+    pub fn notices(&self) -> &[Notice] {
+        &self.notices
+    }
+
+    /// An offer was answered; "never" keeps it from coming back.
+    pub fn answer_offer(&mut self, id: &str, never: bool) -> bool {
+        if never {
+            self.dismissed_offers.insert(id.to_string());
+        }
+        self.remove(&format!("offer-{id}"))
+    }
+
+    fn push(&mut self, notice: Notice) -> bool {
+        if self.has(&notice.key) {
+            return false;
+        }
+        self.notices.insert(0, notice);
+        self.notices.truncate(MAX_NOTICES);
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn input() -> NoticeInput {
+        NoticeInput {
+            needs: Needs::default(),
+            activity: Activity::Stand,
+            user_here: true,
+            quiet: false,
+            food_out: false,
+            water_out: false,
+            welcome_back: false,
+            offer: None,
+        }
+    }
+
+    fn keys(board: &NoticeBoard) -> Vec<&str> {
+        board.notices().iter().map(|n| n.key.as_str()).collect()
+    }
+
+    #[test]
+    fn a_need_notice_appears_at_its_threshold_and_not_before() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.65;
+        assert!(!board.update(&state, 0.0), "below the threshold");
+        state.needs.hunger = 0.66;
+        assert!(board.update(&state, 1.0));
+        assert_eq!(keys(&board), ["need-hunger"]);
+        assert_eq!(board.notices()[0].kind, NoticeKind::Need);
+        assert_eq!(board.notices()[0].data["need"], "hunger");
+        assert_eq!(board.unread(), 1);
+    }
+
+    #[test]
+    fn a_need_already_supplied_never_notices() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.9;
+        state.food_out = true;
+        assert!(!board.update(&state, 0.0), "the bowl is out");
+        state.food_out = false;
+        state.needs.hunger = 0.0;
+        state.needs.thirst = 0.9;
+        state.water_out = true;
+        assert!(!board.update(&state, 1.0), "the water is out");
+        state.water_out = false;
+        state.needs.thirst = 0.0;
+        state.needs.fatigue = 0.9;
+        state.activity = Activity::Sleep;
+        assert!(!board.update(&state, 2.0), "he is asleep");
+    }
+
+    #[test]
+    fn later_starts_the_need_cooldown() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.70;
+        assert!(board.update(&state, 0.0));
+        assert!(board.later("need-hunger", 10.0));
+        assert!(board.notices().is_empty());
+        assert!(!board.update(&state, 10.0 + 19.0 * MINUTE), "still cooling");
+        assert!(board.update(&state, 10.0 + 20.0 * MINUTE), "the cooldown is over");
+    }
+
+    #[test]
+    fn clear_all_starts_every_cooldown() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.70;
+        state.needs.thirst = 0.70;
+        assert!(board.update(&state, 0.0));
+        assert!(board.clear(5.0));
+        assert!(board.notices().is_empty());
+        assert!(!board.update(&state, 5.0 + 14.0 * MINUTE), "thirst still cooling");
+        assert!(!board.update(&state, 5.0 + 14.5 * MINUTE), "hunger still cooling");
+        assert!(board.update(&state, 5.0 + 15.0 * MINUTE), "thirst is back");
+    }
+
+    #[test]
+    fn a_need_below_the_release_margin_clears_and_forgets_its_cooldown() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.70;
+        assert!(board.update(&state, 0.0));
+        assert!(board.later("need-hunger", 1.0));
+        state.needs.hunger = 0.10;
+        board.update(&state, 2.0);
+        assert!(board.notices().is_empty(), "nothing to show");
+        state.needs.hunger = 0.70;
+        assert!(board.update(&state, 3.0), "a fresh rise can notify again");
+    }
+
+    #[test]
+    fn at_most_nine_notices_are_kept_newest_first() {
+        let mut board = NoticeBoard::default();
+        for n in 0..6u64 {
+            board.propose("find_files", &json!({ "query": n }), false, n as f64);
+        }
+        assert_eq!(board.notices().len(), 6);
+        let mut state = input();
+        state.needs.hunger = 0.9;
+        state.needs.thirst = 0.9;
+        state.needs.boredom = 0.9;
+        state.needs.social = 0.9;
+        state.needs.fatigue = 0.9;
+        board.update(&state, 10.0);
+        assert_eq!(board.notices().len(), MAX_NOTICES);
+        assert_eq!(board.notices()[0].key, "need-fatigue", "newest first");
+    }
+
+    #[test]
+    fn a_duplicate_key_is_not_added_twice() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.9;
+        assert!(board.update(&state, 0.0));
+        assert!(!board.update(&state, 1.0));
+        assert_eq!(board.notices().len(), 1);
+    }
+
+    #[test]
+    fn unread_counts_until_seen_and_round_trips_through_serde() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.9;
+        board.update(&state, 0.0);
+        assert_eq!(board.unread(), 1);
+        let text = serde_json::to_string(&board).unwrap();
+        let mut restored: NoticeBoard = serde_json::from_str(&text).unwrap();
+        assert_eq!(restored.unread(), 1, "the badge survives a restart");
+        assert!(restored.seen());
+        assert_eq!(restored.unread(), 0);
+        assert!(!restored.seen(), "nothing left to mark");
+    }
+
+    #[test]
+    fn welcome_back_appears_once_per_flag() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.welcome_back = true;
+        assert!(board.update(&state, 0.0));
+        assert_eq!(keys(&board), ["welcome-back"]);
+        assert!(!board.update(&state, 1.0), "the same flag does not add it again");
+    }
+
+    #[test]
+    fn an_offer_waits_for_presence_awake_and_not_quiet() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.offer = Some(OfferInput { id: "7".into(), habit: "terminal > editor > browser".into(), app: "browser".into(), his_idea: true });
+        state.quiet = true;
+        assert!(!board.update(&state, 0.0), "quiet");
+        state.quiet = false;
+        state.activity = Activity::Sleep;
+        assert!(!board.update(&state, 1.0), "asleep");
+        state.activity = Activity::Stand;
+        state.user_here = false;
+        assert!(!board.update(&state, 2.0), "away");
+        state.user_here = true;
+        assert!(board.update(&state, 3.0));
+        assert_eq!(keys(&board), ["offer-7"]);
+        assert_eq!(board.notices()[0].data["his_idea"], true);
+    }
+
+    #[test]
+    fn a_dismissed_offer_never_reopens() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: false });
+        board.update(&state, 0.0);
+        assert!(board.answer_offer("7", true));
+        assert!(board.notices().is_empty());
+        assert!(!board.update(&state, 1.0), "never means never");
+        let mut restored: NoticeBoard = serde_json::from_str(&serde_json::to_string(&board).unwrap()).unwrap();
+        assert!(!restored.update(&state, 2.0), "and it stays dismissed after a restart");
+    }
+
+    #[test]
+    fn a_proposal_lapses_after_ten_minutes() {
+        let mut board = NoticeBoard::default();
+        board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
+        assert!(!board.update(&input(), 599.0));
+        assert!(board.update(&input(), 601.0));
+        assert!(board.notices().is_empty());
+    }
+
+    #[test]
+    fn a_proposal_becomes_a_result_card() {
+        let mut board = NoticeBoard::default();
+        let (key, _) = board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
+        let result = board.resolve_proposal(&key, true, "found", 5.0).expect("a result card");
+        assert!(board.proposal(&key).is_none(), "the proposal is gone");
+        let card = board.notice(&result).unwrap();
+        assert_eq!(card.kind, NoticeKind::Result);
+        assert_eq!(card.data["skill"], "find_files");
+        assert_eq!(card.data["ok"], true);
+        assert_eq!(card.data["code"], "found");
+    }
+
+    #[test]
+    fn quiet_mode_records_and_marks_the_card() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.quiet = true;
+        state.needs.hunger = 0.9;
+        assert!(board.update(&state, 0.0));
+        assert!(board.notices()[0].quiet);
+        assert_eq!(board.notices()[0].kind, NoticeKind::Need);
+    }
+}

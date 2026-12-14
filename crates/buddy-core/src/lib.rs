@@ -13,6 +13,7 @@ pub mod language;
 pub mod model;
 pub mod mood;
 pub mod needs;
+pub mod notices;
 pub mod patterns;
 pub mod perception;
 pub mod personality;

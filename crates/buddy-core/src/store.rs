@@ -31,6 +31,11 @@ const JOURNAL_KEPT: i64 = 5_000;
 
 const BACKUPS_KEPT: usize = 7;
 
+/// State documents the export never carries: a permission may hold a command the person typed,
+/// and a notice may hold the object of a spoken request. Both are personal, and neither belongs
+/// in a file meant to be handed to someone.
+const EXPORT_EXCLUDED: [&str; 2] = ["permissions", "notices"];
+
 pub struct Store {
     conn: Connection,
     path: PathBuf,
@@ -186,6 +191,9 @@ impl Store {
         let mut stmt = self.conn.prepare("SELECT key, value FROM state ORDER BY key")?;
         for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
             let (key, value) = row?;
+            if EXPORT_EXCLUDED.contains(&key.as_str()) {
+                continue;
+            }
             state.insert(key, serde_json::from_str(&value).unwrap_or(Value::Null));
         }
         let mut journal = self.recent_journal(usize::MAX >> 1)?;
@@ -486,5 +494,21 @@ mod tests {
     fn calendar_dates() {
         assert_eq!(civil_date(0), (1970, 1, 1));
         assert_eq!(civil_date(1_794_441_600), (2026, 11, 12));
+    }
+
+    // The export walks every state key; permissions may hold a command the person typed, and
+    // notices may hold the object of a spoken request. Neither leaves the machine in the file.
+    #[test]
+    fn the_export_never_carries_permissions_or_notices() {
+        let path = temp_db("export-exclusions");
+        let store = Store::open(&path).unwrap();
+        store.save("permissions", &json!({ "commands": ["echo secret"] }), 0).unwrap();
+        store.save("notices", &json!({ "notices": [{ "key": "need-hunger" }] }), 0).unwrap();
+        store.save("identity", &Identity { name: "Buddy".into(), born_at: 1 }, 0).unwrap();
+        let export = store.export(10).unwrap();
+        assert!(export["state"].get("permissions").is_none(), "no permissions in the export");
+        assert!(export["state"].get("notices").is_none(), "no notices in the export");
+        assert_eq!(export["state"]["identity"]["name"], "Buddy", "the rest is still there");
+        assert!(!export.to_string().contains("echo secret"), "the command text never leaves");
     }
 }
