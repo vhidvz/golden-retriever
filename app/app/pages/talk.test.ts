@@ -191,6 +191,33 @@ describe("Talk", () => {
     wrapper.unmount();
   });
 
+  it("never preselects a paid model when no local model is available", async () => {
+    const paidOnly = {
+      ...OVERVIEW,
+      local: { ...OVERVIEW.local, models: [] },
+      routes: {
+        local: { state: "blocked", blocker: "local_runtime_not_running" },
+        time_pass: { state: "ready" },
+        metered: { state: "ready" },
+      },
+    };
+    apiMock.aiOverview.mockResolvedValue(paidOnly);
+    apiMock.talk.mockResolvedValue({ heard: heard("unknown"), answer: null });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+
+    // No model is chosen for the person: a first question cannot spend by accident.
+    expect((wrapper.find("select").element as HTMLSelectElement).value).toBe("");
+    // The paid models are still offered to choose.
+    expect(wrapper.findAll("select option").map((option) => (option.element as HTMLOptionElement).value)).toContain("remote:cloud-large");
+
+    await send(wrapper, "hello there");
+    expect(apiMock.talk).toHaveBeenCalledWith("hello there", [], null, expect.any(String), expect.any(Function));
+
+    wrapper.unmount();
+  });
+
   it("grows the answer as it streams and keeps the partial on stop", async () => {
     let emit!: (event: unknown) => void;
     let resolve!: (outcome: unknown) => void;

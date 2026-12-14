@@ -91,8 +91,9 @@ onMounted(() => {
     .aiOverview()
     .then((view) => {
       overview.value = view;
-      // The free local model is the default; nothing that spends money is chosen for you.
-      choice.value = choices.value.find((c) => c.access === "local")?.key ?? choices.value[0]?.key ?? "";
+      // Only a free local model is chosen automatically; a paid route stays for the person to
+      // pick, so a first question can never spend money without a choice.
+      choice.value = choices.value.find((c) => c.access === "local")?.key ?? "";
     })
     .catch(() => {
       failure.value = "internal";
@@ -165,7 +166,7 @@ function send(): void {
     .then((outcome) => {
       const turn = messages.value[messages.value.length - 1];
       if (turn && turn.from === "person") turn.heard = outcome.heard;
-      const answer = streaming.value ?? outcome.answer;
+      const answer = outcome.answer ?? streaming.value;
       if (answer !== null && answer.trim() !== "") {
         messages.value.push({ from: "panel", text: answer });
       }

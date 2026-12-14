@@ -116,6 +116,11 @@ pub(crate) async fn talk_in(
     request_id: &str,
     send: &(dyn Fn(ModelEvent) + Send + Sync),
 ) -> Result<TalkOutcome, CmdError> {
+    let text = text.trim();
+    if text.is_empty() {
+        // Nothing to hear: the chat commands refuse an empty prompt, and so does this one.
+        return Err(CmdError::new("invalid_request"));
+    }
     let heard = hear(state, text);
     let answer = match (route.as_deref(), model.as_deref()) {
         (Some(route), Some(model)) if asks_the_model(&heard.heard) => match models::plan_for(state, route, model) {
@@ -159,12 +164,9 @@ mod tests {
     use crate::paths::Paths;
     use crate::ports::SystemClock;
     use buddy_ai::ModelEvent;
+    use http_stub::{Reply, Stub};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    /// A loopback address nothing listens on.
-    const DEAD_LOCAL: &str = "http://127.0.0.1:9";
 
     struct TempDir(PathBuf);
 
@@ -219,106 +221,41 @@ mod tests {
         }
     }
 
-    /// A path-aware local runtime: lists one model, answers `/api/show` without tools, and
-    /// streams a two-part answer on `/api/chat`. Every request is recorded.
-    #[derive(Clone, Default)]
-    struct LocalStub {
-        seen: Arc<Mutex<Vec<(String, String)>>>,
+    /// One reply that satisfies both the version and the tags read: `refresh` asks for them
+    /// concurrently, and the stub answers connections in order, so the two must be
+    /// interchangeable.
+    fn runtime_listing() -> Reply {
+        Reply::json(200, r#"{"version":"0.5.0","models":[{"name":"gemma4:e4b"}]}"#)
     }
 
-    impl LocalStub {
-        async fn start() -> (String, LocalStub) {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let stub = LocalStub::default();
-            let seen = Arc::clone(&stub.seen);
-            tokio::spawn(async move {
-                loop {
-                    let Ok((mut socket, _)) = listener.accept().await else { return };
-                    let (path, body) = read_request(&mut socket).await;
-                    seen.lock().unwrap_or_else(|p| p.into_inner()).push((path.clone(), body));
-                    let reply = if path.ends_with("/api/version") {
-                        json_reply(r#"{"version":"0.5.0"}"#)
-                    } else if path.ends_with("/api/tags") {
-                        json_reply(r#"{"models":[{"name":"gemma4:e4b"}]}"#)
-                    } else if path.ends_with("/api/show") {
-                        json_reply(r#"{"capabilities":["completion"]}"#)
-                    } else if path.ends_with("/api/chat") {
-                        let ndjson = [
-                            "{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n",
-                            "{\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":false}\n",
-                            "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":2}\n",
-                        ]
-                        .concat();
-                        stream_reply("application/x-ndjson", &ndjson)
-                    } else {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string()
-                    };
-                    let _ = socket.write_all(reply.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                }
-            });
-            (base, stub)
-        }
-
-        fn requests(&self) -> Vec<(String, String)> {
-            self.seen.lock().unwrap_or_else(|p| p.into_inner()).clone()
-        }
-
-        fn paths(&self) -> Vec<String> {
-            self.requests().into_iter().map(|(path, _)| path).collect()
-        }
-
-        fn chat_bodies(&self) -> Vec<String> {
-            self.requests().into_iter().filter(|(path, _)| path.ends_with("/api/chat")).map(|(_, body)| body).collect()
-        }
+    /// The model's capabilities, without tools, so the round offers no registry.
+    fn capabilities() -> Reply {
+        Reply::json(200, r#"{"capabilities":["completion"]}"#)
     }
 
-    async fn read_request(socket: &mut tokio::net::TcpStream) -> (String, String) {
-        let mut buf = Vec::new();
-        let mut chunk = [0u8; 4096];
-        let header_end = loop {
-            let n = socket.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                return (String::new(), String::new());
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos + 4;
-            }
-        };
-        let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
-        let path = head.lines().next().and_then(|line| line.split_whitespace().nth(1)).unwrap_or_default().to_owned();
-        let length: usize = head
-            .lines()
-            .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
-            .and_then(|(_, value)| value.trim().parse().ok())
-            .unwrap_or(0);
-        let mut body = buf[header_end..].to_vec();
-        while body.len() < length {
-            let n = socket.read(&mut chunk).await.unwrap_or(0);
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        (path, String::from_utf8_lossy(&body).into_owned())
+    /// One local answer, streamed in two parts, as the runtime sends it.
+    fn answer() -> Reply {
+        Reply::stream(
+            "application/x-ndjson",
+            &["{\"message\":{\"role\":\"assistant\",\"content\":\"Hel\"},\"done\":false}\n\
+               {\"message\":{\"role\":\"assistant\",\"content\":\"lo\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":5,\"eval_count\":2}\n"],
+        )
     }
 
-    fn json_reply(body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())
+    /// A local runtime that lists one model, then answers `/api/show` and `/api/chat`.
+    async fn local_runtime() -> Stub {
+        Stub::start(vec![runtime_listing(), runtime_listing(), capabilities(), answer()]).await
     }
 
-    fn stream_reply(content_type: &str, body: &str) -> String {
-        format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nConnection: close\r\n\r\n{body}")
+    fn chat_bodies(stub: &Stub) -> Vec<String> {
+        stub.requests().into_iter().filter(|request| request.path.ends_with("/api/chat")).map(|request| request.body_text()).collect()
     }
 
     #[tokio::test]
     async fn a_cue_with_no_route_acts_and_never_calls_the_model() {
         let dir = TempDir::new();
-        let (base, stub) = LocalStub::start().await;
-        let state = state(&dir, &base);
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
         let events = Events::default();
         let send = |event| events.send(event);
 
@@ -329,14 +266,14 @@ mod tests {
         assert!(outcome.heard.strength.is_some());
         assert!(matches!(outcome.heard.message.as_str(), "obeyed" | "puzzled"));
         assert_eq!(outcome.answer, None, "a cue needs no model");
-        assert!(stub.paths().is_empty(), "no model request at all: {:?}", stub.paths());
+        assert!(stub.requests().is_empty(), "no model request at all: {:?}", stub.requests());
     }
 
     #[tokio::test]
     async fn a_remember_line_stores_the_memory_and_needs_no_model() {
         let dir = TempDir::new();
-        let (base, stub) = LocalStub::start().await;
-        let state = state(&dir, &base);
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
         let events = Events::default();
         let send = |event| events.send(event);
 
@@ -348,15 +285,15 @@ mod tests {
         assert_eq!(memory.source, "told");
         assert_eq!(outcome.heard.message, "remembered");
         assert_eq!(outcome.answer, None);
-        assert!(stub.paths().is_empty());
+        assert!(stub.requests().is_empty());
         assert_eq!(state.life.memories().unwrap().len(), 1, "stored once, through the seam");
     }
 
     #[tokio::test]
     async fn a_question_with_a_route_returns_the_model_answer_and_streams_it() {
         let dir = TempDir::new();
-        let (base, stub) = LocalStub::start().await;
-        let state = state(&dir, &base);
+        let stub = local_runtime().await;
+        let state = state(&dir, &stub.base);
         crate::models::refresh(&state).await;
         let events = Events::default();
         let send = |event| events.send(event);
@@ -368,8 +305,9 @@ mod tests {
         assert_eq!(outcome.answer.as_deref(), Some("Hello"));
         assert_eq!(events.deltas(), ["Hel", "lo"], "the streaming reaches the page");
         assert!(events.all().iter().any(|event| matches!(event, ModelEvent::Finished { .. })));
-        assert_eq!(stub.chat_bodies().len(), 1);
-        let body: serde_json::Value = serde_json::from_str(&stub.chat_bodies()[0]).unwrap();
+        let bodies = chat_bodies(&stub);
+        assert_eq!(bodies.len(), 1);
+        let body: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         assert!(body["messages"][0]["content"].as_str().unwrap().contains("What's the weather like?"), "the person's words reach the model");
     }
 
@@ -394,8 +332,8 @@ mod tests {
     #[tokio::test]
     async fn a_question_uses_the_visible_transcript_within_the_cap() {
         let dir = TempDir::new();
-        let (base, _stub) = LocalStub::start().await;
-        let state = state(&dir, &base);
+        let stub = local_runtime().await;
+        let state = state(&dir, &stub.base);
         crate::models::refresh(&state).await;
         let events = Events::default();
         let send = |event| events.send(event);
@@ -403,8 +341,8 @@ mod tests {
 
         talk_in(&state, "and now?", history, Some("local".into()), Some("gemma4:e4b".into()), "req-history", &send).await.unwrap();
 
-        let body = &_stub.chat_bodies()[0];
-        let value: serde_json::Value = serde_json::from_str(body).unwrap();
+        let bodies = chat_bodies(&stub);
+        let value: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
         let prompt = value["messages"][0]["content"].as_str().unwrap();
         assert!(prompt.contains("panel: an earlier answer"));
         assert!(prompt.ends_with("person: and now?"));
@@ -414,8 +352,8 @@ mod tests {
     #[tokio::test]
     async fn a_cue_is_not_also_sent_to_the_model() {
         let dir = TempDir::new();
-        let (base, stub) = LocalStub::start().await;
-        let state = state(&dir, &base);
+        let stub = local_runtime().await;
+        let state = state(&dir, &stub.base);
         crate::models::refresh(&state).await;
         let events = Events::default();
         let send = |event| events.send(event);
@@ -423,14 +361,15 @@ mod tests {
         let outcome = talk_in(&state, "sit", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-cue-route", &send).await.unwrap();
 
         assert_eq!(outcome.answer, None);
-        assert!(stub.chat_bodies().is_empty(), "the cue never also reaches the model");
-        assert!(!stub.paths().iter().any(|path| path.ends_with("/api/chat")));
+        assert!(chat_bodies(&stub).is_empty(), "the cue never also reaches the model");
+        assert!(!stub.requests().iter().any(|request| request.path.ends_with("/api/chat")));
     }
 
     #[tokio::test]
     async fn an_unusable_route_still_reports_the_understanding() {
         let dir = TempDir::new();
-        let state = state(&dir, DEAD_LOCAL);
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
         let events = Events::default();
         let send = |event| events.send(event);
 
@@ -439,5 +378,21 @@ mod tests {
 
         assert_eq!(outcome.heard.heard, Heard::Unknown);
         assert_eq!(outcome.answer, None, "no model, but the words still count");
+        assert!(stub.requests().is_empty(), "an unknown model is refused before any request");
+    }
+
+    #[tokio::test]
+    async fn empty_words_are_refused_and_never_reach_the_model() {
+        let dir = TempDir::new();
+        let stub = local_runtime().await;
+        let state = state(&dir, &stub.base);
+        crate::models::refresh(&state).await;
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let error = talk_in(&state, "   ", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-empty", &send).await.unwrap_err();
+
+        assert_eq!(error.code, "invalid_request");
+        assert!(chat_bodies(&stub).is_empty(), "an empty prompt runs no model turn");
     }
 }
