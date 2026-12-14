@@ -85,6 +85,7 @@ export const en = {
     feedback: { praise: "Praise", treat: "Treat", correct: "Not quite", quiet: "Quiet" },
     forget: "Forget",
     forgot: "Forgotten",
+    waitingLink: "See it in Notices.",
     quick: {
       sit: "sit",
       come: "come",
@@ -111,6 +112,10 @@ export const en = {
       agreed: "He agreed.",
       declined: "He understood, and declined.",
       task: "He understood it as a request for the computer.",
+      task_done: "He did it.",
+      task_failed: "That did not work.",
+      task_waiting: "He is waiting for your answer.",
+      task_denied: "He was told not to do that.",
       called: "He heard his name.",
       chat: "He's listening.",
       unknown: "He heard a question.",
@@ -510,6 +515,7 @@ export const en = {
     later: "Later",
     dismiss: "Dismiss",
     unread: "{count} unread",
+    ago: "{age} ago",
     quiet: "Quiet mode is on; the cards wait here.",
     need: {
       hunger: { title: "My bowl is looking empty", body: "Could we get some dinner? I will sit nicely." },

@@ -86,6 +86,7 @@ export const fa: Dictionary = {
     feedback: { praise: "تشویق", treat: "جایزه", correct: "نه، اینطور نه", quiet: "ساکت" },
     forget: "فراموش کن",
     forgot: "فراموش شد",
+    waitingLink: "در اعلان‌ها ببینید.",
     quick: {
       sit: "بشین",
       come: "بیا",
@@ -111,6 +112,10 @@ export const fa: Dictionary = {
       agreed: "موافقت کرد.",
       declined: "فهمید و قبول نکرد.",
       task: "آن را درخواستی برای رایانه فهمید.",
+      task_done: "انجامش داد.",
+      task_failed: "آن کار نشد.",
+      task_waiting: "منتظر پاسخ شماست.",
+      task_denied: "به او گفته‌اید این کار را نکند.",
       called: "نامش را شنید.",
       chat: "گوش می‌دهد.",
       unknown: "پرسشی شنید.",
@@ -499,6 +504,7 @@ export const fa: Dictionary = {
     later: "بعداً",
     dismiss: "بستن",
     unread: "{count} خوانده‌نشده",
+    ago: "{age} پیش",
     quiet: "حالت ساکت روشن است؛ کارت‌ها اینجا می‌مانند.",
     need: {
       hunger: { title: "کاسه‌ام خالی به نظر می‌رسد", body: "می‌شود شام بگیریم؟ قشنگ می‌نشینم." },

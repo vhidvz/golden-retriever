@@ -1,13 +1,31 @@
 <script setup lang="ts">
-import { computed, onMounted, watchEffect } from "vue";
-import { direction } from "~/lib/i18n";
+import { computed, onMounted, onUnmounted, ref, watchEffect } from "vue";
+import { api, type NoticesView } from "~/lib/api";
+import { direction, formatNumber } from "~/lib/i18n";
 import { initialize, useI18n } from "~/composables/useI18n";
+
+type NavItem = { to: string; label: string; badge?: number };
 
 const route = useRoute();
 const { lang, t } = useI18n();
 
-const nav = computed(() => [
+const unread = ref(0);
+let timer: number | undefined;
+
+// The badge is a convenience: a missing read (a test's mock, an older bridge) or a failed
+// one leaves it as it was, and the page itself shows the cards.
+async function loadUnread(): Promise<void> {
+  try {
+    const view = await (api.noticesList?.() ?? Promise.resolve<NoticesView | null>(null));
+    if (view) unread.value = view.unread;
+  } catch {
+    // The next poll tries again.
+  }
+}
+
+const nav = computed<NavItem[]>(() => [
   { to: "/", label: t.value.nav.home },
+  { to: "/notices", label: t.value.nav.notices, badge: unread.value },
   { to: "/talk", label: t.value.nav.talk },
   { to: "/train", label: t.value.nav.train },
   { to: "/journal", label: t.value.nav.journal },
@@ -28,8 +46,27 @@ watchEffect(() => {
   document.title = t.value.appName;
 });
 
+// A self-scheduling timeout, not an interval: the account page's own poll is the interval in
+// this shell, and one shared badge must not look like a second account poll.
+function schedulePoll(): void {
+  timer = window.setTimeout(async () => {
+    await loadUnread();
+    if (timer !== undefined) schedulePoll();
+  }, 2000);
+}
+
 onMounted(() => {
-  if (import.meta.client) initialize();
+  if (!import.meta.client) return;
+  initialize();
+  void loadUnread();
+  schedulePoll();
+});
+
+onUnmounted(() => {
+  if (timer !== undefined) {
+    window.clearTimeout(timer);
+    timer = undefined;
+  }
 });
 </script>
 
@@ -45,7 +82,7 @@ onMounted(() => {
         :class="{ active: isActive(item.to) }"
         :aria-current="isActive(item.to) ? 'page' : undefined"
       >
-        {{ item.label }}
+        {{ item.label }}<span v-if="item.badge" class="badge">{{ formatNumber(lang, item.badge) }}</span>
       </NuxtLink>
     </nav>
     <main class="content">

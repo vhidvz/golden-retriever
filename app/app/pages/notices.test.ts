@@ -1,0 +1,212 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, type VueWrapper } from "@vue/test-utils";
+import { mountSuspended } from "@nuxt/test-utils/runtime";
+import App from "~/app.vue";
+
+const apiMock = vi.hoisted(() => ({
+  lifeStatus: vi.fn(),
+  noticesList: vi.fn(),
+  noticesSeen: vi.fn(),
+  noticesAction: vi.fn(),
+  setupInfo: vi.fn(),
+  setLanguage: vi.fn(),
+}));
+
+vi.mock("~/lib/api", () => ({
+  api: {
+    lifeStatus: apiMock.lifeStatus,
+    noticesList: apiMock.noticesList,
+    noticesSeen: apiMock.noticesSeen,
+    noticesAction: apiMock.noticesAction,
+    setupInfo: apiMock.setupInfo,
+    setLanguage: apiMock.setLanguage,
+  },
+  errorCode: () => "internal",
+}));
+
+const SETUP = {
+  settings_file: "",
+  settings_file_exists: false,
+  model_gateway: { state: "configured" },
+  payment_gateway: { state: "configured" },
+  identity: { state: "configured" },
+  language: "en",
+};
+
+const STATUS = {
+  state: { name: "Rex", activity: "stand", quiet: false, privacy: false, hidden: false, age_days: 1, stage: "puppy", food_out: false, water_out: false },
+  needs: { fatigue: 0.1, hunger: 0.2, thirst: 0.3, boredom: 0.4, social: 0.5, itch: 0.6, stiffness: 0.7 },
+  asleep_by_user: false,
+  show_desktop_dog: false,
+  data_dir: "/tmp/buddy",
+};
+
+const NOW = Math.floor(Date.now() / 1000);
+
+const NEED = {
+  key: "need-hunger",
+  kind: "need",
+  created: NOW - 180,
+  read: false,
+  quiet: false,
+  data: { need: "hunger", value: 0.8 },
+};
+
+const PROPOSAL = {
+  key: "proposal-1",
+  kind: "proposal",
+  created: NOW - 60,
+  read: false,
+  quiet: false,
+  data: { skill: "make_note", arguments: { text: "buy milk" } },
+};
+
+const RESULT = {
+  key: "result-2",
+  kind: "result",
+  created: NOW - 30,
+  read: false,
+  quiet: false,
+  data: { skill: "make_note", arguments: { text: "buy milk" }, ok: true, code: "noted" },
+};
+
+function view(notices: unknown[]) {
+  return { notices, unread: 0, quiet: false };
+}
+
+/** The notice whose heading is `title`. */
+function notice(wrapper: VueWrapper, title: string) {
+  const found = wrapper.findAll("article.notice").find((card) => card.find("h3").text() === title);
+  expect(found, title).toBeDefined();
+  return found!;
+}
+
+/** Sets the shared language through the Settings page, as a person would. */
+async function setLanguage(label: "English" | "فارسی"): Promise<void> {
+  const settings = await mountSuspended(App, { route: "/settings" });
+  await flushPromises();
+  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
+  expect(radio).toBeDefined();
+  await radio!.trigger("click");
+  await flushPromises();
+  settings.unmount();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  apiMock.setupInfo.mockResolvedValue(SETUP);
+  apiMock.lifeStatus.mockResolvedValue(STATUS);
+  apiMock.noticesList.mockResolvedValue(view([]));
+  apiMock.noticesSeen.mockResolvedValue(view([]));
+  apiMock.noticesAction.mockResolvedValue(view([]));
+  apiMock.setLanguage.mockResolvedValue(undefined);
+});
+
+describe("Notices", () => {
+  it("shows a need card with its action and Later", async () => {
+    apiMock.noticesList.mockResolvedValue(view([NEED]));
+    apiMock.noticesSeen.mockResolvedValue(view([NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "My bowl is looking empty");
+    expect(card.text()).toContain("Could we get some dinner?");
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Feed", "Later"]);
+    wrapper.unmount();
+  });
+
+  it("runs a need action", async () => {
+    apiMock.noticesList.mockResolvedValue(view([NEED]));
+    apiMock.noticesSeen.mockResolvedValue(view([NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    await notice(wrapper, "My bowl is looking empty").findAll("button").find((button) => button.text() === "Feed")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("need-hunger", "feed");
+    expect(wrapper.findAll("article.notice")).toHaveLength(0);
+    expect(wrapper.text()).toContain("He has not needed anything yet.");
+    wrapper.unmount();
+  });
+
+  it("shows a proposal with Run and Not now, and runs it", async () => {
+    apiMock.noticesList.mockResolvedValue(view([PROPOSAL]));
+    apiMock.noticesSeen.mockResolvedValue(view([PROPOSAL]));
+    apiMock.noticesAction.mockResolvedValue(view([RESULT]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "He is waiting for your answer");
+    expect(card.text()).toContain("note down “buy milk”");
+    await card.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("proposal-1", "run");
+    expect(notice(wrapper, "He did it.").text()).toContain("Make a note");
+    wrapper.unmount();
+  });
+
+  it("clears all the cards", async () => {
+    apiMock.noticesList.mockResolvedValue(view([NEED, PROPOSAL]));
+    apiMock.noticesSeen.mockResolvedValue(view([NEED, PROPOSAL]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    await wrapper.findAll("button").find((button) => button.text() === "Clear all")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("", "clear");
+    expect(wrapper.findAll("article.notice")).toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it("marks the cards seen when the page opens", async () => {
+    apiMock.noticesList.mockResolvedValue(view([NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+    expect(apiMock.noticesSeen).toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("announces a new card politely", async () => {
+    vi.useFakeTimers();
+    apiMock.noticesList.mockResolvedValueOnce(view([]));
+    apiMock.noticesSeen.mockResolvedValue(view([]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    apiMock.noticesList.mockResolvedValue(view([NEED]));
+    await vi.advanceTimersByTimeAsync(2000);
+    await flushPromises();
+
+    expect(wrapper.find(".sr-only").text()).toContain("My bowl is looking empty");
+    wrapper.unmount();
+    vi.useRealTimers();
+  });
+
+  it("shows the unread count as text in the sidebar", async () => {
+    apiMock.noticesList.mockResolvedValue({ notices: [], unread: 2, quiet: false });
+    const wrapper = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+
+    const noticelink = wrapper.findAll("nav.sidebar a").find((link) => link.text().includes("Notices"))!;
+    expect(noticelink.text()).toContain("2");
+    wrapper.unmount();
+  });
+
+  it("renders in Persian, right to left, with Persian digits", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.noticesList.mockResolvedValue(view([NEED]));
+    apiMock.noticesSeen.mockResolvedValue(view([NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(wrapper.text()).toContain("اعلان‌ها");
+    expect(wrapper.text()).toContain("کاسه‌ام خالی به نظر می‌رسد");
+    expect(wrapper.text()).toMatch(/[۰-۹]/);
+    expect(wrapper.text()).not.toContain("My bowl is looking empty");
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+});

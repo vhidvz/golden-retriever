@@ -10,6 +10,7 @@ const apiMock = vi.hoisted(() => ({
   lifeAction: vi.fn(),
   rename: vi.fn(),
   aiOverview: vi.fn(),
+  noticesList: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -20,6 +21,7 @@ vi.mock("~/lib/api", () => ({
     lifeAction: apiMock.lifeAction,
     rename: apiMock.rename,
     aiOverview: apiMock.aiOverview,
+    noticesList: apiMock.noticesList,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -97,6 +99,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
+  apiMock.noticesList.mockResolvedValue({ notices: [], unread: 0, quiet: false });
   apiMock.setLanguage.mockResolvedValue(undefined);
   // The Talk page reads the routes and models when it mounts; the sidebar test needs no more.
   apiMock.aiOverview.mockResolvedValue({
@@ -112,13 +115,14 @@ beforeEach(() => {
 });
 
 describe("The sidebar", () => {
-  it("lists the eight pages in order, each pointing at its route", async () => {
+  it("lists the nine pages in order, each pointing at its route", async () => {
     const wrapper = await mountSuspended(App, { route: "/" });
     await flushPromises();
 
     const links = sidebarLinks(wrapper);
     expect(links.map((link) => link.text())).toEqual([
       "Home",
+      "Notices",
       "Talk",
       "Train",
       "Journal",
@@ -127,7 +131,7 @@ describe("The sidebar", () => {
       "Account",
       "Settings",
     ]);
-    expect(links.map(href)).toEqual(["/", "/talk", "/train", "/journal", "/skills", "/models", "/account", "/settings"]);
+    expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/skills", "/models", "/account", "/settings"]);
 
     wrapper.unmount();
   });
@@ -155,6 +159,7 @@ describe("The sidebar", () => {
     await flushPromises();
     expect(sidebarLinks(wrapper).map((link) => link.text())).toEqual([
       "خانه",
+      "اعلان‌ها",
       "گفتگو",
       "آموزش",
       "دفترچه",

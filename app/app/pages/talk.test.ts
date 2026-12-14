@@ -12,6 +12,7 @@ const apiMock = vi.hoisted(() => ({
   aiCancel: vi.fn(),
   trainingFeedback: vi.fn(),
   memoryForget: vi.fn(),
+  skillUndo: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -23,6 +24,7 @@ vi.mock("~/lib/api", () => ({
     aiCancel: apiMock.aiCancel,
     trainingFeedback: apiMock.trainingFeedback,
     memoryForget: apiMock.memoryForget,
+    skillUndo: apiMock.skillUndo,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -93,6 +95,7 @@ beforeEach(() => {
   apiMock.aiCancel.mockResolvedValue(undefined);
   apiMock.trainingFeedback.mockResolvedValue({ heard: { kind: "praise" }, trick: null, strength: null, memory: null, message: "praised" });
   apiMock.memoryForget.mockResolvedValue(true);
+  apiMock.skillUndo.mockResolvedValue({ skill: "make_note", ok: true, code: "note_taken_back", data: {}, detail: "", can_undo: false });
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -391,5 +394,49 @@ describe("Talk", () => {
     wrapper.unmount();
 
     await setLanguage("English");
+  });
+
+  it("says a spoken request is waiting and links to the notices", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("task_waiting", { heard: { kind: "task", detail: { request: "make a note that buy milk", skill: "make_note", argument: "buy milk" } } }),
+      answer: null,
+      task: { state: "waiting", proposal: "proposal-1" },
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "make a note that buy milk");
+
+    const text = wrapper.text();
+    expect(text).toContain("He is waiting for your answer.");
+    expect(text).toContain("See it in Notices.");
+    const link = wrapper.findAll("a").find((anchor) => anchor.text() === "See it in Notices.");
+    expect(link?.attributes("href")).toContain("notices");
+    wrapper.unmount();
+  });
+
+  it("shows what a spoken request did, with its output and undo", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("task_done", { heard: { kind: "task", detail: { request: "make a note that buy milk", skill: "make_note", argument: "buy milk" } } }),
+      answer: null,
+      task: {
+        state: "ran",
+        result: { skill: "make_note", ok: true, code: "noted", data: {}, detail: "- 2026-12-14 10:00 buy milk", can_undo: true },
+      },
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "make a note that buy milk");
+
+    expect(wrapper.text()).toContain("He did it.");
+    expect(wrapper.text()).toContain("buy milk");
+    const undo = wrapper.findAll("button").find((button) => button.text() === "Undo");
+    expect(undo).toBeDefined();
+    await undo!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillUndo).toHaveBeenCalled();
+    expect(wrapper.findAll("button").some((button) => button.text() === "Undo")).toBe(false);
+    wrapper.unmount();
   });
 });

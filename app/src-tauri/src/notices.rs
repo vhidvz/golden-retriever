@@ -40,17 +40,18 @@ fn notices_action_with(
     opener: &dyn crate::ports::Opener,
     app: Option<&AppHandle>,
 ) -> Result<NoticesView, CmdError> {
-    let notice = state.life.notice(key).ok_or_else(|| CmdError::new("unknown_notice"))?;
     state.life.journal("notice_action", &json!({ "key": key, "action": action }));
+    if action == "clear" {
+        state.life.notice_clear();
+        return Ok(view(state));
+    }
+    let notice = state.life.notice(key).ok_or_else(|| CmdError::new("unknown_notice"))?;
     match action {
         "later" => {
             state.life.notice_later(key);
         }
         "dismiss" => {
             state.life.notice_remove(key);
-        }
-        "clear" => {
-            state.life.notice_clear();
         }
         "feed" | "water" | "play" | "pet" | "sleep" if notice.kind == NoticeKind::Need => {
             let Some(app) = app else { return Err(CmdError::new("internal")) };

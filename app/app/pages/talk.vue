@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, errorCode, type AiOverview, type ChatLine, type HearOutcome } from "~/lib/api";
+import { api, errorCode, type AiOverview, type ChatLine, type HearOutcome, type TaskOutcome } from "~/lib/api";
 import { fill, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Target = { route: "local" | "remote"; model: string };
 type Access = "local" | "time_pass" | "metered";
 type Choice = { key: string; label: string; target: Target; access: Access };
-type Turn = { from: "person" | "panel"; text: string; heard?: HearOutcome | null };
+type Turn = { from: "person" | "panel"; text: string; heard?: HearOutcome | null; task?: TaskOutcome | null };
 type FeedbackAction = "praise" | "treat" | "correct" | "quiet";
 
 const { lang, t } = useI18n();
@@ -130,6 +130,16 @@ function stripWords(heard: HearOutcome | null | undefined): string {
   return t.value.talk.heard[heard.message] ?? t.value.talk.heard.unknown ?? "";
 }
 
+/** Takes back the change a spoken request made. */
+function undoTask(turn: Turn): void {
+  api
+    .skillUndo()
+    .then((result) => {
+      if (turn.task?.state === "ran") turn.task.result = result;
+    })
+    .catch(() => {});
+}
+
 /** Forgets the memory the strip holds, when it is still there. */
 function forget(turn: Turn): void {
   const memory = turn.heard?.memory;
@@ -176,7 +186,10 @@ function send(): void {
     })
     .then((outcome) => {
       const turn = messages.value[messages.value.length - 1];
-      if (turn && turn.from === "person") turn.heard = outcome.heard;
+      if (turn && turn.from === "person") {
+        turn.heard = outcome.heard;
+        turn.task = outcome.task;
+      }
       const answer = outcome.answer ?? streaming.value;
       if (answer !== null && answer.trim() !== "") {
         messages.value.push({ from: "panel", text: answer });
@@ -255,6 +268,17 @@ const failureMessage = computed(() => {
           <button type="button" class="link" @click="forget(message)">{{ t.talk.forget }}</button>
         </template>
       </p>
+      <template v-if="message.task">
+        <div v-if="message.task.state === 'ran'">
+          <pre v-if="message.task.result.detail" class="detail" dir="auto">{{ message.task.result.detail }}</pre>
+          <button v-if="message.task.result.can_undo" type="button" class="link" @click="undoTask(message)">
+            {{ t.skills.last.undo }}
+          </button>
+        </div>
+        <p v-else-if="message.task.state === 'waiting'" class="muted small">
+          <NuxtLink to="/notices">{{ t.talk.waitingLink }}</NuxtLink>
+        </p>
+      </template>
     </div>
     <!-- Sighted users read the growing answer; the polite region above is the accessible copy. -->
     <div v-if="streaming !== null" class="message panel live" aria-hidden="true">
