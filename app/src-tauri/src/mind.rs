@@ -183,9 +183,17 @@ fn training_teach_in(state: &AppState, cue: &str, trick: &str) -> Result<Trainin
     if !TRICKS.contains(&trick) {
         return Err(CmdError::new("invalid_request"));
     }
-    let cue = language::normalise(cue);
+    let mut cue = language::normalise(cue);
     if cue.is_empty() {
         return Err(CmdError::new("invalid_request"));
+    }
+    // The instinct row is keyed by the trick's id, and a built-in phrase is understood as that
+    // id. Teaching the phrase as its own cue would add a second, never-matched row, so a phrase
+    // that is the trick's own cue upgrades the instinct row instead.
+    if let Some((_, _, phrase)) = TRICKS_INFO.iter().find(|(id, _, _)| *id == trick)
+        && cue == language::normalise(phrase)
+    {
+        cue = trick.to_string();
     }
     state.life.teach(&cue, trick);
     Ok(training_view(&state.life.training()))
@@ -241,9 +249,14 @@ fn training_feedback_in(state: &AppState, kind: &str) -> Result<HearOutcome, Cmd
         "stop" => Heard::Stop,
         _ => return Err(CmdError::new("invalid_request")),
     };
-    let message = message_for(&heard, false).to_string();
     let outputs = state.life.hear(heard.clone());
     let (trick, strength) = feedback_change(&outputs);
+    // Praise, a treat and a correction claim they trained the last cue. When nothing changed
+    // (no recent cue, the window passed, or he is asleep), say so instead of claiming success.
+    // Quiet and Stop are commands, not training, so their own words stay.
+    let trains = matches!(kind, "praise" | "treat" | "correct");
+    let message =
+        if trains && trick.is_none() && strength.is_none() { "nothing_to_train".to_string() } else { message_for(&heard, false).to_string() };
     Ok(HearOutcome { heard, trick, strength, memory: None, message })
 }
 
@@ -427,6 +440,22 @@ mod tests {
     }
 
     #[test]
+    fn teaching_a_built_in_phrase_upgrades_its_instinct_row_instead_of_adding_one() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let view = training_teach_in(&state, "Roll over", "roll_over").unwrap();
+
+        // The instinct row is keyed by the trick id; the taught phrase must not add a second
+        // row for the same trick (which no cue would ever match).
+        let rows: Vec<_> = view.known.iter().filter(|w| w.trick == "roll_over").collect();
+        assert_eq!(rows.len(), 1, "one row for roll_over, not the instinct row plus a taught one");
+        assert_eq!(rows[0].cue, "roll_over", "the built-in phrase is stored as the trick id");
+        assert_eq!(rows[0].source, Source::Taught, "the instinct row was upgraded");
+        assert!(rows[0].strength >= 0.55);
+        assert!(!view.known.iter().any(|w| w.cue == "roll over"), "the phrase is never a key of its own");
+    }
+
+    #[test]
     fn forgetting_a_taught_cue_returns_it_to_instinct() {
         let dir = TempDir::new();
         let state = state(&dir);
@@ -481,6 +510,25 @@ mod tests {
         assert!(after > before);
 
         assert!(training_feedback_in(&state, "pet").is_err(), "a kind of feedback he does not know is refused");
+    }
+
+    #[test]
+    fn feedback_with_nothing_to_train_says_so_instead_of_claiming_success() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        // No cue has been heard, so praise changes nothing.
+        let feedback = training_feedback_in(&state, "praise").unwrap();
+        assert_eq!(feedback.trick, None);
+        assert_eq!(feedback.strength, None);
+        assert_eq!(feedback.message, "nothing_to_train");
+
+        // A correction with nothing to correct is the same.
+        let correction = training_feedback_in(&state, "correct").unwrap();
+        assert_eq!(correction.message, "nothing_to_train");
+
+        // Quiet and Stop are commands, not training, so they keep their own words.
+        assert_eq!(training_feedback_in(&state, "quiet").unwrap().message, "hushed");
+        assert_eq!(training_feedback_in(&state, "stop").unwrap().message, "stopped");
     }
 
     #[test]

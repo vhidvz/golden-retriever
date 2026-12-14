@@ -113,9 +113,15 @@ function fillQuick(key: (typeof quickKeys)[number]): void {
   input.value = quickPhrase(key);
 }
 
-/** The cue's own words, when the words were a cue. */
+/**
+ * The cue's own words, when the words were a cue. A built-in cue arrives as the trick's
+ * internal id, so it is shown by its friendly name; a taught cue is the person's own words
+ * and is shown as typed.
+ */
 function cueOf(heard: HearOutcome | null | undefined): string | null {
-  return heard && heard.heard.kind === "cue" ? heard.heard.detail : null;
+  if (!heard || heard.heard.kind !== "cue") return null;
+  const detail = heard.heard.detail;
+  return t.value.train.tricks[detail] ?? detail;
 }
 
 /** The strip's sentence: the core's code, worded in the reader's language. */

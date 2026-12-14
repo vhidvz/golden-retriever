@@ -104,6 +104,7 @@ export const en = {
       called: "He heard his name.",
       chat: "He's listening.",
       unknown: "He heard a question.",
+      nothing_to_train: "Nothing to train right now.",
     } as Record<string, string>,
   },
   train: {

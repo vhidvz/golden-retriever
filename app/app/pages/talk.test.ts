@@ -131,11 +131,29 @@ describe("Talk", () => {
     await send(wrapper, "sit");
 
     const strip = wrapper.find(".strip").text();
-    expect(strip).toContain("sit");
+    // The built-in cue's internal id is shown by its friendly name.
+    expect(strip).toContain("Sit");
     expect(strip).toContain("He did it.");
     expect(strip).toContain(formatPercent("en", 0.4));
     // A cue never shows a model answer.
     expect(wrapper.find(".message.panel").exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it("shows a built-in cue by its friendly name, never its internal token", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("obeyed", { heard: { kind: "cue", detail: "roll_over" }, trick: "roll_over", strength: 0.45 }),
+      answer: null,
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "roll over");
+
+    const strip = wrapper.find(".strip").text();
+    expect(strip).toContain("“Roll over”");
+    expect(strip).not.toContain("roll_over");
 
     wrapper.unmount();
   });
@@ -350,6 +368,26 @@ describe("Talk", () => {
     expect(text).toContain(formatPercent("fa", 0.4));
     expect(text).not.toContain("He did it.");
     expect(text).toMatch(/[۰-۹]/);
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+
+  it("shows a built-in cue by its Persian name, never its internal token", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.talk.mockResolvedValue({
+      heard: heard("obeyed", { heard: { kind: "cue", detail: "roll_over" }, trick: "roll_over", strength: 0.45 }),
+      answer: null,
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "غلت بزن");
+
+    const strip = wrapper.find(".strip").text();
+    expect(strip).toContain("غلت بزن");
+    expect(strip).not.toContain("roll_over");
     wrapper.unmount();
 
     await setLanguage("English");

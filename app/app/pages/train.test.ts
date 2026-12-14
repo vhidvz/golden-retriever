@@ -11,6 +11,7 @@ const apiMock = vi.hoisted(() => ({
   rename: vi.fn(),
   trainingState: vi.fn(),
   trainingTeach: vi.fn(),
+  trainingHear: vi.fn(),
   trainingForget: vi.fn(),
   trainingFeedback: vi.fn(),
   memoriesList: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock("~/lib/api", () => ({
     rename: apiMock.rename,
     trainingState: apiMock.trainingState,
     trainingTeach: apiMock.trainingTeach,
+    trainingHear: apiMock.trainingHear,
     trainingForget: apiMock.trainingForget,
     trainingFeedback: apiMock.trainingFeedback,
     memoriesList: apiMock.memoriesList,
@@ -94,6 +96,7 @@ beforeEach(() => {
   apiMock.rename.mockResolvedValue(STATUS);
   apiMock.trainingState.mockResolvedValue(TRAINING);
   apiMock.trainingTeach.mockResolvedValue(TRAINING);
+  apiMock.trainingHear.mockResolvedValue(outcome("obeyed", { heard: { kind: "cue", detail: "bang" }, trick: "sit", strength: 0.55 }));
   apiMock.trainingForget.mockResolvedValue(TRAINING);
   apiMock.trainingFeedback.mockResolvedValue(outcome("praised"));
   apiMock.memoriesList.mockResolvedValue(MEMORIES);
@@ -162,9 +165,60 @@ describe("Train", () => {
     await flushPromises();
 
     expect(apiMock.trainingTeach).toHaveBeenCalledWith("Bang!", "roll_over");
+    // Teaching alone does not arm feedback: the cue is heard right after, so praise reaches it.
+    expect(apiMock.trainingHear).toHaveBeenCalledWith("Bang!");
     const note = wrapper.find(".teach-note").text();
     expect(note).toContain("Bang!");
     expect(note).toContain("Roll over");
+
+    wrapper.unmount();
+  });
+
+  it("arms the cue it just taught, so the next praise changes its strength", async () => {
+    apiMock.trainingTeach.mockResolvedValue(TRAINING);
+    apiMock.trainingHear.mockResolvedValue(
+      outcome("obeyed", { heard: { kind: "cue", detail: "bang" }, trick: "sit", strength: 0.55 }),
+    );
+    apiMock.trainingFeedback.mockResolvedValue(outcome("praised", { trick: "sit", strength: 0.62 }));
+
+    const wrapper = await mountSuspended(App, { route: "/train" });
+    await flushPromises();
+
+    await wrapper.find(".teach select").setValue("sit");
+    await wrapper.find(".teach input").setValue("Bang!");
+    await wrapper.find(".teach").trigger("submit");
+    await flushPromises();
+
+    // The hear is what sets the core's last cue; without it the feedback would act on nothing.
+    expect(apiMock.trainingHear).toHaveBeenCalledWith("Bang!");
+
+    await wrapper.findAll(".feedback button")[0]!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.trainingFeedback).toHaveBeenLastCalledWith("praise");
+    const note = wrapper.find(".feedback-note").text();
+    expect(note).toContain("He took the praise.");
+    expect(note).toContain("Sit");
+    expect(note).toContain(formatPercent("en", 0.62));
+
+    wrapper.unmount();
+  });
+
+  it("does not claim the cue was learned when he could not be called to hear it", async () => {
+    apiMock.trainingTeach.mockResolvedValue(TRAINING);
+    apiMock.trainingHear.mockRejectedValue({ code: "internal" });
+
+    const wrapper = await mountSuspended(App, { route: "/train" });
+    await flushPromises();
+
+    await wrapper.find(".teach select").setValue("sit");
+    await wrapper.find(".teach input").setValue("Bang!");
+    await wrapper.find(".teach").trigger("submit");
+    await flushPromises();
+
+    // No success note: the feedback loop was not armed, so the teach is not finished.
+    expect(wrapper.find(".teach-note").exists()).toBe(false);
+    expect(wrapper.find("[role='alert']").exists()).toBe(true);
 
     wrapper.unmount();
   });

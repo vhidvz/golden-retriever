@@ -147,19 +147,25 @@ function useBuiltinCue(): void {
 
 function teach(): void {
   const words = cue.value.trim();
-  if (!words || !trick.value) return;
+  const chosen = trick.value;
+  if (!words || !chosen) return;
   teachError.value = null;
   teachNote.value = null;
   busy.value = true;
   api
-    .trainingTeach(words, trick.value)
+    .trainingTeach(words, chosen)
     .then((value) => {
-      const learned = trickName(trick.value);
       training.value = value;
-      teachNote.value = fill(t.value.train.taught, { cue: words, trick: learned });
-      cue.value = "";
+      // Teaching stores the pairing, but praise and corrections act on the cue he last heard.
+      // Hear the new cue now, so the next feedback reaches this pairing instead of nothing.
+      return api.trainingHear(words).then(() => {
+        teachNote.value = fill(t.value.train.taught, { cue: words, trick: trickName(chosen) });
+        cue.value = "";
+      });
     })
     .catch((e) => {
+      // A failed hear means the feedback buttons are not armed, so do not claim the cue was
+      // learned end to end; the words stay in the field for another try.
       teachError.value = errorCode(e);
     })
     .finally(() => {

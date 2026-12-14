@@ -45,5 +45,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scratching and tail-chasing repeat, and stretches, shakes, rolls and turns span the activity. @vhidvz
 - A release without baked pictures draws the vector dog; the development fixture is not drawn. @vhidvz
 - Stale look events no longer replay after the overlay wakes from hidden or ducked. @vhidvz
+- The Talk strip shows a built-in cue by its friendly name, never its internal token. @vhidvz
+- Praise and corrections train the cue just taught, and say when there is nothing to train. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main

@@ -104,6 +104,7 @@ export const fa: Dictionary = {
       called: "نامش را شنید.",
       chat: "گوش می‌دهد.",
       unknown: "پرسشی شنید.",
+      nothing_to_train: "الان چیزی برای تمرین نیست.",
     } as Record<string, string>,
   },
   train: {
