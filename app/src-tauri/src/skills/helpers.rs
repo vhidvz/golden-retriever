@@ -10,7 +10,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 const MAX_TIMEOUT_SECS: u64 = 600;
 
@@ -299,9 +300,7 @@ fn argv_for(
     Ok((program, argv, cwd))
 }
 
-/// Exactly what a run would execute, without executing it.
-pub fn dry_run(helper: &Helper, values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
-    let raw = helper.dry_run.as_ref().unwrap_or(&helper.command);
+fn preview_of(helper: &Helper, raw: &[String], values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
     let (_program, argv, cwd) = argv_for(helper, raw, values, permissions)?;
     Ok(HelperPreview {
         helper: helper.name.clone(),
@@ -311,6 +310,16 @@ pub fn dry_run(helper: &Helper, values: &BTreeMap<String, String>, permissions: 
         risk: helper.risk.clone(),
         verify: helper.verify.clone(),
     })
+}
+
+/// The manifest's dry-run command, or its command when it names none.
+pub fn dry_run(helper: &Helper, values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
+    preview_of(helper, helper.dry_run.as_ref().unwrap_or(&helper.command), values, permissions)
+}
+
+/// The argv that the approval sheet shows and the run must execute; a dry run may differ.
+pub fn command_preview(helper: &Helper, values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
+    preview_of(helper, &helper.command, values, permissions)
 }
 
 /// Runs the helper, then its verification; the output is the detail the page shows.
@@ -344,42 +353,45 @@ fn execute(
         command.args(&argv[1..]).current_dir(&cwd);
         command
     };
-    let child = command
+    let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| SkillFailure::new("helper_failed", format!("{label}: {error}")))?;
-    let pid = child.id();
-    // The same pipe rule as a command: read while the helper runs, never after it exits.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    let output = match rx.recv_timeout(Duration::from_secs(helper.timeout_secs)) {
-        Ok(Ok(output)) => {
-            let _ = waiter.join();
-            output
+    let stdout = child.stdout.take().ok_or_else(|| SkillFailure::new("helper_failed", "no stdout pipe"))?;
+    let stderr = child.stderr.take().ok_or_else(|| SkillFailure::new("helper_failed", "no stderr pipe"))?;
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let err = Arc::new(Mutex::new(Vec::new()));
+    let out_thread = platform::spawn_reader(stdout, Arc::clone(&out));
+    let err_thread = platform::spawn_reader(stderr, Arc::clone(&err));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(error) => {
+                platform::stop_child(&mut child);
+                return Err(SkillFailure::new("helper_failed", error.to_string()));
+            }
         }
-        Ok(Err(error)) => {
-            let _ = waiter.join();
-            return Err(SkillFailure::new("helper_failed", error.to_string()));
-        }
-        Err(_) => {
-            platform::stop_by_pid(pid);
-            let _ = rx.recv_timeout(Duration::from_secs(1));
+        if started.elapsed() > Duration::from_secs(helper.timeout_secs) {
+            platform::stop_child(&mut child);
+            let _ = platform::collected(&out, &err, &out_thread, &err_thread);
             return Err(SkillFailure::new("helper_timeout", label));
         }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&output.stderr));
+    let (stdout, stderr) = platform::collected(&out, &err, &out_thread, &err_thread);
+    let mut text = String::from_utf8_lossy(&stdout).into_owned();
+    text.push_str(&String::from_utf8_lossy(&stderr));
     let text = platform::cut(&text, 4_000);
-    if output.status.success() {
+    if status.success() {
         Ok(text)
     } else {
         let code = if label == "verify" { "helper_verify_failed" } else { "helper_failed" };
-        let exit = output.status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
-        Err(SkillFailure::new(code, format!("exit {exit}: {text}")))
+        let exit = status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
+        Err(SkillFailure::new(code, format!("{exit}: {text}")))
     }
 }
 

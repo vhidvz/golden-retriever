@@ -231,15 +231,18 @@ impl Skills {
         if helper.sandbox && !helpers::sandbox_available() {
             return Err(SkillFailure::new("sandbox_unavailable", name));
         }
-        // The approval is bound to exactly what the preview showed. A manifest edited between
-        // the ask and the yes produces a different approval and is refused, never run unseen.
-        let preview = helpers::dry_run(&helper, values, permissions)?;
+        // The approval is bound to exactly the command that will run (not the manifest's dry
+        // run), its folder, its verification and its timeout. A manifest edited between the ask
+        // and the yes produces a different approval and is refused, never run unseen.
+        let preview = helpers::command_preview(&helper, values, permissions)?;
         let approval = json!({
             "helper": name,
             "values": values,
             "argv": preview.argv.clone(),
             "cwd": preview.cwd.clone(),
             "sandbox": preview.sandbox,
+            "verify": preview.verify,
+            "timeout_secs": helper.timeout_secs,
         });
         if !confirmed {
             *self.pending.lock().unwrap_or_else(|p| p.into_inner()) =
@@ -627,7 +630,7 @@ mod tests {
         let path = helpers.join("echo.json");
         fs::write(
             &path,
-            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#,
         )
         .unwrap();
         let mut values = BTreeMap::new();
@@ -637,7 +640,7 @@ mod tests {
         // the argv that would run, so nothing runs.
         fs::write(
             &path,
-            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","changed","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","changed","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#,
         )
         .unwrap();
         let error = state.skills.helper_run("echo", &values, true, &state.life.permissions()).unwrap_err();
@@ -664,7 +667,7 @@ mod tests {
         fs::create_dir_all(&helpers).unwrap();
         fs::write(
             helpers.join("echo.json"),
-            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#,
         )
         .unwrap();
         let mut values = BTreeMap::new();

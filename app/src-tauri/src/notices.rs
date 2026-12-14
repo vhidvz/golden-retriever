@@ -69,6 +69,10 @@ fn notices_action_with(
                     state.life.journal_skill(&result.skill, result.ok);
                     state.life.notice_record_result(&proposal.skill, &proposal.arguments, result.ok, &result.code);
                 }
+                Err(failure) if failure.code == "busy" => {
+                    // Another skill is still running: put the request back rather than spend it.
+                    state.life.notice_propose(&proposal.skill, &proposal.arguments);
+                }
                 Err(failure) => {
                     // The code only: a command's own output never reaches the log through here.
                     warning!("proposal {}: {}", proposal.skill, failure.code);

@@ -4,9 +4,15 @@
 use super::SkillFailure;
 use buddy_core::language::normalise;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// How much of one pipe is kept before the rest is read and thrown away. A command cannot make
+/// the app hold more than this, however much it writes.
+const OUTPUT_PER_PIPE: usize = 16_384;
 
 /// An installed application, as the Start Menu or a desktop entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,66 +202,103 @@ pub fn run_command(command: &str, timeout: Duration) -> Result<String, SkillFail
         let _ = command;
         return Err(SkillFailure::new("command_failed", "this platform has no shell"));
     }
-    let child = shell
+    let mut child = shell
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| SkillFailure::new("command_failed", e.to_string()))?;
-    let pid = child.id();
-    // `wait_with_output` reads both pipes while the child runs, so a busy child cannot block on
-    // a full pipe. The wait lives on its own thread; the timer kills the process by its id.
-    let (tx, rx) = std::sync::mpsc::channel();
-    let waiter = std::thread::spawn(move || {
-        let _ = tx.send(child.wait_with_output());
-    });
-    let output = match rx.recv_timeout(timeout) {
-        Ok(Ok(output)) => {
-            let _ = waiter.join();
-            output
+    let stdout = child.stdout.take().ok_or_else(|| SkillFailure::new("command_failed", "no stdout pipe"))?;
+    let stderr = child.stderr.take().ok_or_else(|| SkillFailure::new("command_failed", "no stderr pipe"))?;
+    let out = Arc::new(Mutex::new(Vec::new()));
+    let err = Arc::new(Mutex::new(Vec::new()));
+    let out_thread = spawn_reader(stdout, Arc::clone(&out));
+    let err_thread = spawn_reader(stderr, Arc::clone(&err));
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {}
+            Err(e) => {
+                stop_child(&mut child);
+                return Err(SkillFailure::new("command_failed", e.to_string()));
+            }
         }
-        Ok(Err(e)) => {
-            let _ = waiter.join();
-            return Err(SkillFailure::new("command_failed", e.to_string()));
-        }
-        Err(_) => {
-            // On Windows this kills the tree; on Linux the shell. A grandchild holding the pipe
-            // may keep the waiter alive; the app continues, and the timeout is still reported.
-            stop_by_pid(pid);
-            let _ = rx.recv_timeout(Duration::from_secs(1));
+        if started.elapsed() > timeout {
+            // The child is still alive here, so the kill names a live process, never a reused id.
+            stop_child(&mut child);
+            let _ = collected(&out, &err, &out_thread, &err_thread);
             return Err(SkillFailure::new("command_timeout", String::new()));
         }
+        std::thread::sleep(Duration::from_millis(50));
     };
-    let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
-    said.push_str(&String::from_utf8_lossy(&output.stderr));
+    let (stdout, stderr) = collected(&out, &err, &out_thread, &err_thread);
+    let mut said = String::from_utf8_lossy(&stdout).into_owned();
+    said.push_str(&String::from_utf8_lossy(&stderr));
     let said = cut(&said, 4_000);
-    if output.status.success() {
+    if status.success() {
         Ok(said)
     } else {
-        let code = output.status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
-        Err(SkillFailure::new("command_failed", format!("exit {code}: {said}")))
+        let code = status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
+        Err(SkillFailure::new("command_failed", format!("{code}: {said}")))
     }
 }
 
-/// Stops a process, and on Windows the tree it started under the shell, by its id.
-pub(crate) fn stop_by_pid(pid: u32) {
+/// Reads one pipe into `sink`, keeping at most [`OUTPUT_PER_PIPE`] bytes and discarding the
+/// rest while draining: the child never blocks on a full pipe, and the app never holds more.
+pub(crate) fn read_into<R: Read>(mut pipe: R, sink: Arc<Mutex<Vec<u8>>>) {
+    let mut buffer = [0u8; 8_192];
+    loop {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                let mut sink = sink.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                let room = OUTPUT_PER_PIPE.saturating_sub(sink.len());
+                if room > 0 {
+                    sink.extend_from_slice(&buffer[..read.min(room)]);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+}
+
+/// Spawns the reader for one pipe.
+pub(crate) fn spawn_reader<R: Read + Send + 'static>(pipe: R, sink: Arc<Mutex<Vec<u8>>>) -> std::thread::JoinHandle<()> {
+    std::thread::spawn(move || read_into(pipe, sink))
+}
+
+/// Gives the readers a moment to finish, then takes what they kept. A descendant that holds
+/// the pipe open may keep them alive; the app continues and the partial output is used.
+pub(crate) fn collected(
+    out: &Arc<Mutex<Vec<u8>>>,
+    err: &Arc<Mutex<Vec<u8>>>,
+    out_thread: &std::thread::JoinHandle<()>,
+    err_thread: &std::thread::JoinHandle<()>,
+) -> (Vec<u8>, Vec<u8>) {
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline && (!out_thread.is_finished() || !err_thread.is_finished()) {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let out = out.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    let err = err.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
+    (out, err)
+}
+
+/// Stops a live process and, on Windows, the tree it started under the shell.
+pub(crate) fn stop_child(child: &mut Child) {
     #[cfg(windows)]
     {
         let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
-    #[cfg(unix)]
-    {
-        let _ = Command::new("kill").args(["-9", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = pid;
-    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 /// Cuts text to `max` characters, with the marker the interface shows.
@@ -328,6 +371,15 @@ mod tests {
         // Far more than a pipe buffer; a read-after-exit would block until the timeout.
         let said = run_command("yes x | head -c 200000", Duration::from_secs(5)).unwrap();
         assert!(said.ends_with("… (cut short)"), "the output is read and then cut");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_output_is_discarded_beyond_the_cap() {
+        // The readers keep 16 KiB and drain the rest; the command finishes and the detail is cut.
+        let said = run_command("yes x | head -c 5000000", Duration::from_secs(5)).unwrap();
+        assert!(said.ends_with("… (cut short)"));
+        assert!(said.chars().count() <= 4_000 + "\n… (cut short)".chars().count());
     }
 
     #[test]
