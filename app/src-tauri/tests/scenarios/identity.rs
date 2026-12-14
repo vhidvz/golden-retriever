@@ -81,6 +81,10 @@ impl testing::Opener for Browser {
         });
         Ok(())
     }
+
+    fn open_path(&self, _path: &std::path::Path) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// The browser's side of the dance: the authorize endpoint redirects to `127.0.0.1`, and the

@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Signing in through the system browser: PKCE, the session kept in the OS credential store, sign-out. @vhidvz
 - Repository checks: CI on Windows and Linux; a vendor-name guard; an opt-in live local-runtime test. @vhidvz
 - The panel gains Talk, Train and Journal: conversation, learning, memories and a JSON export. @vhidvz
+- Nine built-in skills with Allow/Ask/Deny policies, approved folders and an undo for a move or a note. @vhidvz
+- Approved commands are kept word for word and can be revoked; a sensitive skill always asks first. @vhidvz
+- Owner-written helpers run as separate arguments, dry-run first, and every run asks. @vhidvz
+- A Notices page with need, offer and proposal cards, an unread count and quiet mode. @vhidvz
+- A spoken request in Talk runs a look, asks before a change, or waits as a card on Notices. @vhidvz
 
 ### Changed
 
@@ -47,5 +52,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stale look events no longer replay after the overlay wakes from hidden or ducked. @vhidvz
 - The Talk strip shows a built-in cue by its friendly name, never its internal token. @vhidvz
 - Praise and corrections train the cue just taught, and say when there is nothing to train. @vhidvz
+
+### Security
+
+- An export never carries the permissions, an approved command or a notice card. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main
