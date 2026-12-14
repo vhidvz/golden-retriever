@@ -228,9 +228,24 @@ describe("Train", () => {
 
     const text = wrapper.text();
     expect(text).toContain("His memories could not be read. Try again in a moment.");
+    expect(wrapper.find("[role='alert']").exists()).toBe(true);
     // The failure replaces the loading branch; the rest of the page is still there.
     expect(text).not.toContain("Loading…");
     expect(wrapper.find(".teach").exists()).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it("says a failed training read with role=alert instead of staying on loading", async () => {
+    apiMock.trainingState.mockRejectedValue({ code: "internal" });
+
+    const wrapper = await mountSuspended(App, { route: "/train" });
+    await flushPromises();
+
+    const alert = wrapper.find("[role='alert']");
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toBe("His training could not be read. Try again in a moment.");
+    expect(wrapper.text()).not.toContain("Loading…");
 
     wrapper.unmount();
   });

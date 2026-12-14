@@ -138,6 +138,8 @@ describe("Journal", () => {
 
     expect(apiMock.exportData).toHaveBeenCalledTimes(1);
     expect(wrapper.find(".saved").text()).toContain(EXPORTED.path);
+    // The written path is announced politely to a screen reader.
+    expect(wrapper.find(".saved").attributes("aria-live")).toBe("polite");
     expect(wrapper.find(".export [role='alert']").exists()).toBe(false);
 
     wrapper.unmount();

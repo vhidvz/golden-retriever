@@ -243,6 +243,8 @@ describe("Talk", () => {
     emit({ type: "delta", text: "Hel" });
     await flushPromises();
     expect(wrapper.find(".message.panel").text()).toContain("Hel");
+    // The growing answer is announced politely to a screen reader.
+    expect(wrapper.find(".message.panel.live").attributes("aria-live")).toBe("polite");
 
     emit({ type: "delta", text: "lo" });
     await flushPromises();
@@ -259,6 +261,22 @@ describe("Talk", () => {
     await flushPromises();
     expect(wrapper.find(".message.panel").text()).toContain("Hello");
     // The turn ended: Stop is disabled again.
+    expect((wrapper.findAll(".actions button")[1]!.element as HTMLButtonElement).disabled).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it("announces a failed turn with role=alert and ends the turn", async () => {
+    apiMock.talk.mockRejectedValue({ code: "internal" });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "hello there");
+
+    const alert = wrapper.find("[role='alert']");
+    expect(alert.exists()).toBe(true);
+    expect(alert.text()).toContain("Something went wrong on this side.");
+    // The turn ended: Stop is disabled again, so the failure does not look like it is running.
     expect((wrapper.findAll(".actions button")[1]!.element as HTMLButtonElement).disabled).toBe(true);
 
     wrapper.unmount();

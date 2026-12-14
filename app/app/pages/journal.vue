@@ -114,7 +114,7 @@ function runExport(): void {
     <button type="button" :disabled="exporting" @click="runExport">
       {{ exporting ? t.journal.exporting : t.journal.exportAction }}
     </button>
-    <p v-if="exportedPath" class="muted small saved">
+    <p v-if="exportedPath" class="muted small saved" aria-live="polite">
       {{ t.journal.exported }}
       <span dir="ltr">{{ exportedPath }}</span>
     </p>

@@ -23,6 +23,19 @@
   color: var(--ink);
 }
 
+/* Keyboard users get a visible focus on every control and link: the panel is operated with
+   the keyboard as well as the pointer (design §The redesign). Unlayered, so it wins over the
+   component rules below. */
+a:focus-visible,
+button:focus-visible,
+input:focus-visible,
+select:focus-visible,
+textarea:focus-visible,
+[tabindex]:focus-visible {
+  outline: 2px solid var(--amber);
+  outline-offset: 2px;
+}
+
 /* The panel's component classes, ported from the React panel's styles.css. Tailwind's
    preflight supplies the reset; these rules keep the look the pages had before the port.
    They live in the components layer so utilities can still override them per element. */
@@ -228,9 +241,14 @@
     font-variant-numeric: tabular-nums;
   }
 
+  /* One list pattern for the panel's pages: the Models, Train and Journal lists share the
+     same stacked rows. The pages keep their own class names so their tests stay readable. */
   .models,
   .attempts,
-  .activity {
+  .activity,
+  .known,
+  .memories,
+  .days ul {
     list-style: none;
     padding: 0;
     margin: 8px 0 0;
@@ -253,7 +271,10 @@
     font-weight: 600;
   }
 
-  .models li {
+  .models li,
+  .known li,
+  .memories li,
+  .days li {
     display: flex;
     gap: 8px;
     align-items: baseline;

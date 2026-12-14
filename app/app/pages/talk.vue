@@ -238,7 +238,7 @@ const failureMessage = computed(() => {
         </template>
       </p>
     </div>
-    <div v-if="streaming !== null" class="message panel live">
+    <div v-if="streaming !== null" class="message panel live" aria-live="polite">
       <span class="label muted small">{{ t.talk.answerLabel }}</span>
       <p class="answer" dir="auto">{{ streaming }}</p>
     </div>

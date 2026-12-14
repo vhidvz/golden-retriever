@@ -1,0 +1,57 @@
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+// Structural checks over the source, not a mounted page: the dog, the store and the styles
+// are properties of the files themselves, so reading them is the honest test.
+
+/** A file's text, resolved next to this test. */
+function source(file: string): string {
+  return readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf8");
+}
+
+const PAGES = ["talk.vue", "train.vue", "journal.vue"];
+
+describe("The mind pages' structure", () => {
+  it("renders no desktop dog (D-039)", () => {
+    for (const page of PAGES) {
+      expect(source(page), page).not.toContain("DogCanvas");
+    }
+  });
+
+  it("opens no store; the shell is the only database client", () => {
+    for (const page of PAGES) {
+      const text = source(page);
+      // The pages reach the core only through the typed wrappers in ~/lib/api.
+      expect(text, page).toContain('from "~/lib/api"');
+      expect(text, page).not.toContain("@tauri-apps");
+      expect(text, page).not.toMatch(/rusqlite|SqlitePool|buddy_core/);
+    }
+  });
+
+  it("gives every control a visible focus ring", () => {
+    const css = source("../assets/css/main.css");
+    expect(css).toMatch(/:focus-visible/);
+    for (const selector of [
+      "a:focus-visible",
+      "button:focus-visible",
+      "input:focus-visible",
+      "select:focus-visible",
+      "textarea:focus-visible",
+    ]) {
+      expect(css, selector).toContain(selector);
+    }
+  });
+
+  it("uses one list pattern across the Models, Train and Journal lists", () => {
+    const css = source("../assets/css/main.css");
+    for (const selector of [".known", ".memories", ".days ul"]) {
+      const start = css.indexOf(selector);
+      expect(start, selector).toBeGreaterThan(-1);
+      const open = css.indexOf("{", start);
+      const body = css.slice(open, css.indexOf("}", open));
+      expect(body, selector).toContain("list-style: none");
+      expect(body, selector).toContain("display: flex");
+    }
+  });
+});

@@ -107,10 +107,7 @@ impl Store {
     /// Keeps only the newest `JOURNAL_KEPT` events; the retention the page states is enforced
     /// here, when the store opens.
     fn prune_journal(&self) -> Result<()> {
-        self.conn.execute(
-            "DELETE FROM journal WHERE id NOT IN (SELECT id FROM journal ORDER BY id DESC LIMIT ?1)",
-            params![JOURNAL_KEPT],
-        )?;
+        self.conn.execute("DELETE FROM journal WHERE id NOT IN (SELECT id FROM journal ORDER BY id DESC LIMIT ?1)", params![JOURNAL_KEPT])?;
         Ok(())
     }
 

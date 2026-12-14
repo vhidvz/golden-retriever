@@ -21,6 +21,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Connection settings from `gateways.json`; no built-in addresses; placeholder hosts refused. @vhidvz
 - Signing in through the system browser: PKCE, the session kept in the OS credential store, sign-out. @vhidvz
 - Repository checks: CI on Windows and Linux; a vendor-name guard; an opt-in live local-runtime test. @vhidvz
+- The panel gains Talk, Train and Journal: conversation, learning, memories and a JSON export. @vhidvz
 
 ### Changed
 
