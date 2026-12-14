@@ -18,6 +18,9 @@ const input = ref("");
 const messages = ref<Turn[]>([]);
 // The answer as it streams; committed to `messages` when the turn ends, so a stop keeps it.
 const streaming = ref<string | null>(null);
+// The text in the persistent polite region. The region exists from mount, so a screen reader
+// hears the deltas (and an answer that arrives with no deltas) instead of a node inserted late.
+const announced = ref("");
 const running = ref(false);
 const failure = ref<string | null>(null);
 const toolLines = ref<string[]>([]);
@@ -141,6 +144,7 @@ function send(): void {
   input.value = "";
   messages.value.push({ from: "person", text, heard: null });
   streaming.value = null;
+  announced.value = "";
   toolLines.value = [];
   feedbackNote.value = null;
   failure.value = null;
@@ -152,6 +156,7 @@ function send(): void {
       switch (event.type) {
         case "delta":
           streaming.value = (streaming.value ?? "") + event.text;
+          announced.value = streaming.value;
           break;
         case "tool_used":
           toolLines.value.push(t.value.models.toolUsed);
@@ -170,6 +175,9 @@ function send(): void {
       if (answer !== null && answer.trim() !== "") {
         messages.value.push({ from: "panel", text: answer });
       }
+      // A turn that answered with no deltas never touched `streaming`; writing the answer
+      // into the persistent region is what announces it. A streamed one is already there.
+      if (streaming.value === null && answer && answer.trim() !== "") announced.value = answer;
       streaming.value = null;
       running.value = false;
       requestId = null;
@@ -177,6 +185,7 @@ function send(): void {
     .catch((e) => {
       failure.value = errorCode(e);
       streaming.value = null;
+      announced.value = "";
       running.value = false;
       requestId = null;
     });
@@ -222,6 +231,9 @@ const failureMessage = computed(() => {
   </section>
 
   <section class="card talk-conversation">
+    <!-- Persistent from mount, so the stream (and a no-delta answer) is announced; a live
+         region inserted with its text is not. Each delta is announced, not the whole answer. -->
+    <p class="sr-only" aria-live="polite" aria-atomic="false">{{ announced }}</p>
     <p v-if="messages.length === 0 && streaming === null" class="muted">{{ t.talk.inputPlaceholder }}</p>
     <div v-for="(message, index) in messages" :key="index" class="message" :class="message.from">
       <span class="label muted small">{{ message.from === "person" ? t.talk.youLabel : t.talk.answerLabel }}</span>
@@ -238,7 +250,8 @@ const failureMessage = computed(() => {
         </template>
       </p>
     </div>
-    <div v-if="streaming !== null" class="message panel live" aria-live="polite">
+    <!-- Sighted users read the growing answer; the polite region above is the accessible copy. -->
+    <div v-if="streaming !== null" class="message panel live" aria-hidden="true">
       <span class="label muted small">{{ t.talk.answerLabel }}</span>
       <p class="answer" dir="auto">{{ streaming }}</p>
     </div>

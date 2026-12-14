@@ -43,6 +43,16 @@ describe("The mind pages' structure", () => {
     }
   });
 
+  it("keeps the live regions in the accessibility tree, hidden but not display:none", () => {
+    const css = source("../assets/css/main.css");
+    const start = css.indexOf(".sr-only");
+    expect(start).toBeGreaterThan(-1);
+    const open = css.indexOf("{", start);
+    const body = css.slice(open, css.indexOf("}", open));
+    expect(body).toContain("position: absolute");
+    expect(body).not.toContain("display: none");
+  });
+
   it("uses one list pattern across the Models, Train and Journal lists", () => {
     const css = source("../assets/css/main.css");
     for (const selector of [".known", ".memories", ".days ul"]) {

@@ -36,6 +36,21 @@ textarea:focus-visible,
   outline-offset: 2px;
 }
 
+/* Visually hidden but kept in the accessibility tree: the persistent live regions that
+   announce the streaming answer and the export result. Never `display: none`, which would
+   take the region out of the tree and silence it. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
 /* The panel's component classes, ported from the React panel's styles.css. Tailwind's
    preflight supplies the reset; these rules keep the look the pages had before the port.
    They live in the components layer so utilities can still override them per element. */

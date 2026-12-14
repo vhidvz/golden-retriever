@@ -81,6 +81,13 @@ function runExport(): void {
       exporting.value = false;
     });
 }
+
+/** What the polite region announces: the saved path, or the failure in the reader's words. */
+const exportAnnouncement = computed(() => {
+  if (exportedPath.value) return `${t.value.journal.exported} ${exportedPath.value}`;
+  if (exportFailed.value) return t.value.journal.exportFailed;
+  return "";
+});
 </script>
 
 <template>
@@ -114,10 +121,13 @@ function runExport(): void {
     <button type="button" :disabled="exporting" @click="runExport">
       {{ exporting ? t.journal.exporting : t.journal.exportAction }}
     </button>
-    <p v-if="exportedPath" class="muted small saved" aria-live="polite">
+    <!-- Persistent from mount, so the result (a path or a failure) is announced; a region
+         inserted together with its text is not. -->
+    <p class="sr-only" aria-live="polite" aria-atomic="true">{{ exportAnnouncement }}</p>
+    <p v-if="exportedPath" class="muted small saved">
       {{ t.journal.exported }}
       <span dir="ltr">{{ exportedPath }}</span>
     </p>
-    <p v-if="exportFailed" role="alert" class="warn">{{ t.journal.exportFailed }}</p>
+    <p v-if="exportFailed" class="warn">{{ t.journal.exportFailed }}</p>
   </section>
 </template>

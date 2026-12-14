@@ -133,13 +133,18 @@ describe("Journal", () => {
     const wrapper = await mountSuspended(App, { route: "/journal" });
     await flushPromises();
 
+    // The polite region is in the page before the export runs, so its result is announced.
+    const live = wrapper.find(".export [aria-live='polite']");
+    expect(live.exists()).toBe(true);
+    expect(live.text()).toBe("");
+
     await wrapper.find(".export button").trigger("click");
     await flushPromises();
 
     expect(apiMock.exportData).toHaveBeenCalledTimes(1);
     expect(wrapper.find(".saved").text()).toContain(EXPORTED.path);
-    // The written path is announced politely to a screen reader.
-    expect(wrapper.find(".saved").attributes("aria-live")).toBe("polite");
+    // The written path reaches the persistent polite region.
+    expect(wrapper.find(".export [aria-live='polite']").text()).toContain(EXPORTED.path);
     expect(wrapper.find(".export [role='alert']").exists()).toBe(false);
 
     wrapper.unmount();
@@ -154,7 +159,10 @@ describe("Journal", () => {
     await wrapper.find(".export button").trigger("click");
     await flushPromises();
 
-    expect(wrapper.find(".export [role='alert']").text()).toBe("The export could not be written. Try again in a moment.");
+    // The failure is the export result: announced politely, and stated on the page.
+    const words = "The export could not be written. Try again in a moment.";
+    expect(wrapper.find(".export [aria-live='polite']").text()).toBe(words);
+    expect(wrapper.find(".export .warn").text()).toBe(words);
     expect(wrapper.find(".export button").attributes("disabled")).toBeUndefined();
 
     wrapper.unmount();

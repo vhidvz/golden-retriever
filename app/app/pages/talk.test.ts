@@ -230,6 +230,10 @@ describe("Talk", () => {
 
     const wrapper = await mountSuspended(App, { route: "/talk" });
     await flushPromises();
+    // The polite region is in the page before the first delta, so the stream is announced.
+    const live = wrapper.find("[aria-live='polite']");
+    expect(live.exists()).toBe(true);
+    expect(live.text()).toBe("");
     await send(wrapper, "tell me something");
 
     // Feedback stays available while the model answers.
@@ -243,12 +247,13 @@ describe("Talk", () => {
     emit({ type: "delta", text: "Hel" });
     await flushPromises();
     expect(wrapper.find(".message.panel").text()).toContain("Hel");
-    // The growing answer is announced politely to a screen reader.
-    expect(wrapper.find(".message.panel.live").attributes("aria-live")).toBe("polite");
+    // The growing answer reaches the persistent polite region, delta by delta.
+    expect(wrapper.find("[aria-live='polite']").text()).toContain("Hel");
 
     emit({ type: "delta", text: "lo" });
     await flushPromises();
     expect(wrapper.find(".message.panel").text()).toContain("Hello");
+    expect(wrapper.find("[aria-live='polite']").text()).toContain("Hello");
 
     // Stop asks the shell to cancel, using the request id the page fixed before sending.
     const requestId = apiMock.talk.mock.calls[0]![3];
@@ -262,6 +267,21 @@ describe("Talk", () => {
     expect(wrapper.find(".message.panel").text()).toContain("Hello");
     // The turn ended: Stop is disabled again.
     expect((wrapper.findAll(".actions button")[1]!.element as HTMLButtonElement).disabled).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it("announces an answer that arrives whole, without streaming", async () => {
+    apiMock.talk.mockResolvedValue({ heard: heard("unknown"), answer: "Arrived whole." });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    expect(wrapper.find("[aria-live='polite']").exists()).toBe(true);
+
+    await send(wrapper, "hello there");
+    // No deltas: the answer is written into the persistent region once, so it is announced.
+    expect(wrapper.find("[aria-live='polite']").text()).toContain("Arrived whole.");
+    expect(wrapper.find(".message.panel").text()).toContain("Arrived whole.");
 
     wrapper.unmount();
   });
