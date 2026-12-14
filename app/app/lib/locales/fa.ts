@@ -150,7 +150,7 @@ export const fa: Dictionary = {
     empty: "هنوز اتفاقی نیفتاده است.",
     loadFailed: "دفترچه‌اش خوانده نشد. کمی بعد دوباره امتحان کنید.",
     unknownKind: "چیزی رخ داد",
-    // گونه‌های دفترچه به زبان ساده؛ نام‌های داخلی هرگز به رابط نمی‌رسند.
+    // The journal kinds in plain words; the internal names never reach the interface.
     kinds: {
       born: "به دنیا آمد",
       recovered: "بعد از یک مشکل بازیابی شد",

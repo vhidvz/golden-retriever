@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { api, type JournalRow } from "~/lib/api";
-import { fill, formatDate, formatNumber } from "~/lib/i18n";
+import { fill, formatDate, formatNumber, formatTime } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 // The command's own bound is 5,000; the page reads the most recent sixty (design §Journal).
@@ -44,13 +44,10 @@ const days = computed<Day[]>(() => {
 
 /** The kind in plain words; a kind this version does not know reads as something neutral. */
 function kindLabel(kind: string): string {
-  return t.value.journal.kinds[kind] ?? t.value.journal.unknownKind;
-}
-
-/** The time of day in the reader's digits, minutes kept two-digit. */
-function clock(ts: number): string {
-  const when = new Date(ts * 1000);
-  return `${formatNumber(lang.value, when.getHours())}:${formatNumber(lang.value, when.getMinutes(), 2)}`;
+  const kinds = t.value.journal.kinds;
+  // An own-key check, so a future kind named like an object method still reads as neutral.
+  if (!Object.hasOwn(kinds, kind)) return t.value.journal.unknownKind;
+  return kinds[kind] ?? t.value.journal.unknownKind;
 }
 
 onMounted(() => {
@@ -104,7 +101,7 @@ function runExport(): void {
         <ul>
           <li v-for="row in day.rows" :key="row.id">
             <span class="kind">{{ kindLabel(row.kind) }}</span>
-            <time class="time muted small" :datetime="new Date(row.ts * 1000).toISOString()">{{ clock(row.ts) }}</time>
+            <time class="time muted small" :datetime="new Date(row.ts * 1000).toISOString()">{{ formatTime(lang, row.ts) }}</time>
           </li>
         </ul>
       </section>

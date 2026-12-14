@@ -43,6 +43,14 @@ export function formatDate(lang: Language, unixSeconds: number): string {
   return new Intl.DateTimeFormat(locales[lang], { dateStyle: "long" }).format(new Date(unixSeconds * 1000));
 }
 
+/** A Unix time in seconds as the time of day in the reader's digits: `14:05` or `۱۴:۰۵`. */
+export function formatTime(lang: Language, unixSeconds: number): string {
+  const at = new Date(unixSeconds * 1000);
+  // Integer digits, not fraction digits: the minutes keep their leading zero.
+  const part = (value: number) => new Intl.NumberFormat(locales[lang], { minimumIntegerDigits: 2, maximumFractionDigits: 0 }).format(value);
+  return `${part(at.getHours())}:${part(at.getMinutes())}`;
+}
+
 /** A duration in the largest sensible unit: "3 days", "5 h", "12 min". */
 export function formatDuration(lang: Language, seconds: number): string {
   const unit = (value: number, u: "day" | "hour" | "minute") =>

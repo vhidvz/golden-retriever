@@ -26,6 +26,8 @@ const MIGRATIONS: &[&str] = &[
 
 /// Rows of behaviour kept; older ones are pruned.
 const BEHAVIOUR_KEPT: i64 = 50_000;
+/// Journal events kept; older ones are pruned when the store opens (the design's retention).
+const JOURNAL_KEPT: i64 = 5_000;
 
 const BACKUPS_KEPT: usize = 7;
 
@@ -60,6 +62,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         let store = Self { conn, path: path.to_path_buf(), recovery_note };
         store.migrate()?;
+        store.prune_journal()?;
         Ok(store)
     }
 
@@ -98,6 +101,16 @@ impl Store {
 
     pub fn journal(&self, ts: i64, kind: &str, data: &Value) -> Result<()> {
         self.conn.execute("INSERT INTO journal (ts, kind, data) VALUES (?1, ?2, ?3)", params![ts, kind, data.to_string()])?;
+        Ok(())
+    }
+
+    /// Keeps only the newest `JOURNAL_KEPT` events; the retention the page states is enforced
+    /// here, when the store opens.
+    fn prune_journal(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM journal WHERE id NOT IN (SELECT id FROM journal ORDER BY id DESC LIMIT ?1)",
+            params![JOURNAL_KEPT],
+        )?;
         Ok(())
     }
 
@@ -360,6 +373,22 @@ mod tests {
         let export = store.export(10).unwrap();
         assert_eq!(export["journal"][0]["kind"], "born");
         assert_eq!(export["state"]["identity"]["name"], "Buddy");
+    }
+
+    #[test]
+    fn the_journal_keeps_the_newest_five_thousand_events() {
+        let path = temp_db("journal-retention");
+        {
+            let store = Store::open(&path).unwrap();
+            for index in 0..=JOURNAL_KEPT {
+                store.journal(index, "probe_journal", &json!({ "index": index })).unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let kept = store.recent_journal(usize::MAX >> 1).unwrap();
+        assert_eq!(kept.len(), JOURNAL_KEPT as usize, "one row beyond the limit is pruned on open");
+        assert_eq!(kept.first().unwrap()["data"]["index"], JOURNAL_KEPT, "the newest event stays");
+        assert_eq!(kept.last().unwrap()["data"]["index"], 1, "the oldest event is the one dropped");
     }
 
     #[test]

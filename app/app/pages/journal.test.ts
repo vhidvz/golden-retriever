@@ -45,12 +45,6 @@ const ROWS = [
 
 const EXPORTED = { path: "/tmp/buddy/exports/buddy-2026-12-14.json" };
 
-/** The row's time of day as the page words it: the reader's digits, two-digit minutes. */
-function clock(lang: "en" | "fa", ts: number): string {
-  const when = new Date(ts * 1000);
-  return `${formatNumber(lang, when.getHours())}:${formatNumber(lang, when.getMinutes(), 2)}`;
-}
-
 /** Sets the shared language through the Settings page, as a person would. */
 async function setLanguage(label: "English" | "فارسی"): Promise<void> {
   const settings = await mountSuspended(App, { route: "/settings" });
@@ -102,8 +96,9 @@ describe("Journal", () => {
     expect(text).toContain("You fed him");
     expect(text).toContain("You sent him to sleep");
     expect(text).toContain("You petted him");
-    expect(text).toContain(clock("en", ROWS[0]!.ts));
-    expect(text).toContain(clock("en", ROWS[2]!.ts));
+    // The clock, literally: two-digit hours and minutes in the reader's digits.
+    expect(text).toContain("14:05");
+    expect(text).toContain("20:15");
     // The core's raw kind never reaches the interface.
     expect(text).not.toContain("sent_to_sleep");
 
@@ -201,7 +196,7 @@ describe("Journal", () => {
     expect(text).toContain("به او غذا دادید");
     expect(text).toContain("نوازشش کردید");
     expect(text).toContain(formatNumber("fa", 5_000));
-    expect(text).toContain(clock("fa", ROWS[0]!.ts));
+    expect(text).toContain("۱۴:۰۵");
     expect(text).toMatch(/[۰-۹]/);
     expect(text).not.toContain("You fed him");
     wrapper.unmount();

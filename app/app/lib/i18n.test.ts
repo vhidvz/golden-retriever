@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { attemptStates, requestStates, settlements } from "./api";
-import { dictionaries, fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "./i18n";
+import { dictionaries, fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent, formatTime } from "./i18n";
 
 // Brand names the interface must never show (requirements NFR-BRAND-1). The same list is
 // enforced over the source tree by the superrepo's .scripts/gates/check-ui-brands.mjs.
@@ -88,6 +88,13 @@ describe("formatting", () => {
     expect(persian).toContain("۱۴۰۵");
     expect(persian).not.toBe(formatDate("en", unix));
     expect(formatDate("en", unix)).toContain("2027");
+  });
+
+  it("writes the time of day with two-digit hours and minutes in each language", () => {
+    // Built in local time, so the parts are the same on any machine's zone.
+    const at = Math.floor(new Date(2026, 4, 12, 14, 5).getTime() / 1000);
+    expect(formatTime("en", at)).toBe("14:05");
+    expect(formatTime("fa", at)).toBe("۱۴:۰۵");
   });
 
   it("keeps sub-cent usage costs visible", () => {
