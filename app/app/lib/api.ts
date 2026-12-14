@@ -232,6 +232,8 @@ export interface SkillsState {
   standing: HabitAnswerView[];
   helpers: HelperView[];
   last: SkillResult | null;
+  /** Whether a change can still be taken back, even when the last result was a look. */
+  can_undo: boolean;
 }
 
 /** Exactly what a dry run would execute. */

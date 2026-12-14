@@ -10,6 +10,7 @@ pub mod platform;
 
 pub use commands::{SkillOutcome, Skills, SkillsState};
 
+use crate::paths::write_atomically;
 use crate::ports::Opener;
 use buddy_core::language::normalise;
 use serde::{Deserialize, Serialize};
@@ -271,10 +272,11 @@ fn find_files(query: &str, permissions: &Permissions) -> Result<Executed, SkillF
 
 fn read_file(path: &str, permissions: &Permissions) -> Result<Executed, SkillFailure> {
     let real = permissions.within(Path::new(path))?;
-    let bytes = fs::read(&real).map_err(|error| SkillFailure::new("not_found", format!("{}: {error}", real.display())))?;
-    if bytes.len() > 20_000 {
+    let size = fs::metadata(&real).map_err(|error| SkillFailure::new("not_found", format!("{}: {error}", real.display())))?.len();
+    if size > 20_000 {
         return Err(SkillFailure::new("too_large", real.display().to_string()));
     }
+    let bytes = fs::read(&real).map_err(|error| SkillFailure::new("not_found", format!("{}: {error}", real.display())))?;
     let content = String::from_utf8(bytes).map_err(|_| SkillFailure::new("not_a_text_file", real.display().to_string()))?;
     Ok(done("read_file", "read", json!({ "path": real.display().to_string(), "lines": content.lines().count() }), content, None))
 }
@@ -283,10 +285,18 @@ fn make_note(text: &str, data_dir: &Path) -> Result<Executed, SkillFailure> {
     fs::create_dir_all(data_dir).map_err(|error| SkillFailure::new("note_failed", error.to_string()))?;
     let notes = data_dir.join("notes.md");
     let line = format!("- {} {}", chrono::Local::now().format("%Y-%m-%d %H:%M"), text.replace('\n', " "));
-    let mut all = fs::read_to_string(&notes).unwrap_or_default();
+    // A missing file is a new note; any other read error is a file another program holds or
+    // wrote in a form he cannot read. Starting over would silently lose every earlier note, so
+    // it is a visible failure instead.
+    let mut all = match fs::read_to_string(&notes) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(SkillFailure::new("note_failed", error.to_string())),
+    };
     all.push_str(&line);
     all.push('\n');
-    fs::write(&notes, all).map_err(|error| SkillFailure::new("note_failed", error.to_string()))?;
+    // Write beside and rename over: a crash or a sharing violation leaves the old file whole.
+    write_atomically(&notes, all.as_bytes()).map_err(|error| SkillFailure::new("note_failed", format!("{error:#}")))?;
     Ok(done("make_note", "noted", json!({ "path": notes.display().to_string() }), line.clone(), Some(Undo::DropNote { file: notes, line })))
 }
 
@@ -336,7 +346,7 @@ pub fn undo(what: &Undo) -> Result<SkillResult, SkillFailure> {
             let at = lines.iter().rposition(|known| *known == line).ok_or_else(|| SkillFailure::new("note_not_there", ""))?;
             lines.remove(at);
             let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
-            fs::write(file, text).map_err(|error| SkillFailure::new("undo_failed", error.to_string()))?;
+            write_atomically(file, text.as_bytes()).map_err(|error| SkillFailure::new("undo_failed", format!("{error:#}")))?;
             Ok(SkillResult {
                 skill: "make_note".into(),
                 ok: true,
@@ -476,6 +486,30 @@ mod tests {
         assert!(to.exists() && !from.exists());
         undo(moved.undo.as_ref().unwrap()).unwrap();
         assert!(from.exists() && !to.exists(), "the move is taken back");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_notes_file_is_not_replaced() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, permissions) = sandbox("notes");
+        let opener = TestOpener::new();
+        let data = dir.join("data");
+        fs::create_dir_all(&data).unwrap();
+        let notes = data.join("notes.md");
+        fs::write(&notes, "- old line\n").unwrap();
+        let mut mode = fs::metadata(&notes).unwrap().permissions();
+        mode.set_mode(0o000);
+        fs::set_permissions(&notes, mode).unwrap();
+
+        let error = execute("make_note", &json!({ "text": "new" }), &permissions, &data, &opener).unwrap_err();
+        assert_eq!(error.code, "note_failed");
+
+        let mut mode = fs::metadata(&notes).unwrap().permissions();
+        mode.set_mode(0o600);
+        fs::set_permissions(&notes, mode).unwrap();
+        assert_eq!(fs::read_to_string(&notes).unwrap(), "- old line\n", "the earlier notes survive a read failure");
         let _ = fs::remove_dir_all(dir);
     }
 

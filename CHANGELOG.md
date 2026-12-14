@@ -52,9 +52,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Stale look events no longer replay after the overlay wakes from hidden or ducked. @vhidvz
 - The Talk strip shows a built-in cue by its friendly name, never its internal token. @vhidvz
 - Praise and corrections train the cue just taught, and say when there is nothing to train. @vhidvz
+- A long command or helper output no longer waits for the timeout; it is read and cut to 4,000 characters. @vhidvz
+- Notes are written atomically and survive a locked or unreadable notes file instead of being replaced. @vhidvz
+- A look no longer erases the last change's undo; the Skills page offers the last change to take back. @vhidvz
 
 ### Security
 
 - An export never carries the permissions, an approved command or a notice card. @vhidvz
+- Setting a skill to Deny stops an open confirmation and a waiting card at once. @vhidvz
+- A helper edited after its preview is refused; the approval is bound to the exact argv shown. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main

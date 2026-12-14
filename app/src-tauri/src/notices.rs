@@ -60,19 +60,19 @@ fn notices_action_with(
             state.life.notice_remove(key);
         }
         "run" if notice.kind == NoticeKind::Proposal => {
-            let Some(proposal) = state.life.notice_proposal(key) else { return Err(CmdError::new("unknown_notice")) };
+            // Claim first: a second Run (or a second session) finds no proposal and does nothing.
+            let Some(proposal) = state.life.notice_claim(key) else { return Err(CmdError::new("unknown_notice")) };
             let permissions = state.life.permissions();
             let result = state.skills.run_approved(&proposal.skill, &proposal.arguments, &permissions, opener);
             match result {
                 Ok(result) => {
                     state.life.journal_skill(&result.skill, result.ok);
-                    state.life.notice_resolve(key, result.ok, &result.code);
+                    state.life.notice_record_result(&proposal.skill, &proposal.arguments, result.ok, &result.code);
                 }
                 Err(failure) => {
-                    if !failure.detail.is_empty() {
-                        warning!("proposal {}: {}: {}", proposal.skill, failure.code, failure.detail);
-                    }
-                    state.life.notice_resolve(key, false, failure.code);
+                    // The code only: a command's own output never reaches the log through here.
+                    warning!("proposal {}: {}", proposal.skill, failure.code);
+                    state.life.notice_record_result(&proposal.skill, &proposal.arguments, false, failure.code);
                 }
             }
         }
@@ -210,6 +210,24 @@ mod tests {
         assert!(fs::read_to_string(state.paths.data_dir.join("notes.md")).unwrap().contains("from a proposal"));
         let last = state.skills.last().expect("the full result is on the Skills page");
         assert!(last.ok);
+    }
+
+    #[test]
+    fn a_deny_after_a_proposal_wins() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        let key = state.life.notice_propose("make_note", &json!({ "text": "late" }));
+        let mut permissions = state.life.permissions();
+        permissions.set_policy("make_note", crate::skills::Policy::Deny).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let view = notices_action_with(&state, &key, "run", &opener, None).unwrap();
+        assert!(
+            view.notices.iter().any(|notice| notice.kind == NoticeKind::Result && notice.data["ok"] == false && notice.data["code"] == "denied"),
+            "{:?}",
+            view.notices
+        );
+        assert!(!state.paths.data_dir.join("notes.md").exists(), "a deny is final, even for a waiting card");
     }
 
     #[test]

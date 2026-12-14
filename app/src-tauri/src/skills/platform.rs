@@ -5,8 +5,8 @@ use super::SkillFailure;
 use buddy_core::language::normalise;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 /// An installed application, as the Start Menu or a desktop entry describes it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,50 +196,74 @@ pub fn run_command(command: &str, timeout: Duration) -> Result<String, SkillFail
         let _ = command;
         return Err(SkillFailure::new("command_failed", "this platform has no shell"));
     }
-    let mut child = shell
+    let child = shell
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| SkillFailure::new("command_failed", e.to_string()))?;
-    let started = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(e) => return Err(SkillFailure::new("command_failed", e.to_string())),
+    let pid = child.id();
+    // `wait_with_output` reads both pipes while the child runs, so a busy child cannot block on
+    // a full pipe. The wait lives on its own thread; the timer kills the process by its id.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = match rx.recv_timeout(timeout) {
+        Ok(Ok(output)) => {
+            let _ = waiter.join();
+            output
         }
-        if started.elapsed() > timeout {
-            stop_child(&mut child);
+        Ok(Err(e)) => {
+            let _ = waiter.join();
+            return Err(SkillFailure::new("command_failed", e.to_string()));
+        }
+        Err(_) => {
+            // On Windows this kills the tree; on Linux the shell. A grandchild holding the pipe
+            // may keep the waiter alive; the app continues, and the timeout is still reported.
+            stop_by_pid(pid);
+            let _ = rx.recv_timeout(Duration::from_secs(1));
             return Err(SkillFailure::new("command_timeout", String::new()));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().map_err(|e| SkillFailure::new("command_failed", e.to_string()))?;
+    };
     let mut said = String::from_utf8_lossy(&output.stdout).into_owned();
     said.push_str(&String::from_utf8_lossy(&output.stderr));
     let said = cut(&said, 4_000);
-    if output.status.success() { Ok(said) } else { Err(SkillFailure::new("command_failed", format!("{}: {}", output.status, said))) }
+    if output.status.success() {
+        Ok(said)
+    } else {
+        let code = output.status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
+        Err(SkillFailure::new("command_failed", format!("exit {code}: {said}")))
+    }
 }
 
-/// Stops a command and, on Windows, the tree it started under the shell.
-pub(crate) fn stop_child(child: &mut Child) {
+/// Stops a process, and on Windows the tree it started under the shell, by its id.
+pub(crate) fn stop_by_pid(pid: u32) {
     #[cfg(windows)]
     {
-        let pid = child.id().to_string();
-        let _ = Command::new("taskkill").args(["/T", "/F", "/PID", &pid]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        let _ = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
     }
-    let _ = child.kill();
-    let _ = child.wait();
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill").args(["-9", &pid.to_string()]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = pid;
+    }
 }
 
-/// Cuts text to `max` bytes on a character boundary, with the marker the interface shows.
+/// Cuts text to `max` characters, with the marker the interface shows.
 pub fn cut(text: &str, max: usize) -> String {
-    if text.len() <= max {
+    if text.chars().count() <= max {
         return text.to_string();
     }
-    let end = text.char_indices().take_while(|(at, _)| *at < max).last().map_or(0, |(at, ch)| at + ch.len_utf8());
-    let mut short = text[..end].to_string();
+    let mut short: String = text.chars().take(max).collect();
     short.push_str("\n… (cut short)");
     short
 }
@@ -292,18 +316,26 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_command_that_runs_too_long_is_stopped() {
-        let started = Instant::now();
+        let started = std::time::Instant::now();
         let error = run_command("sleep 5", Duration::from_millis(100)).unwrap_err();
         assert_eq!(error.code, "command_timeout");
         assert!(started.elapsed() < Duration::from_secs(3), "it did not wait for the sleep to end");
     }
 
+    #[cfg(unix)]
     #[test]
-    fn output_is_cut_on_a_character_boundary() {
+    fn a_large_output_does_not_deadlock() {
+        // Far more than a pipe buffer; a read-after-exit would block until the timeout.
+        let said = run_command("yes x | head -c 200000", Duration::from_secs(5)).unwrap();
+        assert!(said.ends_with("… (cut short)"), "the output is read and then cut");
+    }
+
+    #[test]
+    fn output_is_cut_at_the_character_count() {
         let long = "گ".repeat(5_000);
         let short = cut(&long, 4_000);
         assert!(short.ends_with("… (cut short)"));
-        assert!(short.len() < long.len());
+        assert_eq!(short.chars().count(), 4_000 + "\n… (cut short)".chars().count(), "characters, not bytes");
         assert_eq!(cut(&"x".repeat(3_999), 4_000), "x".repeat(3_999), "short text is untouched");
     }
 

@@ -130,16 +130,6 @@ function stripWords(heard: HearOutcome | null | undefined): string {
   return t.value.talk.heard[heard.message] ?? t.value.talk.heard.unknown ?? "";
 }
 
-/** Takes back the change a spoken request made. */
-function undoTask(turn: Turn): void {
-  api
-    .skillUndo()
-    .then((result) => {
-      if (turn.task?.state === "ran") turn.task.result = result;
-    })
-    .catch(() => {});
-}
-
 /** Forgets the memory the strip holds, when it is still there. */
 function forget(turn: Turn): void {
   const memory = turn.heard?.memory;
@@ -269,13 +259,8 @@ const failureMessage = computed(() => {
         </template>
       </p>
       <template v-if="message.task">
-        <div v-if="message.task.state === 'ran'">
-          <pre v-if="message.task.result.detail" class="detail" dir="auto">{{ message.task.result.detail }}</pre>
-          <button v-if="message.task.result.can_undo" type="button" class="link" @click="undoTask(message)">
-            {{ t.skills.last.undo }}
-          </button>
-        </div>
-        <p v-else-if="message.task.state === 'waiting'" class="muted small">
+        <pre v-if="message.task.state === 'ran' && message.task.result.detail" class="detail" dir="auto">{{ message.task.result.detail }}</pre>
+        <p v-if="message.task.state === 'waiting'" class="muted small">
           <NuxtLink to="/notices">{{ t.talk.waitingLink }}</NuxtLink>
         </p>
       </template>

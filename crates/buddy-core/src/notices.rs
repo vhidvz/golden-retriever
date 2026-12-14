@@ -221,22 +221,30 @@ impl NoticeBoard {
     pub fn resolve_proposal(&mut self, key: &str, ok: bool, code: &str, now: f64) -> Option<String> {
         let proposal = self.proposal(key)?;
         self.remove(key);
+        Some(self.record_result(&proposal.skill, &proposal.arguments, ok, code, now))
+    }
+
+    /// Adds a result card for a proposal the shell claimed before running it.
+    pub fn record_result(&mut self, skill: &str, arguments: &Value, ok: bool, code: &str, now: f64) -> String {
         self.next_id += 1;
-        let result = format!("result-{}", self.next_id);
+        let key = format!("result-{}", self.next_id);
         self.push(Notice {
-            key: result.clone(),
+            key: key.clone(),
             kind: NoticeKind::Result,
             created: now,
             read: false,
             quiet: false,
-            data: json!({
-                "skill": proposal.skill,
-                "arguments": proposal.arguments,
-                "ok": ok,
-                "code": code,
-            }),
+            data: json!({ "skill": skill, "arguments": arguments, "ok": ok, "code": code }),
         });
-        Some(result)
+        key
+    }
+
+    /// Adds a plain error card; the interface words the code or a generic line.
+    pub fn error(&mut self, code: &str, now: f64) -> String {
+        self.next_id += 1;
+        let key = format!("error-{}", self.next_id);
+        self.push(Notice { key: key.clone(), kind: NoticeKind::Error, created: now, read: false, quiet: false, data: json!({ "code": code }) });
+        key
     }
 
     pub fn notice(&self, key: &str) -> Option<&Notice> {
@@ -521,6 +529,16 @@ mod tests {
         assert_eq!(card.data["skill"], "find_files");
         assert_eq!(card.data["ok"], true);
         assert_eq!(card.data["code"], "found");
+    }
+
+    #[test]
+    fn an_error_card_is_plain_and_dismissable() {
+        let mut board = NoticeBoard::default();
+        let key = board.error("", 0.0);
+        let card = board.notice(&key).unwrap();
+        assert_eq!(card.kind, NoticeKind::Error);
+        assert_eq!(card.data["code"], "");
+        assert!(board.remove(&key));
     }
 
     #[test]

@@ -103,6 +103,7 @@ const STATE = {
   standing: [{ key: "terminal > editor > browser", apps: ["terminal", "editor", "browser"], answer: "always" }],
   helpers: [HELPER, BROKEN],
   last: null,
+  can_undo: false,
 };
 
 const FOUND = {
@@ -292,8 +293,47 @@ describe("Skills", () => {
     wrapper.unmount();
   });
 
+  it("remembers an exact command and shows it in the approved list", async () => {
+    apiMock.skillRun.mockResolvedValue({
+      state: "needs_approval",
+      skill: "run_command",
+      arguments: { command: "echo hello" },
+      code: "would_run_command",
+      command: "echo hello",
+      details: null,
+      can_remember: true,
+    });
+    apiMock.skillConfirm.mockResolvedValue({
+      state: "done",
+      result: { skill: "run_command", ok: true, code: "command_ran", data: {}, detail: "hello\n", can_undo: false },
+    });
+    apiMock.skillsState.mockResolvedValue({
+      ...STATE,
+      commands: ["echo hello"],
+      last: { skill: "run_command", ok: true, code: "command_ran", data: {}, detail: "hello\n", can_undo: false },
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const runner = card(wrapper, "Try a skill");
+    const chooser = runner.findAll("select")[0];
+    expect(chooser).toBeDefined();
+    await chooser!.setValue("run_command");
+    await runner.find("input").setValue("echo hello");
+    await runner.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+    expect(runner.text()).toContain("Always allow this exact command");
+    await runner.findAll("input[type='checkbox']")[0]!.setValue(true);
+    await runner.findAll("button").find((button) => button.text() === "Yes, run it")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.skillConfirm).toHaveBeenCalledWith("run_command", { command: "echo hello" }, true);
+    expect(card(wrapper, "Approved commands").text()).toContain("echo hello");
+    wrapper.unmount();
+  });
+
   it("undoes the last change", async () => {
-    apiMock.skillsState.mockResolvedValue({ ...STATE, last: NOTED });
+    apiMock.skillsState.mockResolvedValue({ ...STATE, last: NOTED, can_undo: true });
     const wrapper = await mountSuspended(App, { route: "/skills" });
     await flushPromises();
 
@@ -303,6 +343,22 @@ describe("Skills", () => {
     await flushPromises();
     expect(apiMock.skillUndo).toHaveBeenCalled();
     expect(card(wrapper, "The last result").text()).toContain("He took the note back out.");
+    wrapper.unmount();
+  });
+
+  it("disables the helpers when run_helper is denied", async () => {
+    const denied = { ...STATE, skills: SKILLS.map((skill) => (skill.name === "run_helper" ? { ...skill, policy: "deny" } : skill)) };
+    apiMock.skillsState.mockResolvedValue(denied);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const section = card(wrapper, "Helpers");
+    expect(section.text()).toContain("You have told him not to do this.");
+    const build = section.findAll(".known li").find((row) => row.text().includes("Build the project"))!;
+    const dry = build.findAll("button").find((button) => button.text() === "Dry run")!;
+    const run = build.findAll("button").find((button) => button.text() === "Run")!;
+    expect((dry.element as HTMLButtonElement).disabled).toBe(true);
+    expect((run.element as HTMLButtonElement).disabled).toBe(true);
     wrapper.unmount();
   });
 

@@ -35,6 +35,7 @@ const helperApproval = ref<{ name: string; values: Record<string, string>; argv:
 
 /** The eight skills the Try card runs; helpers run from their own section. */
 const runnable = computed(() => (state.value?.skills ?? []).filter((skill) => skill.name !== "run_helper"));
+const helpersDenied = computed(() => (state.value?.skills ?? []).some((skill) => skill.name === "run_helper" && skill.policy === "deny"));
 const chosenSkill = computed(() => runnable.value.find((skill) => skill.name === chosen.value) ?? null);
 const ready = computed(() => {
   const skill = chosenSkill.value;
@@ -119,6 +120,8 @@ async function apply(work: Promise<SkillsState>): Promise<void> {
 
 function setPolicy(skill: SkillView, event: Event): void {
   const policy = (event.target as HTMLSelectElement).value as SkillPolicy;
+  // A deny closes an open confirmation for the same skill at once; the shell refuses it too.
+  if (policy === "deny" && approval.value?.skill === skill.name) approval.value = null;
   void apply(api.skillPolicy(skill.name, policy));
 }
 
@@ -162,7 +165,7 @@ async function run(): Promise<void> {
       remember.value = false;
     } else {
       approval.value = null;
-      state.value = { ...state.value!, last: outcome.result };
+      state.value = { ...state.value!, last: outcome.result, can_undo: state.value!.can_undo || outcome.result.can_undo };
     }
   } catch (e) {
     error.value = errorText(errorCode(e));
@@ -176,9 +179,15 @@ async function confirmRun(): Promise<void> {
   busy.value = true;
   error.value = null;
   try {
-    const outcome = await api.skillConfirm(approval.value.skill, approval.value.arguments, remember.value);
+    const remembered = remember.value;
+    const outcome = await api.skillConfirm(approval.value.skill, approval.value.arguments, remembered);
     approval.value = null;
-    if (outcome.state === "done") state.value = { ...state.value!, last: outcome.result };
+    if (outcome.state === "done") {
+      state.value = { ...state.value!, last: outcome.result, can_undo: state.value!.can_undo || outcome.result.can_undo };
+      // A remembered command joins the approved list in the shell; read it back so the list
+      // and the last result agree with what was stored.
+      if (remembered) state.value = await api.skillsState();
+    }
   } catch (e) {
     approval.value = null;
     error.value = errorText(errorCode(e));
@@ -192,7 +201,7 @@ async function undo(): Promise<void> {
   error.value = null;
   try {
     const result = await api.skillUndo();
-    state.value = { ...state.value!, last: result };
+    state.value = { ...state.value!, last: result, can_undo: false };
   } catch (e) {
     error.value = errorText(errorCode(e));
   } finally {
@@ -366,6 +375,7 @@ async function confirmHelper(): Promise<void> {
     <section class="card">
       <h2>{{ t.skills.helpers.title }}</h2>
       <p class="muted">{{ t.skills.helpers.intro }}</p>
+      <p v-if="helpersDenied" role="alert" class="warn">{{ t.skills.errors.denied }}</p>
       <p v-if="state.helpers.length === 0" class="muted">{{ t.skills.helpers.empty }}</p>
       <ul v-else class="known">
         <li v-for="helper in state.helpers" :key="helper.file" class="helper-row">
@@ -387,8 +397,8 @@ async function confirmHelper(): Promise<void> {
                 />
               </label>
               <div class="actions">
-                <button :disabled="busy" @click="dryRun(helper)">{{ t.skills.helpers.dry }}</button>
-                <button :disabled="busy" @click="runHelper(helper)">{{ t.skills.helpers.run }}</button>
+                <button :disabled="busy || helpersDenied" @click="dryRun(helper)">{{ t.skills.helpers.dry }}</button>
+                <button :disabled="busy || helpersDenied" @click="runHelper(helper)">{{ t.skills.helpers.run }}</button>
               </div>
               <div v-if="previews[helper.name]">
                 <p class="small muted">{{ t.skills.helpers.preview }}</p>
@@ -416,7 +426,7 @@ async function confirmHelper(): Promise<void> {
       <h2>{{ t.skills.last.title }}</h2>
       <p :class="state.last.ok ? 'ok' : 'warn'">{{ resultText(state.last) }}</p>
       <pre v-if="state.last.detail" class="detail" dir="auto">{{ state.last.detail }}</pre>
-      <button v-if="state.last.can_undo" :disabled="busy" @click="undo">{{ t.skills.last.undo }}</button>
+      <button v-if="state.can_undo" :disabled="busy" @click="undo">{{ t.skills.last.undo }}</button>
     </section>
   </template>
 </template>

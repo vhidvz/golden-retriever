@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const MAX_TIMEOUT_SECS: u64 = 600;
 
@@ -344,26 +344,33 @@ fn execute(
         command.args(&argv[1..]).current_dir(&cwd);
         command
     };
-    let started = Instant::now();
-    let mut child = command
+    let child = command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|error| SkillFailure::new("helper_failed", format!("{label}: {error}")))?;
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) => {}
-            Err(error) => return Err(SkillFailure::new("helper_failed", error.to_string())),
+    let pid = child.id();
+    // The same pipe rule as a command: read while the helper runs, never after it exits.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let waiter = std::thread::spawn(move || {
+        let _ = tx.send(child.wait_with_output());
+    });
+    let output = match rx.recv_timeout(Duration::from_secs(helper.timeout_secs)) {
+        Ok(Ok(output)) => {
+            let _ = waiter.join();
+            output
         }
-        if started.elapsed() > Duration::from_secs(helper.timeout_secs) {
-            platform::stop_child(&mut child);
+        Ok(Err(error)) => {
+            let _ = waiter.join();
+            return Err(SkillFailure::new("helper_failed", error.to_string()));
+        }
+        Err(_) => {
+            platform::stop_by_pid(pid);
+            let _ = rx.recv_timeout(Duration::from_secs(1));
             return Err(SkillFailure::new("helper_timeout", label));
         }
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let output = child.wait_with_output().map_err(|error| SkillFailure::new("helper_failed", error.to_string()))?;
+    };
     let mut text = String::from_utf8_lossy(&output.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&output.stderr));
     let text = platform::cut(&text, 4_000);
@@ -371,7 +378,8 @@ fn execute(
         Ok(text)
     } else {
         let code = if label == "verify" { "helper_verify_failed" } else { "helper_failed" };
-        Err(SkillFailure::new(code, format!("{}: {}", output.status, text)))
+        let exit = output.status.code().map_or_else(|| "?".to_string(), |code| code.to_string());
+        Err(SkillFailure::new(code, format!("exit {exit}: {text}")))
     }
 }
 
@@ -506,6 +514,17 @@ mod tests {
         values.insert("word".into(), "world; not a command".into());
         let detail = run(&helper, &values, &Permissions::default()).unwrap();
         assert_eq!(detail.trim(), "hello world; not a command", "the value is data, never a command");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_large_output_does_not_deadlock() {
+        let dir = sandbox("large");
+        let mut helper = manifest(&dir, "large", vec!["/bin/sh", "-c", "yes x | head -c 200000"]);
+        helper.arguments = Vec::new();
+        let detail = run(&helper, &BTreeMap::new(), &Permissions::default()).unwrap();
+        assert!(detail.ends_with("… (cut short)"), "the output is read and then cut");
         let _ = fs::remove_dir_all(dir);
     }
 

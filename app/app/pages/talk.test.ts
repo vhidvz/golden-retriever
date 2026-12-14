@@ -12,7 +12,6 @@ const apiMock = vi.hoisted(() => ({
   aiCancel: vi.fn(),
   trainingFeedback: vi.fn(),
   memoryForget: vi.fn(),
-  skillUndo: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -24,7 +23,6 @@ vi.mock("~/lib/api", () => ({
     aiCancel: apiMock.aiCancel,
     trainingFeedback: apiMock.trainingFeedback,
     memoryForget: apiMock.memoryForget,
-    skillUndo: apiMock.skillUndo,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -95,7 +93,6 @@ beforeEach(() => {
   apiMock.aiCancel.mockResolvedValue(undefined);
   apiMock.trainingFeedback.mockResolvedValue({ heard: { kind: "praise" }, trick: null, strength: null, memory: null, message: "praised" });
   apiMock.memoryForget.mockResolvedValue(true);
-  apiMock.skillUndo.mockResolvedValue({ skill: "make_note", ok: true, code: "note_taken_back", data: {}, detail: "", can_undo: false });
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -415,7 +412,7 @@ describe("Talk", () => {
     wrapper.unmount();
   });
 
-  it("shows what a spoken request did, with its output and undo", async () => {
+  it("shows what a spoken request did, with its output", async () => {
     apiMock.talk.mockResolvedValue({
       heard: heard("task_done", { heard: { kind: "task", detail: { request: "make a note that buy milk", skill: "make_note", argument: "buy milk" } } }),
       answer: null,
@@ -431,11 +428,7 @@ describe("Talk", () => {
 
     expect(wrapper.text()).toContain("He did it.");
     expect(wrapper.text()).toContain("buy milk");
-    const undo = wrapper.findAll("button").find((button) => button.text() === "Undo");
-    expect(undo).toBeDefined();
-    await undo!.trigger("click");
-    await flushPromises();
-    expect(apiMock.skillUndo).toHaveBeenCalled();
+    // The full result and its undo live on the Skills page; the strip never holds a stale undo.
     expect(wrapper.findAll("button").some((button) => button.text() === "Undo")).toBe(false);
     wrapper.unmount();
   });

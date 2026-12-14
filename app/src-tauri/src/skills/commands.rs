@@ -46,6 +46,8 @@ pub struct SkillsState {
     pub standing: Vec<HabitAnswerView>,
     pub helpers: Vec<HelperView>,
     pub last: Option<SkillResult>,
+    /// Whether a change can still be taken back, even when the last result was a look.
+    pub can_undo: bool,
 }
 
 /// What a run answered: it ran, or the shell is waiting for the person's yes.
@@ -88,6 +90,11 @@ impl Skills {
         self.last.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
+    /// Whether the shell still holds a way back from the last change.
+    pub fn can_undo(&self) -> bool {
+        self.undo.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
     pub fn helpers(&self) -> Vec<HelperView> {
         helpers::load_all(&self.helpers_dir())
     }
@@ -100,7 +107,10 @@ impl Skills {
         let _guard = self.busy.try_lock().map_err(|_| SkillFailure::new("busy", ""))?;
         let result = match execute(name, args, permissions, &self.data_dir, opener) {
             Ok(executed) => {
-                *self.undo.lock().unwrap_or_else(|p| p.into_inner()) = executed.undo;
+                // A look or a non-undoable change does not erase the last change's way back.
+                if executed.undo.is_some() {
+                    *self.undo.lock().unwrap_or_else(|p| p.into_inner()) = executed.undo;
+                }
                 executed.result
             }
             Err(failure) => failed(name, failure),
@@ -114,6 +124,11 @@ impl Skills {
         let Some(entry) = skill(name) else { return Err(SkillFailure::new("unknown_skill", name)) };
         if !entry.available {
             return Err(SkillFailure::new("workflow_unavailable", name));
+        }
+        // Helpers have their own argv-bound two-step approval; the catalog path must not be able
+        // to seed a pending that a later helper_run would consume.
+        if name == "run_helper" {
+            return Err(SkillFailure::new("helper_not_here", name));
         }
         let policy = permissions.policy(name);
         if policy == Policy::Deny {
@@ -144,14 +159,20 @@ impl Skills {
         permissions: &mut Permissions,
         opener: &dyn Opener,
     ) -> Result<SkillOutcome, SkillFailure> {
-        let matched = {
-            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending.as_ref().is_some_and(|p| p.skill == name && p.arguments == *args && crate::life::now() <= p.expires)
-        };
-        if !matched {
-            return Err(SkillFailure::new("no_pending_approval", name));
+        // The match and the take happen under one guard, so two concurrent confirms cannot both
+        // pass and run the same approval.
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let matched = pending.as_ref().is_some_and(|p| p.skill == name && p.arguments == *args && crate::life::now() <= p.expires);
+            if !matched {
+                return Err(SkillFailure::new("no_pending_approval", name));
+            }
+            pending.take();
         }
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).take();
+        // A deny is final: it wins over an approval that was given before it.
+        if permissions.policy(name) == Policy::Deny {
+            return Err(SkillFailure::new("denied", name));
+        }
         let outcome = self.run_now(name, args, &permissions.clone(), opener)?;
         if remember
             && name == "run_command"
@@ -162,8 +183,12 @@ impl Skills {
         Ok(outcome)
     }
 
-    /// Runs a proposal the shell itself stored; the card's Run is the approval.
+    /// Runs a proposal the shell itself stored; the card's Run is the approval. The policy is
+    /// read again: a deny set after the card was made is final.
     pub fn run_approved(&self, name: &str, args: &Value, permissions: &Permissions, opener: &dyn Opener) -> Result<SkillResult, SkillFailure> {
+        if permissions.policy(name) == Policy::Deny {
+            return Err(SkillFailure::new("denied", name));
+        }
         match self.run_now(name, args, permissions, opener)? {
             SkillOutcome::Done { result } => Ok(result),
             SkillOutcome::NeedsApproval { .. } => Err(SkillFailure::new("no_pending_approval", name)),
@@ -206,14 +231,22 @@ impl Skills {
         if helper.sandbox && !helpers::sandbox_available() {
             return Err(SkillFailure::new("sandbox_unavailable", name));
         }
-        let arguments = json!({ "helper": name, "values": values });
+        // The approval is bound to exactly what the preview showed. A manifest edited between
+        // the ask and the yes produces a different approval and is refused, never run unseen.
+        let preview = helpers::dry_run(&helper, values, permissions)?;
+        let approval = json!({
+            "helper": name,
+            "values": values,
+            "argv": preview.argv.clone(),
+            "cwd": preview.cwd.clone(),
+            "sandbox": preview.sandbox,
+        });
         if !confirmed {
-            let preview = helpers::dry_run(&helper, values, permissions)?;
             *self.pending.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(Pending { skill: "run_helper".into(), arguments: arguments.clone(), expires: crate::life::now() + PENDING_SECS });
+                Some(Pending { skill: "run_helper".into(), arguments: approval.clone(), expires: crate::life::now() + PENDING_SECS });
             return Ok(SkillOutcome::NeedsApproval {
                 skill: "run_helper".into(),
-                arguments,
+                arguments: approval,
                 code: "would_run_helper".into(),
                 command: None,
                 details: json!({
@@ -226,14 +259,14 @@ impl Skills {
                 can_remember: false,
             });
         }
-        let matched = {
-            let pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-            pending.as_ref().is_some_and(|p| p.skill == "run_helper" && p.arguments == arguments && crate::life::now() <= p.expires)
-        };
-        if !matched {
-            return Err(SkillFailure::new("no_pending_approval", "run_helper"));
+        {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            let matched = pending.as_ref().is_some_and(|p| p.skill == "run_helper" && p.arguments == approval && crate::life::now() <= p.expires);
+            if !matched {
+                return Err(SkillFailure::new("no_pending_approval", "run_helper"));
+            }
+            pending.take();
         }
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).take();
         let _guard = self.busy.try_lock().map_err(|_| SkillFailure::new("busy", ""))?;
         let result = match helpers::run(&helper, values, permissions) {
             Ok(detail) => SkillResult {
@@ -270,6 +303,7 @@ fn state_of(state: &AppState) -> SkillsState {
         standing: state.life.habit_answers().into_iter().map(standing_view).collect(),
         helpers: state.skills.helpers(),
         last,
+        can_undo: state.skills.can_undo(),
     }
 }
 
@@ -519,6 +553,18 @@ mod tests {
     }
 
     #[test]
+    fn a_deny_after_a_pending_approval_wins() {
+        let (_dir, state) = state();
+        let opener = TestOpener::new();
+        let args = json!({ "text": "should not be written" });
+        run_in(&state, "make_note", &args, &opener).unwrap();
+        policy_in(&state, "make_note", Policy::Deny).unwrap();
+        let error = confirm_in(&state, "make_note", &args, false, &opener).unwrap_err();
+        assert_eq!(error.code, "denied", "a deny set after the yes is final");
+        assert!(!state.paths.data_dir.join("notes.md").exists(), "nothing ran");
+    }
+
+    #[test]
     fn a_confirm_without_a_pending_approval_is_refused() {
         let (_dir, state) = state();
         let opener = TestOpener::new();
@@ -570,6 +616,33 @@ mod tests {
         assert_eq!(undone.code, "note_taken_back");
         assert_eq!(state_of(&state).last.unwrap().code, "note_taken_back");
         assert_eq!(undo_in(&state).unwrap_err().code, "nothing_to_undo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_helper_manifest_change_after_the_ask_is_refused() {
+        let (dir, state) = state();
+        let helpers = dir.0.join("data").join("helpers");
+        fs::create_dir_all(&helpers).unwrap();
+        let path = helpers.join("echo.json");
+        fs::write(
+            &path,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+        )
+        .unwrap();
+        let mut values = BTreeMap::new();
+        values.insert("word".into(), "hello".into());
+        state.skills.helper_run("echo", &values, false, &state.life.permissions()).unwrap();
+        // The manifest changes between the preview and the yes: the approved argv is no longer
+        // the argv that would run, so nothing runs.
+        fs::write(
+            &path,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","changed","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+        )
+        .unwrap();
+        let error = state.skills.helper_run("echo", &values, true, &state.life.permissions()).unwrap_err();
+        assert_eq!(error.code, "no_pending_approval");
+        assert!(state.skills.last().is_none(), "nothing ran");
     }
 
     #[test]

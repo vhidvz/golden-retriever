@@ -107,11 +107,11 @@ impl Life {
                 Permissions::default()
             }
         };
-        let notices: NoticeBoard = match store.load("notices") {
-            Ok(value) => value.unwrap_or_default(),
+        let (notices, notices_broken) = match store.load("notices") {
+            Ok(value) => (value.unwrap_or_default(), false),
             Err(error) => {
                 warning!("the notices could not be read ({error:#}); starting an empty board");
-                NoticeBoard::default()
+                (NoticeBoard::default(), true)
             }
         };
         let remembered = store.recent_behaviour(400)?;
@@ -143,6 +143,10 @@ impl Life {
         };
         let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
         life.persist()?;
+        if notices_broken {
+            // The design's promise: an empty board and one plain error card, never a silent loss.
+            life.notice_error("");
+        }
         life.refresh_notices();
         info!("life opened (newborn: {newborn}, away {away_secs} s)");
         Ok(life)
@@ -194,6 +198,35 @@ impl Life {
         let mut inner = self.lock();
         refresh_notices(&mut inner, now());
         inner.notices.proposal(key)
+    }
+
+    /// Claims a proposal before running it: the card is removed, so a second Run finds nothing.
+    pub fn notice_claim(&self, key: &str) -> Option<Proposal> {
+        let mut inner = self.lock();
+        let at = now();
+        refresh_notices(&mut inner, at);
+        let proposal = inner.notices.proposal(key)?;
+        inner.notices.remove(key);
+        save_notices(&inner, at);
+        Some(proposal)
+    }
+
+    /// Adds the result card after a claimed proposal ran; answers its key.
+    pub fn notice_record_result(&self, skill: &str, arguments: &Value, ok: bool, code: &str) -> String {
+        let mut inner = self.lock();
+        let at = now();
+        let key = inner.notices.record_result(skill, arguments, ok, code, at);
+        save_notices(&inner, at);
+        key
+    }
+
+    /// Adds a plain error card.
+    pub fn notice_error(&self, code: &str) -> String {
+        let mut inner = self.lock();
+        let at = now();
+        let key = inner.notices.error(code, at);
+        save_notices(&inner, at);
+        key
     }
 
     /// A spoken request waits as a proposal card. The key names it.
@@ -653,6 +686,28 @@ mod tests {
         let life = Life::open(&db, dir.display().to_string()).unwrap();
         assert!(life.settings().show_desktop_dog, "the launch decision reads the saved setting");
         assert!(life.status().show_desktop_dog, "the panel is told the same thing");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The design's promise for an unreadable notices document: an empty board and one plain
+    // error card, never a silent loss and never a lost dog.
+    #[test]
+    fn a_corrupt_notices_document_starts_an_empty_board_with_an_error_card() {
+        let dir = std::env::temp_dir().join(format!("gr-life-notices-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        {
+            let store = Store::open(&db).unwrap();
+            // A JSON string is not a board: deserialising it fails, as a damaged file would.
+            store.save("notices", &json!("not a board"), 0).unwrap();
+        }
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        let (notices, _, _) = life.notices();
+        assert!(
+            notices.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Error),
+            "an error card says the board could not be read: {notices:?}"
+        );
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }
