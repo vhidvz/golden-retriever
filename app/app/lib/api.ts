@@ -2,6 +2,7 @@
 // src-tauri/src; a change on one side is a change on both.
 
 import { Channel, invoke } from "@tauri-apps/api/core";
+import { open as openDialog } from "@tauri-apps/plugin-dialog";
 
 export type Activity = string;
 
@@ -158,10 +159,107 @@ export interface ChatLine {
   text: string;
 }
 
-/** What the core understood, and the model's answer when one was asked for. */
+/** What came of a spoken request for the computer. */
+export type TaskOutcome =
+  | { state: "ran"; result: SkillResult }
+  | { state: "waiting"; proposal: string }
+  | { state: "denied" };
+
+/** What the core understood, the model's answer when one was asked for, and what a request did. */
 export interface TalkOutcome {
   heard: HearOutcome;
   answer: string | null;
+  task: TaskOutcome | null;
+}
+
+export type SkillRisk = "looks" | "changes" | "sensitive";
+export type SkillPolicy = "ask" | "allow" | "deny";
+
+/** One of the nine built-in skills, as the page lists it. */
+export interface SkillView {
+  name: string;
+  risk: SkillRisk;
+  arguments: string[];
+  policy: SkillPolicy;
+  available: boolean;
+}
+
+/** A habit the person gave a standing "always" or "never" answer about. */
+export interface HabitAnswerView {
+  key: string;
+  apps: string[];
+  answer: "always" | "never";
+}
+
+/** An owner-written helper manifest, valid or with the reason it is not. */
+export interface HelperView {
+  name: string;
+  description: string;
+  arguments: string[];
+  risk: string;
+  sandbox: boolean;
+  sandbox_available: boolean;
+  file: string;
+  error: string | null;
+}
+
+/** What a skill did, structured for the page's sentence. */
+export interface SkillResult {
+  skill: string;
+  ok: boolean;
+  code: string;
+  data: Record<string, unknown> | null;
+  detail: string;
+  can_undo: boolean;
+}
+
+export type SkillOutcome =
+  | { state: "done"; result: SkillResult }
+  | {
+      state: "needs_approval";
+      skill: string;
+      arguments: Record<string, unknown>;
+      code: string;
+      command: string | null;
+      details: Record<string, unknown> | null;
+      can_remember: boolean;
+    };
+
+export interface SkillsState {
+  skills: SkillView[];
+  folders: string[];
+  commands: string[];
+  standing: HabitAnswerView[];
+  helpers: HelperView[];
+  last: SkillResult | null;
+}
+
+/** Exactly what a dry run would execute. */
+export interface HelperPreview {
+  helper: string;
+  argv: string[];
+  cwd: string;
+  sandbox: boolean;
+  risk: string;
+  verify: string[] | null;
+}
+
+export type NoticeKind = "need" | "welcome_back" | "proposal" | "result" | "offer" | "error";
+
+/** One card on the notice board, with structured data the page words. */
+export interface Notice {
+  key: string;
+  kind: NoticeKind;
+  created: number;
+  read: boolean;
+  quiet: boolean;
+  data: Record<string, unknown>;
+}
+
+export interface NoticesView {
+  notices: Notice[];
+  unread: number;
+  quiet: boolean;
 }
 
 export type Setup = { state: "not_configured" } | { state: "invalid"; reason: string } | { state: "configured" };
@@ -408,6 +506,28 @@ export const api = {
     channel.onmessage = onEvent;
     return invoke<TalkOutcome>("talk", { text, history, route: target?.route ?? null, model: target?.model ?? null, requestId, onEvent: channel });
   },
+
+  skillsState: () => invoke<SkillsState>("skills_state"),
+  skillPolicy: (name: string, policy: SkillPolicy) => invoke<SkillsState>("skill_policy", { name, policy }),
+  /** The official dialog plugin, kept here so a page still imports only `~/lib/api`. */
+  async pickFolder(): Promise<string | null> {
+    const chosen = await openDialog({ directory: true, multiple: false });
+    return typeof chosen === "string" ? chosen : null;
+  },
+  skillFolderAdd: (path: string) => invoke<SkillsState>("skill_folder_add", { path }),
+  skillFolderRemove: (path: string) => invoke<SkillsState>("skill_folder_remove", { path }),
+  skillCommandRevoke: (command: string) => invoke<SkillsState>("skill_command_revoke", { command }),
+  habitRevoke: (key: string) => invoke<SkillsState>("habit_revoke", { key }),
+  skillRun: (name: string, args: Record<string, string>) => invoke<SkillOutcome>("skill_run", { name, arguments: args }),
+  skillConfirm: (name: string, args: Record<string, unknown>, remember: boolean) =>
+    invoke<SkillOutcome>("skill_confirm", { name, arguments: args, remember }),
+  skillUndo: () => invoke<SkillResult>("skill_undo"),
+  helperDryRun: (name: string, args: Record<string, string>) => invoke<HelperPreview>("helper_dry_run", { name, arguments: args }),
+  helperRun: (name: string, args: Record<string, string>, confirmed: boolean) =>
+    invoke<SkillOutcome>("helper_run", { name, arguments: args, confirmed }),
+  noticesList: () => invoke<NoticesView>("notices_list"),
+  noticesAction: (key: string, action: string) => invoke<NoticesView>("notices_action", { key, action }),
+  noticesSeen: () => invoke<NoticesView>("notices_seen"),
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),

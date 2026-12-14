@@ -41,6 +41,7 @@
     "allow-notices-list",
     "allow-notices-action",
     "allow-notices-seen",
+    "dialog:allow-open",
     "allow-account-overview",
     "allow-account-refresh",
     "allow-account-activity",

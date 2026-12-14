@@ -336,4 +336,97 @@ textarea:focus-visible,
   .facts dd {
     margin: 0;
   }
+
+  /* The Skills and Notices pages share these small pieces: a row that lets its first cell
+     take the free space, a monospaced value, a field with its own label, and a scrollable
+     block of raw output. */
+  .grow {
+    flex: 1 1 auto;
+    min-inline-size: 0;
+  }
+
+  .mono {
+    font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+    overflow-wrap: anywhere;
+  }
+
+  .arg-field {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin-block: 6px;
+  }
+
+  .arg-field input,
+  .arg-field select {
+    inline-size: 100%;
+    max-inline-size: 420px;
+  }
+
+  .detail {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    max-block-size: 260px;
+    overflow: auto;
+    background: var(--amber-soft);
+    border-radius: 6px;
+    padding: 8px 10px;
+    margin-block: 8px;
+    font-family: ui-monospace, "Cascadia Mono", "Consolas", monospace;
+    font-size: 0.85rem;
+  }
+
+  .confirm {
+    border-block-start: 1px solid var(--amber-soft);
+    margin-block-start: 12px;
+    padding-block-start: 10px;
+  }
+
+  .helper-row {
+    border-block-end: 1px solid var(--amber-soft);
+    padding-block-end: 10px;
+  }
+
+  .helper-row:last-child {
+    border-block-end: 0;
+  }
+
+  /* The sidebar's unread count is text as well as colour: the badge never carries the
+     meaning alone (FR-NOTIF-1). */
+  .nav .badge {
+    margin-inline-start: 6px;
+    background: var(--amber);
+    color: var(--forest);
+    border-radius: 999px;
+    padding: 0 7px;
+    font-size: 0.8rem;
+    font-weight: 700;
+  }
+
+  .nav.active .badge {
+    background: var(--forest);
+    color: var(--amber);
+  }
+
+  /* A notice card: a heading, its body, a quiet time, then its actions. */
+  .notice {
+    border: 1px solid var(--amber-soft);
+    border-radius: 8px;
+    padding: 10px 12px;
+    margin-block-end: 10px;
+  }
+
+  .notice h3 {
+    margin: 0 0 4px;
+    color: var(--forest);
+  }
+
+  .notice .when {
+    font-size: 0.8rem;
+    color: var(--muted);
+  }
+
+  .notice.quiet {
+    background: var(--paper);
+  }
 }

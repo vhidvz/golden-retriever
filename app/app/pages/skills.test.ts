@@ -1,0 +1,356 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, type VueWrapper } from "@vue/test-utils";
+import { mountSuspended } from "@nuxt/test-utils/runtime";
+import { formatNumber } from "~/lib/i18n";
+import App from "~/app.vue";
+
+// The page reaches the shell only through `~/lib/api`; this mock stands in for the IPC bridge,
+// so the tests prove the page's rendering and wiring, not Tauri.
+const apiMock = vi.hoisted(() => ({
+  lifeStatus: vi.fn(),
+  skillsState: vi.fn(),
+  skillPolicy: vi.fn(),
+  pickFolder: vi.fn(),
+  skillFolderAdd: vi.fn(),
+  skillFolderRemove: vi.fn(),
+  skillCommandRevoke: vi.fn(),
+  habitRevoke: vi.fn(),
+  skillRun: vi.fn(),
+  skillConfirm: vi.fn(),
+  skillUndo: vi.fn(),
+  helperDryRun: vi.fn(),
+  helperRun: vi.fn(),
+  setupInfo: vi.fn(),
+  setLanguage: vi.fn(),
+}));
+
+vi.mock("~/lib/api", () => ({
+  api: {
+    lifeStatus: apiMock.lifeStatus,
+    skillsState: apiMock.skillsState,
+    skillPolicy: apiMock.skillPolicy,
+    pickFolder: apiMock.pickFolder,
+    skillFolderAdd: apiMock.skillFolderAdd,
+    skillFolderRemove: apiMock.skillFolderRemove,
+    skillCommandRevoke: apiMock.skillCommandRevoke,
+    habitRevoke: apiMock.habitRevoke,
+    skillRun: apiMock.skillRun,
+    skillConfirm: apiMock.skillConfirm,
+    skillUndo: apiMock.skillUndo,
+    helperDryRun: apiMock.helperDryRun,
+    helperRun: apiMock.helperRun,
+    setupInfo: apiMock.setupInfo,
+    setLanguage: apiMock.setLanguage,
+  },
+  errorCode: () => "internal",
+}));
+
+const SETUP = {
+  settings_file: "",
+  settings_file_exists: false,
+  model_gateway: { state: "configured" },
+  payment_gateway: { state: "configured" },
+  identity: { state: "configured" },
+  language: "en",
+};
+
+const STATUS = {
+  state: { name: "Rex" },
+  needs: {},
+  asleep_by_user: false,
+  show_desktop_dog: false,
+  data_dir: "/tmp/buddy",
+};
+
+const SKILLS = [
+  { name: "find_files", risk: "looks", arguments: ["query"], policy: "allow", available: true },
+  { name: "read_file", risk: "looks", arguments: ["path"], policy: "allow", available: true },
+  { name: "open_app", risk: "changes", arguments: ["name"], policy: "ask", available: true },
+  { name: "open_file", risk: "changes", arguments: ["path"], policy: "ask", available: true },
+  { name: "make_note", risk: "changes", arguments: ["text"], policy: "ask", available: true },
+  { name: "move_file", risk: "changes", arguments: ["from", "to"], policy: "ask", available: true },
+  { name: "run_command", risk: "sensitive", arguments: ["command"], policy: "ask", available: true },
+  { name: "replay_workflow", risk: "changes", arguments: ["workflow", "id"], policy: "ask", available: false },
+  { name: "run_helper", risk: "sensitive", arguments: ["helper", "args"], policy: "ask", available: true },
+];
+
+const HELPER = {
+  name: "build",
+  description: "Build the project",
+  arguments: ["path"],
+  risk: "changes",
+  sandbox: false,
+  sandbox_available: false,
+  file: "/data/helpers/build.json",
+  error: null,
+};
+
+const BROKEN = {
+  name: "broken",
+  description: "",
+  arguments: [],
+  risk: "changes",
+  sandbox: false,
+  sandbox_available: false,
+  file: "/data/helpers/broken.json",
+  error: "unreadable",
+};
+
+const STATE = {
+  skills: SKILLS,
+  folders: ["/home/person/Documents"],
+  commands: ["echo hello"],
+  standing: [{ key: "terminal > editor > browser", apps: ["terminal", "editor", "browser"], answer: "always" }],
+  helpers: [HELPER, BROKEN],
+  last: null,
+};
+
+const FOUND = {
+  skill: "find_files",
+  ok: true,
+  code: "found",
+  data: { count: 2 },
+  detail: "/home/person/Documents/a.txt\n/home/person/Documents/b.txt",
+  can_undo: false,
+};
+
+const NOTED = {
+  skill: "make_note",
+  ok: true,
+  code: "noted",
+  data: {},
+  detail: "- 2026-12-14 10:00 buy milk",
+  can_undo: true,
+};
+
+/** The card whose heading is `title`, by the words a person reads. */
+function card(wrapper: VueWrapper, title: string) {
+  const found = wrapper.findAll("section.card").find((section) => section.find("h2").text() === title);
+  expect(found, title).toBeDefined();
+  return found!;
+}
+
+/** Sets the shared language through the Settings page, as a person would. */
+async function setLanguage(label: "English" | "فارسی"): Promise<void> {
+  const settings = await mountSuspended(App, { route: "/settings" });
+  await flushPromises();
+  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
+  expect(radio).toBeDefined();
+  await radio!.trigger("click");
+  await flushPromises();
+  settings.unmount();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  apiMock.setupInfo.mockResolvedValue(SETUP);
+  apiMock.lifeStatus.mockResolvedValue(STATUS);
+  apiMock.skillsState.mockResolvedValue(STATE);
+  apiMock.skillPolicy.mockResolvedValue(STATE);
+  apiMock.pickFolder.mockResolvedValue(null);
+  apiMock.skillFolderAdd.mockResolvedValue(STATE);
+  apiMock.skillFolderRemove.mockResolvedValue(STATE);
+  apiMock.skillCommandRevoke.mockResolvedValue({ ...STATE, commands: [] });
+  apiMock.habitRevoke.mockResolvedValue({ ...STATE, standing: [] });
+  apiMock.skillRun.mockResolvedValue({ state: "done", result: FOUND });
+  apiMock.skillConfirm.mockResolvedValue({ state: "done", result: NOTED });
+  apiMock.skillUndo.mockResolvedValue({ ...NOTED, code: "note_taken_back", can_undo: false });
+  apiMock.helperDryRun.mockResolvedValue({
+    helper: "build",
+    argv: ["/usr/bin/cargo", "build", "/home/person/project"],
+    cwd: "/home/person/project",
+    sandbox: false,
+    risk: "changes",
+    verify: null,
+  });
+  apiMock.helperRun.mockResolvedValue({ state: "done", result: { ...NOTED, skill: "run_helper", code: "helper_ran", can_undo: false } });
+  apiMock.setLanguage.mockResolvedValue(undefined);
+});
+
+describe("Skills", () => {
+  it("lists the nine skills with their risk and a policy control", async () => {
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const what = card(wrapper, "What he may do");
+    const rows = what.findAll(".known li");
+    expect(rows).toHaveLength(9);
+    expect(what.text()).toContain("Find files");
+    expect(what.text()).toContain("always asks");
+    expect(what.text()).toContain("Not available yet");
+
+    // A sensitive skill has no Allow choice at all.
+    const runCommand = rows.find((row) => row.text().includes("Run a command"))!;
+    expect(runCommand.findAll("option").map((option) => option.text())).toEqual(["Ask", "Deny"]);
+    const findFiles = rows.find((row) => row.text().includes("Find files"))!;
+    expect(findFiles.findAll("option").map((option) => option.text())).toEqual(["Allow", "Ask", "Deny"]);
+    wrapper.unmount();
+  });
+
+  it("changes a policy and shows the shell's answer", async () => {
+    const denied = { ...STATE, skills: SKILLS.map((skill) => (skill.name === "find_files" ? { ...skill, policy: "deny" } : skill)) };
+    apiMock.skillPolicy.mockResolvedValue(denied);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const what = card(wrapper, "What he may do");
+    const findFiles = what.findAll(".known li").find((row) => row.text().includes("Find files"))!;
+    await findFiles.find("select").setValue("deny");
+    await flushPromises();
+
+    expect(apiMock.skillPolicy).toHaveBeenCalledWith("find_files", "deny");
+    expect((findFiles.find("select").element as HTMLSelectElement).value).toBe("deny");
+    wrapper.unmount();
+  });
+
+  it("adds and removes a folder", async () => {
+    apiMock.pickFolder.mockResolvedValue("/home/person/Pictures");
+    apiMock.skillFolderAdd.mockResolvedValue({ ...STATE, folders: [...STATE.folders, "/home/person/Pictures"] });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const folders = card(wrapper, "His folders");
+    expect(folders.text()).toContain("/home/person/Documents");
+    const add = folders.findAll("button").find((button) => button.text() === "Add a folder…")!;
+    await add.trigger("click");
+    await flushPromises();
+    expect(apiMock.pickFolder).toHaveBeenCalled();
+    expect(apiMock.skillFolderAdd).toHaveBeenCalledWith("/home/person/Pictures");
+    expect(folders.text()).toContain("/home/person/Pictures");
+
+    const remove = folders.findAll("button").find((button) => button.text() === "Remove")!;
+    await remove.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillFolderRemove).toHaveBeenCalledWith("/home/person/Documents");
+    wrapper.unmount();
+  });
+
+  it("revokes an exact command and a standing answer", async () => {
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const commands = card(wrapper, "Approved commands");
+    expect(commands.text()).toContain("echo hello");
+    await commands.findAll("button").find((button) => button.text() === "Revoke")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillCommandRevoke).toHaveBeenCalledWith("echo hello");
+
+    const standing = card(wrapper, "Standing answers");
+    expect(standing.text()).toContain("terminal then editor then browser");
+    await standing.find("button").trigger("click");
+    await flushPromises();
+    expect(apiMock.habitRevoke).toHaveBeenCalledWith("terminal > editor > browser");
+    wrapper.unmount();
+  });
+
+  it("runs a look and shows its result and detail", async () => {
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const runner = card(wrapper, "Try a skill");
+    const chooser = runner.findAll("select")[0];
+    expect(chooser).toBeDefined();
+    await chooser!.setValue("find_files");
+    await runner.find("input").setValue("tax");
+    await runner.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.skillRun).toHaveBeenCalledWith("find_files", { query: "tax" });
+    const last = card(wrapper, "The last result");
+    expect(last.text()).toContain("He found 2 files.");
+    expect(last.text()).toContain("/home/person/Documents/a.txt");
+    wrapper.unmount();
+  });
+
+  it("asks before a change and confirms once", async () => {
+    apiMock.skillRun.mockResolvedValue({
+      state: "needs_approval",
+      skill: "make_note",
+      arguments: { text: "buy milk" },
+      code: "would_make_note",
+      command: null,
+      details: null,
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const runner = card(wrapper, "Try a skill");
+    const chooser = runner.findAll("select")[0];
+    expect(chooser).toBeDefined();
+    await chooser!.setValue("make_note");
+    await runner.find("input").setValue("buy milk");
+    await runner.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+
+    expect(runner.text()).toContain("Shall he go ahead?");
+    expect(runner.text()).toContain("note down “buy milk”");
+    await runner.findAll("button").find((button) => button.text() === "Yes, run it")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillConfirm).toHaveBeenCalledWith("make_note", { text: "buy milk" }, false);
+    expect(card(wrapper, "The last result").text()).toContain("He noted it.");
+    wrapper.unmount();
+  });
+
+  it("undoes the last change", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, last: NOTED });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const last = card(wrapper, "The last result");
+    expect(last.text()).toContain("He noted it.");
+    await last.find("button").trigger("click");
+    await flushPromises();
+    expect(apiMock.skillUndo).toHaveBeenCalled();
+    expect(card(wrapper, "The last result").text()).toContain("He took the note back out.");
+    wrapper.unmount();
+  });
+
+  it("lists helpers, dry-runs one and asks before running it", async () => {
+    apiMock.helperRun.mockResolvedValueOnce({
+      state: "needs_approval",
+      skill: "run_helper",
+      arguments: { helper: "build", values: { path: "/home/person/project" } },
+      code: "would_run_helper",
+      command: null,
+      details: { helper: "build", argv: ["/usr/bin/cargo", "build", "/home/person/project"], cwd: "/home/person/project", sandbox: false, risk: "changes" },
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const section = card(wrapper, "Helpers");
+    expect(section.text()).toContain("Build the project");
+    expect(section.text()).toContain("This file could not be read as JSON.");
+    const build = section.findAll(".known li").find((row) => row.text().includes("Build the project"))!;
+    await build.find("input").setValue("/home/person/project");
+    await build.findAll("button").find((button) => button.text() === "Dry run")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.helperDryRun).toHaveBeenCalledWith("build", { path: "/home/person/project" });
+    expect(section.text()).toContain("/usr/bin/cargo build /home/person/project");
+
+    await build.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+    expect(section.text()).toContain("Run this helper?");
+    await section.findAll("button").filter((button) => button.text() === "Run").pop()!.trigger("click");
+    await flushPromises();
+    expect(apiMock.helperRun).toHaveBeenLastCalledWith("build", { path: "/home/person/project" }, true);
+    wrapper.unmount();
+  });
+
+  it("renders in Persian, right to left, with Persian digits", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.skillsState.mockResolvedValue({ ...STATE, last: FOUND });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    expect(wrapper.text()).toContain("مهارت‌ها");
+    expect(wrapper.text()).toContain("چه کاری می‌تواند بکند");
+    expect(card(wrapper, "آخرین نتیجه").text()).toContain(`او ${formatNumber("fa", 2)} فایل پیدا کرد.`);
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+});

@@ -26,6 +26,7 @@ gateway-payments.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon", "protocol-asset"] }
+tauri-plugin-dialog = "2.7.3"
 tauri-plugin-opener = "2.7.3"
 tokio.workspace = true
 url.workspace = true

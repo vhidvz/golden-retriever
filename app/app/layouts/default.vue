@@ -11,6 +11,7 @@ const nav = computed(() => [
   { to: "/talk", label: t.value.nav.talk },
   { to: "/train", label: t.value.nav.train },
   { to: "/journal", label: t.value.nav.journal },
+  { to: "/skills", label: t.value.nav.skills },
   { to: "/models", label: t.value.nav.models },
   { to: "/account", label: t.value.nav.account },
   { to: "/settings", label: t.value.nav.settings },
