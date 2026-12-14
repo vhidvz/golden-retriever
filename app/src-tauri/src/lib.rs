@@ -20,6 +20,7 @@ mod ports;
 mod purchase;
 mod reconcile;
 mod settings;
+pub mod skills;
 mod talk;
 mod tools;
 mod tray;

@@ -80,9 +80,10 @@ impl Clock for FakeClock {
     }
 }
 
-/// Opens a web page in the person's browser.
+/// Opens a web page in the person's browser, or a file with its usual application.
 pub trait Opener: Send + Sync {
     fn open_url(&self, url: &Url) -> Result<(), String>;
+    fn open_path(&self, path: &std::path::Path) -> Result<(), String>;
 }
 
 /// The shell's opener, around the app handle and the opener plugin.
@@ -101,12 +102,18 @@ impl Opener for AppOpener {
         use tauri_plugin_opener::OpenerExt;
         self.app.opener().open_url(url.as_str(), None::<&str>).map_err(|e| e.to_string())
     }
+
+    fn open_path(&self, path: &std::path::Path) -> Result<(), String> {
+        use tauri_plugin_opener::OpenerExt;
+        self.app.opener().open_path(path.to_string_lossy().into_owned(), None::<&str>).map_err(|e| e.to_string())
+    }
 }
 
 /// A test opener that records every page the flow would open, in order.
 #[cfg(any(test, feature = "scenarios"))]
 pub struct TestOpener {
     opened: std::sync::Mutex<Vec<Url>>,
+    paths: std::sync::Mutex<Vec<std::path::PathBuf>>,
 }
 
 #[cfg(any(test, feature = "scenarios"))]
@@ -119,11 +126,15 @@ impl Default for TestOpener {
 #[cfg(any(test, feature = "scenarios"))]
 impl TestOpener {
     pub fn new() -> TestOpener {
-        TestOpener { opened: std::sync::Mutex::new(Vec::new()) }
+        TestOpener { opened: std::sync::Mutex::new(Vec::new()), paths: std::sync::Mutex::new(Vec::new()) }
     }
 
     pub fn opened(&self) -> Vec<Url> {
         self.opened.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn paths(&self) -> Vec<std::path::PathBuf> {
+        self.paths.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 }
 
@@ -131,6 +142,11 @@ impl TestOpener {
 impl Opener for TestOpener {
     fn open_url(&self, url: &Url) -> Result<(), String> {
         self.opened.lock().unwrap_or_else(|p| p.into_inner()).push(url.clone());
+        Ok(())
+    }
+
+    fn open_path(&self, path: &std::path::Path) -> Result<(), String> {
+        self.paths.lock().unwrap_or_else(|p| p.into_inner()).push(path.to_path_buf());
         Ok(())
     }
 }
