@@ -200,7 +200,17 @@ fn training_teach_in(state: &AppState, cue: &str, trick: &str) -> Result<Trainin
 }
 
 fn training_forget_in(state: &AppState, cue: &str) -> Result<TrainingState, CmdError> {
-    let cue = language::normalise(cue);
+    // The Train page forgets a listed row by its cue key. A built-in row is keyed by the trick
+    // id, and `roll_over` is the one id `normalise` would turn into "roll over"; resolve the
+    // input against the tricks first, so the page's "roll_over" and a typed "roll over" both
+    // reach the same key before anything is normalised.
+    let raw = cue.trim();
+    let cue = if let Some(id) = TRICKS.iter().find(|id| **id == raw) {
+        (*id).to_string()
+    } else {
+        let normalised = language::normalise(raw);
+        TRICKS_INFO.iter().find(|(_, _, phrase)| language::normalise(phrase) == normalised).map(|(id, _, _)| (*id).to_string()).unwrap_or(normalised)
+    };
     if cue.is_empty() {
         return Err(CmdError::new("invalid_request"));
     }
@@ -453,6 +463,25 @@ mod tests {
         assert_eq!(rows[0].source, Source::Taught, "the instinct row was upgraded");
         assert!(rows[0].strength >= 0.55);
         assert!(!view.known.iter().any(|w| w.cue == "roll over"), "the phrase is never a key of its own");
+    }
+
+    #[test]
+    fn forgetting_a_taught_built_in_phrase_works_by_id_and_by_phrase() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+
+        // The page lists the upgraded row by its id, `roll_over`.
+        training_teach_in(&state, "Roll over", "roll_over").unwrap();
+        let after = training_forget_in(&state, "roll_over").unwrap();
+        let row = after.known.iter().find(|w| w.trick == "roll_over").expect("the instinct row");
+        assert_eq!(row.source, Source::Instinct, "the page's Forget by id restores instinct");
+        assert!((row.strength - 0.35).abs() < 1e-9);
+
+        // A person typing the phrase reaches the same key.
+        training_teach_in(&state, "Roll over", "roll_over").unwrap();
+        let after = training_forget_in(&state, "roll over").unwrap();
+        let row = after.known.iter().find(|w| w.trick == "roll_over").expect("the instinct row");
+        assert_eq!(row.source, Source::Instinct, "a typed phrase also restores instinct");
     }
 
     #[test]
