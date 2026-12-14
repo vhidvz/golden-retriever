@@ -57,6 +57,16 @@ pub struct Recurring {
     pub days: u32,
 }
 
+/// A habit the person gave a standing answer about ("always do that", "don't help me with
+/// this"), so the Skills page can show it and let them take it back.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct HabitAnswer {
+    pub key: String,
+    pub apps: Vec<String>,
+    pub standing_yes: bool,
+    pub never: bool,
+}
+
 impl Patterns {
     /// An application came to the front at `now`. Returns a sequence that has
     /// just recurred often enough to count as a habit, the moment it does.
@@ -171,6 +181,29 @@ impl Patterns {
     pub fn tracked(&self) -> usize {
         self.sequences.len()
     }
+
+    /// Every habit with a standing answer, in key order.
+    pub fn answers(&self) -> Vec<HabitAnswer> {
+        self.sequences
+            .iter()
+            .filter(|(_, seen)| seen.standing_yes || seen.never)
+            .map(|(key, seen)| HabitAnswer {
+                key: key.clone(),
+                apps: key.split(" > ").map(str::to_string).collect(),
+                standing_yes: seen.standing_yes,
+                never: seen.never,
+            })
+            .collect()
+    }
+
+    /// Takes a standing answer back. True when one was there.
+    pub fn clear_answer(&mut self, key: &str) -> bool {
+        let Some(seen) = self.sequences.get_mut(key) else { return false };
+        let changed = seen.standing_yes || seen.never;
+        seen.standing_yes = false;
+        seen.never = false;
+        changed
+    }
 }
 
 pub const HABIT_TIMES: u32 = 5;
@@ -267,5 +300,22 @@ mod tests {
         }
         let restored: Patterns = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(restored.habits(), p.habits());
+    }
+
+    #[test]
+    fn a_standing_answer_is_listed_and_can_be_taken_back() {
+        let mut p = Patterns::default();
+        for d in 0..3 {
+            work(&mut p, 86_400.0 * f64::from(d), &["terminal", "editor", "browser", "terminal", "editor", "browser", "files"]);
+        }
+        assert!(p.answers().is_empty(), "no standing answer yet");
+        p.habit_mut("terminal > editor > browser").unwrap().standing_yes = true;
+        let answers = p.answers();
+        assert_eq!(answers.len(), 1);
+        assert_eq!(answers[0].apps, ["terminal", "editor", "browser"]);
+        assert!(answers[0].standing_yes && !answers[0].never);
+        assert!(p.clear_answer("terminal > editor > browser"));
+        assert!(p.answers().is_empty());
+        assert!(!p.clear_answer("terminal > editor > browser"), "nothing left to take back");
     }
 }

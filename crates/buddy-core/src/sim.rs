@@ -444,6 +444,16 @@ impl Sim {
         }
     }
 
+    /// Every habit the person gave a standing answer about, for the Skills page.
+    pub fn habit_answers(&self) -> Vec<crate::patterns::HabitAnswer> {
+        self.patterns.answers()
+    }
+
+    /// Takes a standing answer back. True when one was there.
+    pub fn clear_habit_answer(&mut self, key: &str) -> bool {
+        self.patterns.clear_answer(key)
+    }
+
     pub fn body(&self) -> Body {
         Body { x_frac: self.x_frac(), facing: self.facing }
     }

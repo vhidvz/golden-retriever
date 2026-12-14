@@ -7,11 +7,15 @@
 
 use crate::error::CmdError;
 use crate::log::{info, warning};
+use crate::skills::Permissions;
 use anyhow::Result;
+use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, Proposal};
+use buddy_core::patterns::HabitAnswer;
+use buddy_core::sim::Answer;
 use buddy_core::training::Training;
 use buddy_core::{Body, Command, Heard, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Store};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -20,6 +24,10 @@ use tauri::{AppHandle, Emitter};
 const TICK_MOVING: Duration = Duration::from_millis(50);
 const TICK_RESTING: Duration = Duration::from_millis(250);
 const SAVE_EVERY: Duration = Duration::from_secs(30);
+/// How often the notice board reads the simulation while the panel is closed.
+const NOTICE_EVERY: Duration = Duration::from_secs(30);
+/// A launch after at least this long away earns a welcome-back card.
+const WELCOME_BACK_AFTER: i64 = 30 * 60;
 
 /// The simulation's wall clock, for the life loop that runs without an `AppState` clock.
 pub fn now() -> f64 {
@@ -45,6 +53,13 @@ struct Inner {
     last_state: Option<StateMsg>,
     last_push: Instant,
     last_save: Instant,
+    /// The person's grants, kept beside the simulation and saved with it.
+    permissions: Permissions,
+    /// What he wants the person to see.
+    notices: NoticeBoard,
+    last_notices: Instant,
+    /// Consumed by the first board update after a long absence.
+    welcome_back_once: bool,
 }
 
 pub struct Life {
@@ -83,6 +98,22 @@ impl Life {
         let settings: Settings = store.load("settings")?.unwrap_or_default();
         let body: Body = store.load("body")?.unwrap_or_default();
         let mind: Mind = store.load("mind")?.unwrap_or_default();
+        // A broken grants or notices document must not cost the person his whole dog: the
+        // store's own recovery covers the file, and a readable document is used as it is.
+        let permissions: Permissions = match store.load("permissions") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(error) => {
+                warning!("the permissions could not be read ({error:#}); using the defaults");
+                Permissions::default()
+            }
+        };
+        let notices: NoticeBoard = match store.load("notices") {
+            Ok(value) => value.unwrap_or_default(),
+            Err(error) => {
+                warning!("the notices could not be read ({error:#}); starting an empty board");
+                NoticeBoard::default()
+            }
+        };
         let remembered = store.recent_behaviour(400)?;
         if newborn {
             store.journal(start as i64, "born", &json!({ "name": identity.name }))?;
@@ -98,9 +129,21 @@ impl Life {
         let mut sim = Sim::new(identity, life, settings, body, mind, seed);
         sim.remember(remembered.iter().map(|r| (r.ts + r.secs, r.activity, r.variant)));
         sim.returned_after(away_secs as f64);
-        let inner = Inner { store, sim, started: start, last_state: None, last_push: Instant::now(), last_save: Instant::now() };
+        let inner = Inner {
+            store,
+            sim,
+            started: start,
+            last_state: None,
+            last_push: Instant::now(),
+            last_save: Instant::now(),
+            permissions,
+            notices,
+            last_notices: Instant::now(),
+            welcome_back_once: away_secs >= WELCOME_BACK_AFTER,
+        };
         let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
         life.persist()?;
+        life.refresh_notices();
         info!("life opened (newborn: {newborn}, away {away_secs} s)");
         Ok(life)
     }
@@ -126,6 +169,168 @@ impl Life {
         }
     }
 
+    /// Reads the simulation into the notice board now. The panel calls this on every poll; the
+    /// life loop does it on its own so unread counts grow while the panel is closed.
+    fn refresh_notices(&self) {
+        let mut inner = self.lock();
+        refresh_notices(&mut inner, now());
+    }
+
+    /// The cards, the unread count, and whether quiet mode is on.
+    pub fn notices(&self) -> (Vec<Notice>, usize, bool) {
+        let mut inner = self.lock();
+        let at = now();
+        refresh_notices(&mut inner, at);
+        (inner.notices.notices().to_vec(), inner.notices.unread(), inner.sim.settings.quiet)
+    }
+
+    pub fn notice(&self, key: &str) -> Option<Notice> {
+        let mut inner = self.lock();
+        refresh_notices(&mut inner, now());
+        inner.notices.notice(key).cloned()
+    }
+
+    pub fn notice_proposal(&self, key: &str) -> Option<Proposal> {
+        let mut inner = self.lock();
+        refresh_notices(&mut inner, now());
+        inner.notices.proposal(key)
+    }
+
+    /// A spoken request waits as a proposal card. The key names it.
+    pub fn notice_propose(&self, skill: &str, arguments: &Value) -> String {
+        let mut inner = self.lock();
+        let at = now();
+        let quiet = inner.sim.settings.quiet;
+        let (key, _) = inner.notices.propose(skill, arguments, quiet, at);
+        save_notices(&inner, at);
+        key
+    }
+
+    /// A proposal ran: its card becomes a result card. The new key, when it did.
+    pub fn notice_resolve(&self, key: &str, ok: bool, code: &str) -> Option<String> {
+        let mut inner = self.lock();
+        let at = now();
+        let result = inner.notices.resolve_proposal(key, ok, code, at);
+        if result.is_some() {
+            save_notices(&inner, at);
+        }
+        result
+    }
+
+    pub fn notice_later(&self, key: &str) -> bool {
+        let mut inner = self.lock();
+        let at = now();
+        let changed = inner.notices.later(key, at);
+        if changed {
+            save_notices(&inner, at);
+        }
+        changed
+    }
+
+    pub fn notice_remove(&self, key: &str) -> bool {
+        let mut inner = self.lock();
+        let at = now();
+        let changed = inner.notices.remove(key);
+        if changed {
+            save_notices(&inner, at);
+        }
+        changed
+    }
+
+    pub fn notice_clear(&self) -> bool {
+        let mut inner = self.lock();
+        let at = now();
+        let changed = inner.notices.clear(at);
+        if changed {
+            save_notices(&inner, at);
+        }
+        changed
+    }
+
+    pub fn notice_seen(&self) -> bool {
+        let mut inner = self.lock();
+        let at = now();
+        let changed = inner.notices.seen();
+        if changed {
+            save_notices(&inner, at);
+        }
+        changed
+    }
+
+    /// Removes an offer's card; "never" keeps it from coming back.
+    pub fn answer_offer(&self, id: &str, never: bool) -> bool {
+        let mut inner = self.lock();
+        let at = now();
+        let changed = inner.notices.answer_offer(id, never);
+        if changed {
+            save_notices(&inner, at);
+        }
+        changed
+    }
+
+    /// The person answered one of his offers; the simulation remembers it.
+    pub fn offer_answered(&self, habit: Option<&str>, answer: Answer) {
+        let mut inner = self.lock();
+        let at = now();
+        let outputs = inner.sim.offer_answered(habit, answer, at);
+        let _ = absorb(&mut inner, outputs, at);
+        save_mind(&inner);
+    }
+
+    pub fn permissions(&self) -> Permissions {
+        self.lock().permissions.clone()
+    }
+
+    pub fn save_permissions(&self, permissions: &Permissions) -> Result<()> {
+        let mut inner = self.lock();
+        inner.permissions = permissions.clone();
+        inner.store.save("permissions", permissions, now() as i64)
+    }
+
+    /// Every habit with a standing "always" or "never".
+    pub fn habit_answers(&self) -> Vec<HabitAnswer> {
+        self.lock().sim.habit_answers()
+    }
+
+    /// Takes a standing answer back and saves the mind.
+    pub fn clear_habit_answer(&self, key: &str) -> bool {
+        let mut inner = self.lock();
+        let changed = inner.sim.clear_habit_answer(key);
+        if changed {
+            save_mind(&inner);
+            if let Err(e) = inner.store.journal(now() as i64, "habit_answer_revoked", &json!({ "key": key })) {
+                warning!("could not journal the revoked answer: {e:#}");
+            }
+        }
+        changed
+    }
+
+    /// Records that a skill ran, and whether it worked. Never its arguments or output.
+    pub fn journal_skill(&self, skill: &str, ok: bool) {
+        if let Err(e) = self.lock().store.journal(now() as i64, "skill_ran", &json!({ "skill": skill, "ok": ok })) {
+            warning!("could not journal a skill run: {e:#}");
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_needs_for_test(&self, needs: buddy_core::needs::Needs) {
+        let mut inner = self.lock();
+        inner.sim.needs = needs;
+        refresh_notices(&mut inner, now());
+    }
+
+    #[cfg(test)]
+    pub fn apply_for_test(&self, command: Command) -> LifeStatus {
+        {
+            let mut inner = self.lock();
+            let at = now();
+            let outputs = inner.sim.apply(command, at);
+            let _ = absorb(&mut inner, outputs, at);
+            refresh_notices(&mut inner, at);
+        }
+        self.status()
+    }
+
     /// The simulation's settings as they stand. A copy, so no lock outlives the call.
     pub fn settings(&self) -> Settings {
         self.lock().sim.settings.clone()
@@ -138,7 +343,9 @@ impl Life {
             let mut inner = self.lock();
             let at = now();
             let outputs = inner.sim.apply(command, at);
-            absorb(&mut inner, outputs, at)
+            let events = absorb(&mut inner, outputs, at);
+            refresh_notices(&mut inner, at);
+            events
         };
         emit_all(app, events);
         self.status()
@@ -253,6 +460,10 @@ impl Life {
         let at = now();
         let outputs = inner.sim.tick(at, local_hour());
         let events = absorb(&mut inner, outputs, at);
+        if inner.last_notices.elapsed() >= NOTICE_EVERY {
+            refresh_notices(&mut inner, at);
+            inner.last_notices = Instant::now();
+        }
         let moving = inner.sim.is_moving();
         let state = inner.sim.snapshot(at);
         let push = inner.last_state.as_ref() != Some(&state) && (moving || inner.last_push.elapsed() >= TICK_RESTING);
@@ -294,8 +505,35 @@ fn persist(inner: &Inner, at: f64) -> Result<()> {
     inner.store.save("settings", &inner.sim.settings, t)?;
     inner.store.save("body", &inner.sim.body(), t)?;
     inner.store.save("mind", &inner.sim.mind(), t)?;
+    inner.store.save("permissions", &inner.permissions, t)?;
+    inner.store.save("notices", &inner.notices, t)?;
     inner.store.backup_daily(t)?;
     Ok(())
+}
+
+/// Reads the simulation into the board. The one-shot welcome-back flag is spent here.
+fn refresh_notices(inner: &mut Inner, at: f64) {
+    let state = inner.sim.snapshot(at);
+    let mind = inner.sim.mind();
+    let input = NoticeInput {
+        needs: mind.needs,
+        activity: state.activity,
+        user_here: state.user_here,
+        quiet: state.quiet,
+        food_out: mind.food_out,
+        water_out: mind.water_out,
+        welcome_back: std::mem::take(&mut inner.welcome_back_once),
+        offer: None,
+    };
+    if inner.notices.update(&input, at) {
+        save_notices(inner, at);
+    }
+}
+
+fn save_notices(inner: &Inner, at: f64) {
+    if let Err(e) = inner.store.save("notices", &inner.notices, at as i64) {
+        warning!("could not save the notices: {e:#}");
+    }
 }
 
 /// Saves after a mind change that did not come from a tick. A failure is logged: the panel's

@@ -14,6 +14,7 @@ mod life;
 mod log;
 mod mind;
 mod models;
+mod notices;
 mod overlay;
 mod paths;
 mod ports;
@@ -55,6 +56,9 @@ pub struct AppState {
     /// Where every request round is recorded (D-017). `None` when the file could not be
     /// opened; a chat then runs unrecorded instead of failing.
     pub usage: Option<UsageStore>,
+    /// The skills host: the one-at-a-time run, the pending approval, the last result and the
+    /// way back. The page only sends names and arguments.
+    pub skills: skills::Skills,
     clock: Arc<dyn Clock>,
 }
 
@@ -85,6 +89,7 @@ impl AppState {
     ) -> anyhow::Result<AppState> {
         let developer = session.is_some();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
+        let skills = skills::Skills::new(paths.data_dir.clone());
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
         let account = account::Account::open(paths.purchases());
         let usage_path = paths.usage_database();
@@ -104,6 +109,7 @@ impl AppState {
             ai,
             account,
             usage,
+            skills,
             clock,
         })
     }
@@ -352,6 +358,20 @@ pub fn run() {
             mind::journal_list,
             mind::export_data,
             talk::talk,
+            skills::commands::skills_state,
+            skills::commands::skill_policy,
+            skills::commands::skill_folder_add,
+            skills::commands::skill_folder_remove,
+            skills::commands::skill_command_revoke,
+            skills::commands::habit_revoke,
+            skills::commands::skill_run,
+            skills::commands::skill_confirm,
+            skills::commands::skill_undo,
+            skills::commands::helper_dry_run,
+            skills::commands::helper_run,
+            notices::notices_list,
+            notices::notices_action,
+            notices::notices_seen,
             account::account_overview,
             account::account_refresh,
             account::account_activity,

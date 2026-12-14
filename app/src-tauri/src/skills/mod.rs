@@ -4,8 +4,11 @@
 //! whether a run asks; this module decides what a run does and keeps it inside the folders the
 //! person approved. Nothing here opens a window or holds the simulation's lock.
 
+pub mod commands;
 pub mod helpers;
 pub mod platform;
+
+pub use commands::{SkillOutcome, Skills, SkillsState};
 
 use crate::ports::Opener;
 use buddy_core::language::normalise;
