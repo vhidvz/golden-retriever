@@ -26,6 +26,7 @@
     "allow-memory-forget",
     "allow-journal-list",
     "allow-export-data",
+    "allow-talk",
     "allow-account-overview",
     "allow-account-refresh",
     "allow-account-activity",

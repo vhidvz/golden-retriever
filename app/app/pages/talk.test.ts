@@ -1,0 +1,292 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises } from "@vue/test-utils";
+import { mountSuspended } from "@nuxt/test-utils/runtime";
+import { formatPercent } from "~/lib/i18n";
+import App from "~/app.vue";
+
+// The page reaches the Tauri commands only through `~/lib/api`; this mock stands in for the
+// IPC bridge, so the test proves the page's rendering and wiring, not Tauri.
+const apiMock = vi.hoisted(() => ({
+  aiOverview: vi.fn(),
+  talk: vi.fn(),
+  aiCancel: vi.fn(),
+  trainingFeedback: vi.fn(),
+  memoryForget: vi.fn(),
+  setupInfo: vi.fn(),
+  setLanguage: vi.fn(),
+}));
+
+vi.mock("~/lib/api", () => ({
+  api: {
+    aiOverview: apiMock.aiOverview,
+    talk: apiMock.talk,
+    aiCancel: apiMock.aiCancel,
+    trainingFeedback: apiMock.trainingFeedback,
+    memoryForget: apiMock.memoryForget,
+    setupInfo: apiMock.setupInfo,
+    setLanguage: apiMock.setLanguage,
+  },
+  errorCode: () => "internal",
+}));
+
+const SETUP = {
+  settings_file: "",
+  settings_file_exists: false,
+  model_gateway: { state: "configured" },
+  payment_gateway: { state: "configured" },
+  identity: { state: "configured" },
+  language: "en",
+};
+
+const OVERVIEW = {
+  local: {
+    url: "http://127.0.0.1:11434",
+    running: true,
+    version: "0.5.0",
+    models: [
+      { name: "llama3:8b", size_bytes: 4_000_000_000, family: "llama", parameter_size: "8B", quantization: "Q4_K_M", remote: false },
+      { name: "cloud:70b", size_bytes: null, family: null, parameter_size: null, quantization: null, remote: true },
+    ],
+  },
+  gateway: {
+    setup: { state: "configured" },
+    state: "reachable",
+    models: [
+      { id: "cloud-large", name: "Cloud Large", access: "time_pass", context_length: 128_000, prompt_per_million: null, completion_per_million: null, supported_parameters: ["tools"] },
+      { id: "metered-x", name: "Metered X", access: "metered", context_length: 32_000, prompt_per_million: 1.5, completion_per_million: 6, supported_parameters: [] },
+    ],
+  },
+  signed_in: true,
+  routes: {
+    local: { state: "ready" },
+    time_pass: { state: "ready" },
+    metered: { state: "ready" },
+  },
+};
+
+/** What the core understood, in the shape the command returns. */
+function heard(message: string, over: Record<string, unknown> = {}) {
+  return { heard: { kind: "unknown" }, trick: null, strength: null, memory: null, message, ...over };
+}
+
+/** Sets the shared language through the Settings page, as a person would. */
+async function setLanguage(label: "English" | "فارسی"): Promise<void> {
+  const settings = await mountSuspended(App, { route: "/settings" });
+  await flushPromises();
+  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
+  expect(radio).toBeDefined();
+  await radio!.trigger("click");
+  await flushPromises();
+  settings.unmount();
+}
+
+async function send(wrapper: Awaited<ReturnType<typeof mountSuspended>>, text: string): Promise<void> {
+  await wrapper.find("textarea").setValue(text);
+  await wrapper.findAll(".actions button")[0]!.trigger("click");
+  await flushPromises();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  apiMock.setupInfo.mockResolvedValue(SETUP);
+  apiMock.aiOverview.mockResolvedValue(OVERVIEW);
+  apiMock.aiCancel.mockResolvedValue(undefined);
+  apiMock.trainingFeedback.mockResolvedValue({ heard: { kind: "praise" }, trick: null, strength: null, memory: null, message: "praised" });
+  apiMock.memoryForget.mockResolvedValue(true);
+  apiMock.setLanguage.mockResolvedValue(undefined);
+});
+
+describe("Talk", () => {
+  it("shows the person's line, the panel's answer with its label, and the understanding strip", async () => {
+    apiMock.talk.mockImplementation((_text, _history, _target, _id, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "started", route: "local", model: "llama3:8b" });
+      onEvent({ type: "delta", text: "The " });
+      onEvent({ type: "delta", text: "weather is fine." });
+      onEvent({ type: "finished", reason: "stop" });
+      return Promise.resolve({ heard: heard("unknown"), answer: "The weather is fine." });
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "what's the weather?");
+
+    const text = wrapper.text();
+    expect(text).toContain("what's the weather?");
+    expect(text).toContain("An answer");
+    expect(text).toContain("The weather is fine.");
+    expect(text.toLowerCase()).not.toContain("he says");
+    expect(text).toContain("He heard a question.");
+
+    wrapper.unmount();
+  });
+
+  it("shows what he understood for a cue, with its strength in the reader's digits", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("obeyed", { heard: { kind: "cue", detail: "sit" }, trick: "sit", strength: 0.4 }),
+      answer: null,
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "sit");
+
+    const strip = wrapper.find(".strip").text();
+    expect(strip).toContain("sit");
+    expect(strip).toContain("He did it.");
+    expect(strip).toContain(formatPercent("en", 0.4));
+    // A cue never shows a model answer.
+    expect(wrapper.find(".message.panel").exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it("quick phrases fill the input and send nothing unheard", async () => {
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+
+    const quick = wrapper.findAll(".quick button");
+    const sit = quick.find((button) => button.text() === "sit");
+    expect(sit).toBeDefined();
+    await sit!.trigger("click");
+    expect((wrapper.find("textarea").element as HTMLTextAreaElement).value).toBe("sit");
+
+    const remember = quick.find((button) => button.text().startsWith("remember that"));
+    expect(remember).toBeDefined();
+    await remember!.trigger("click");
+    expect((wrapper.find("textarea").element as HTMLTextAreaElement).value).toBe("remember that ");
+
+    expect(apiMock.talk).not.toHaveBeenCalled();
+
+    wrapper.unmount();
+  });
+
+  it("sends the chosen route and model, and the visible history with the words", async () => {
+    apiMock.talk.mockResolvedValue({ heard: heard("unknown"), answer: "A fine answer." });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+
+    // The first ready model is the free local one, chosen by default.
+    expect((wrapper.find("select").element as HTMLSelectElement).value).toBe("local:llama3:8b");
+
+    await send(wrapper, "hello there");
+
+    expect(apiMock.talk).toHaveBeenCalledWith(
+      "hello there",
+      [],
+      { route: "local", model: "llama3:8b" },
+      expect.any(String),
+      expect.any(Function),
+    );
+
+    // The second turn carries the first line as history.
+    apiMock.talk.mockResolvedValueOnce({ heard: heard("unknown"), answer: "Again." });
+    await send(wrapper, "and again?");
+    const lastCall = apiMock.talk.mock.calls[1]!;
+    expect(lastCall[1]).toEqual([
+      { from: "person", text: "hello there" },
+      { from: "panel", text: "A fine answer." },
+    ]);
+
+    wrapper.unmount();
+  });
+
+  it("grows the answer as it streams and keeps the partial on stop", async () => {
+    let emit!: (event: unknown) => void;
+    let resolve!: (outcome: unknown) => void;
+    apiMock.talk.mockImplementation((_text, _history, _target, _id, onEvent: (e: unknown) => void) => {
+      emit = onEvent;
+      return new Promise((done) => {
+        resolve = done;
+      });
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "tell me something");
+
+    // Feedback stays available while the model answers.
+    const feedback = wrapper.findAll(".feedback button");
+    expect(feedback.map((button) => button.text())).toEqual(["Praise", "Treat", "Not quite", "Quiet"]);
+    await feedback[0]!.trigger("click");
+    await flushPromises();
+    expect(apiMock.trainingFeedback).toHaveBeenCalledWith("praise");
+
+    emit({ type: "started", route: "local", model: "llama3:8b" });
+    emit({ type: "delta", text: "Hel" });
+    await flushPromises();
+    expect(wrapper.find(".message.panel").text()).toContain("Hel");
+
+    emit({ type: "delta", text: "lo" });
+    await flushPromises();
+    expect(wrapper.find(".message.panel").text()).toContain("Hello");
+
+    // Stop asks the shell to cancel, using the request id the page fixed before sending.
+    const requestId = apiMock.talk.mock.calls[0]![3];
+    await wrapper.findAll(".actions button")[1]!.trigger("click");
+    await flushPromises();
+    expect(apiMock.aiCancel).toHaveBeenCalledWith(requestId);
+
+    // A stopped turn keeps what had arrived.
+    resolve({ heard: heard("unknown"), answer: "Hello" });
+    await flushPromises();
+    expect(wrapper.find(".message.panel").text()).toContain("Hello");
+    // The turn ended: Stop is disabled again.
+    expect((wrapper.findAll(".actions button")[1]!.element as HTMLButtonElement).disabled).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it("sends cues without a model when no route is usable, and says they still work", async () => {
+    const noRoutes = {
+      ...OVERVIEW,
+      local: { ...OVERVIEW.local, running: false, models: [] },
+      gateway: { ...OVERVIEW.gateway, models: [] },
+      routes: {
+        local: { state: "blocked", blocker: "local_runtime_not_running" },
+        time_pass: { state: "blocked", blocker: "gateway_not_configured" },
+        metered: { state: "blocked", blocker: "gateway_not_configured" },
+      },
+    };
+    apiMock.aiOverview.mockResolvedValue(noRoutes);
+    apiMock.talk.mockResolvedValue({
+      heard: heard("obeyed", { heard: { kind: "cue", detail: "sit" }, trick: "sit", strength: 0.4 }),
+      answer: null,
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("Without a model, his cues and memory still work.");
+    await send(wrapper, "sit");
+
+    expect(apiMock.talk).toHaveBeenCalledWith("sit", [], null, expect.any(String), expect.any(Function));
+    expect(wrapper.find(".strip").text()).toContain("He did it.");
+
+    wrapper.unmount();
+  });
+
+  it("shows the labels and strength in Persian, right to left", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.talk.mockResolvedValue({
+      heard: heard("obeyed", { heard: { kind: "cue", detail: "بشین" }, trick: "sit", strength: 0.4 }),
+      answer: null,
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "بشین");
+
+    expect(document.documentElement.dir).toBe("rtl");
+    const text = wrapper.text();
+    expect(text).toContain("گفتگو");
+    expect(text).toContain("انجامش داد.");
+    expect(text).toContain(formatPercent("fa", 0.4));
+    expect(text).not.toContain("He did it.");
+    expect(text).toMatch(/[۰-۹]/);
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+});

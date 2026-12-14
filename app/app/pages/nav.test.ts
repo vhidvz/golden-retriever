@@ -9,6 +9,7 @@ const apiMock = vi.hoisted(() => ({
   lifeStatus: vi.fn(),
   lifeAction: vi.fn(),
   rename: vi.fn(),
+  aiOverview: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -18,6 +19,7 @@ vi.mock("~/lib/api", () => ({
     lifeStatus: apiMock.lifeStatus,
     lifeAction: apiMock.lifeAction,
     rename: apiMock.rename,
+    aiOverview: apiMock.aiOverview,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -96,6 +98,17 @@ beforeEach(() => {
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
   apiMock.setLanguage.mockResolvedValue(undefined);
+  // The Talk page reads the routes and models when it mounts; the sidebar test needs no more.
+  apiMock.aiOverview.mockResolvedValue({
+    local: { url: "", running: false, version: null, models: [] },
+    gateway: { setup: { state: "configured" }, state: "configured", models: [] },
+    signed_in: false,
+    routes: {
+      local: { state: "blocked", blocker: "local_runtime_not_running" },
+      time_pass: { state: "blocked", blocker: "not_signed_in" },
+      metered: { state: "blocked", blocker: "not_signed_in" },
+    },
+  });
 });
 
 describe("The sidebar", () => {

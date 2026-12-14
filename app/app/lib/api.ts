@@ -152,6 +152,18 @@ export interface ExportResult {
   path: string;
 }
 
+/** One line of the Talk's visible conversation; it lives only in the page. */
+export interface ChatLine {
+  from: "person" | "panel";
+  text: string;
+}
+
+/** What the core understood, and the model's answer when one was asked for. */
+export interface TalkOutcome {
+  heard: HearOutcome;
+  answer: string | null;
+}
+
 export type Setup = { state: "not_configured" } | { state: "invalid"; reason: string } | { state: "configured" };
 export type GatewayState = "not_configured" | "invalid" | "configured" | "reachable" | "unreachable";
 export type Blocker =
@@ -381,6 +393,21 @@ export const api = {
   memoryForget: (id: number) => invoke<boolean>("memory_forget", { id }),
   journalList: (limit: number) => invoke<JournalRow[]>("journal_list", { limit }),
   exportData: () => invoke<ExportResult>("export_data"),
+  /**
+   * Says something to him and, when a model is chosen and the words ask for one, returns the
+   * model's answer. The events stream on `onEvent`; Stop calls `aiCancel` with `requestId`.
+   */
+  talk: (
+    text: string,
+    history: ChatLine[],
+    target: { route: "local" | "remote"; model: string } | null,
+    requestId: string,
+    onEvent: (e: ModelEvent) => void,
+  ) => {
+    const channel = new Channel<ModelEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TalkOutcome>("talk", { text, history, route: target?.route ?? null, model: target?.model ?? null, requestId, onEvent: channel });
+  },
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),

@@ -20,6 +20,7 @@ mod ports;
 mod purchase;
 mod reconcile;
 mod settings;
+mod talk;
 mod tools;
 mod tray;
 
@@ -349,6 +350,7 @@ pub fn run() {
             mind::memory_forget,
             mind::journal_list,
             mind::export_data,
+            talk::talk,
             account::account_overview,
             account::account_refresh,
             account::account_activity,

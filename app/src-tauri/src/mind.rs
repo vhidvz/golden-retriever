@@ -175,12 +175,6 @@ fn message_for(heard: &Heard, confused: bool) -> &'static str {
     }
 }
 
-fn remember_view(state: &AppState, heard: &Heard) -> Option<MemoryView> {
-    let Heard::Remember(text) = heard else { return None };
-    let rows = state.life.memories().ok()?;
-    rows.into_iter().rev().find(|row| row.get("text").and_then(Value::as_str) == Some(text.as_str())).and_then(|row| serde_json::from_value(row).ok())
-}
-
 fn training_state_in(state: &AppState) -> TrainingState {
     training_view(&state.life.training())
 }
@@ -206,11 +200,22 @@ fn training_forget_in(state: &AppState, cue: &str) -> Result<TrainingState, CmdE
     Ok(training_view(&state.life.training()))
 }
 
-fn training_hear_in(state: &AppState, text: &str) -> Result<HearOutcome, CmdError> {
+/// What the core reads in the words, without acting on them yet. `talk` reads this first so a
+/// cue can act and never also reach a model.
+pub(crate) fn understand_text(state: &AppState, text: &str) -> Heard {
     let training = state.life.training();
     let name = state.life.status().state.name;
     let taught = training.known_cues(&TRICKS);
-    let heard = language::understand(text, &[name.as_str()], &taught);
+    language::understand(text, &[name.as_str()], &taught)
+}
+
+/// Runs what he understood and reports it. A memory goes through the seam's `remember` (the one
+/// writer); anything else makes the simulation act through `hear`.
+pub(crate) fn outcome_for(state: &AppState, heard: Heard) -> HearOutcome {
+    if let Heard::Remember(text) = &heard {
+        let memory = state.life.remember(text).ok().flatten().and_then(|row| serde_json::from_value(row).ok());
+        return HearOutcome { heard, trick: None, strength: None, memory, message: "remembered".into() };
+    }
     let _ = state.life.hear(heard.clone());
     let training = state.life.training();
     let (trick, strength) = match &heard {
@@ -219,9 +224,12 @@ fn training_hear_in(state: &AppState, text: &str) -> Result<HearOutcome, CmdErro
         _ => (None, None),
     };
     let confused = state.life.status().state.confusion > 0.5;
-    let memory = remember_view(state, &heard);
     let message = message_for(&heard, confused).to_string();
-    Ok(HearOutcome { heard, trick, strength, memory, message })
+    HearOutcome { heard, trick, strength, memory: None, message }
+}
+
+fn training_hear_in(state: &AppState, text: &str) -> Result<HearOutcome, CmdError> {
+    Ok(outcome_for(state, understand_text(state, text)))
 }
 
 fn training_feedback_in(state: &AppState, kind: &str) -> Result<HearOutcome, CmdError> {

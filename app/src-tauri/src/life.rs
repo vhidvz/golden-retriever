@@ -203,6 +203,15 @@ impl Life {
         seen
     }
 
+    /// Keeps something the person asked him to remember. The simulation takes it to heart and
+    /// the store keeps the words (through hearing it, the one writer of a memory); the stored
+    /// row comes back, or `None` when it did not land.
+    pub fn remember(&self, text: &str) -> Result<Option<serde_json::Value>> {
+        let _ = self.hear(Heard::Remember(text.to_string()));
+        let rows = self.memories()?;
+        Ok(rows.into_iter().rev().find(|row| row.get("text").and_then(serde_json::Value::as_str) == Some(text)))
+    }
+
     /// The store's own reads for the panel. Each answers a copy under the lock.
     pub fn memories(&self) -> Result<Vec<serde_json::Value>> {
         self.lock().store.memories()

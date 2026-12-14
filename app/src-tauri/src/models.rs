@@ -21,8 +21,8 @@ use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
 use tokio::sync::Notify;
 
-/// The longest prompt the test box sends; the conversation engine will have its own limits.
-const MAX_PROMPT_CHARS: usize = 8_000;
+/// The longest prompt one model turn may carry. The Models page and the Talk share it.
+pub(crate) const MAX_PROMPT_CHARS: usize = 8_000;
 
 /// How long the chat's own list refresh may take. The chat has already ended; this is a side
 /// errand and must never hold the person's failure message. Unit tests shorten it so a
@@ -165,6 +165,47 @@ impl Default for Ai {
     }
 }
 
+impl Ai {
+    /// Registers a running request so `ai_cancel` can stop it, and answers its cancel handle.
+    /// The request id is fixed before the first attempt and reused on retries.
+    pub(crate) fn begin_request(&self, request_id: &str) -> Arc<Notify> {
+        let cancel = Arc::new(Notify::new());
+        self.running.lock().unwrap_or_else(|p| p.into_inner()).insert(request_id.to_owned(), Arc::clone(&cancel));
+        cancel
+    }
+
+    /// Forgets a finished request so a late stop finds nothing.
+    pub(crate) fn end_request(&self, request_id: &str) {
+        self.running.lock().unwrap_or_else(|p| p.into_inner()).remove(request_id);
+    }
+}
+
+/// Resolves the interface's route and model to a plan and whether the model may use tools.
+/// Shared by `ai_chat` and `talk`, so both refuse an unknown model the same way.
+pub(crate) fn plan_for(state: &AppState, route: &str, model: &str) -> Result<(Route, bool), CmdError> {
+    match route {
+        "local" => {
+            let cache = state.ai.cache();
+            match cache.local_models.iter().find(|m| m.name == model) {
+                // A cloud model the local runtime lists is not free: it is not on this route.
+                // The local driver asks the runtime whether the model supports tools and
+                // offers the registry only when it does (D-018).
+                Some(m) if !m.remote => Ok((Route::Local, true)),
+                _ => Err(CmdError::new("unknown_model")),
+            }
+        }
+        "remote" => {
+            let cache = state.ai.cache();
+            match cache.remote_models.iter().find(|m| m.id == model) {
+                // A model whose list entry does not name `tools` chats with no registry.
+                Some(m) => Ok((m.route().ok_or(CmdError::new("refused"))?, m.supports_tools())),
+                None => Err(CmdError::new("unknown_model")),
+            }
+        }
+        _ => Err(CmdError::new("internal")),
+    }
+}
+
 /// Reads the local runtime and the remote catalogue into the cache.
 pub(crate) async fn refresh(state: &AppState) {
     let ai = &state.ai;
@@ -287,31 +328,10 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
         return Err(CmdError::new("invalid_request"));
     }
     let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None }];
-    let (plan, tools) = match route.as_str() {
-        "local" => {
-            let cache = state.ai.cache();
-            match cache.local_models.iter().find(|m| m.name == model) {
-                // A cloud model the local runtime lists is not free: it is not on this route.
-                // The local driver asks the runtime whether the model supports tools and
-                // offers the registry only when it does (D-018).
-                Some(m) if !m.remote => (Route::Local, true),
-                _ => return Err(CmdError::new("unknown_model")),
-            }
-        }
-        "remote" => {
-            let cache = state.ai.cache();
-            match cache.remote_models.iter().find(|m| m.id == model) {
-                // A model whose list entry does not name `tools` chats with no registry.
-                Some(m) => (m.route().ok_or(CmdError::new("refused"))?, m.supports_tools()),
-                None => return Err(CmdError::new("unknown_model")),
-            }
-        }
-        _ => return Err(CmdError::new("internal")),
-    };
+    let (plan, tools) = plan_for(&state, &route, &model)?;
 
     let id = uuid::Uuid::new_v4().to_string();
-    let cancel = Arc::new(Notify::new());
-    state.ai.running.lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), Arc::clone(&cancel));
+    let cancel = state.ai.begin_request(&id);
     let done_id = id.clone();
     let turn = ChatTurn { request_id: id.clone(), route: plan, model, messages, tools };
     tauri::async_runtime::spawn(async move {
@@ -319,7 +339,7 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
             let _ = on_event.send(event);
         };
         chat::run_turn(&state, turn, &send, cancel).await;
-        state.ai.running.lock().unwrap_or_else(|p| p.into_inner()).remove(&done_id);
+        state.ai.end_request(&done_id);
     });
     Ok(id)
 }

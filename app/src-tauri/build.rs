@@ -24,6 +24,7 @@ const COMMANDS: &[&str] = &[
     "memory_forget",
     "journal_list",
     "export_data",
+    "talk",
     "account_overview",
     "account_refresh",
     "account_activity",
