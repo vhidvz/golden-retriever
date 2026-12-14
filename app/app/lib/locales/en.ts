@@ -3,7 +3,7 @@
 
 export const en = {
   appName: "Golden Retriever",
-  nav: { home: "Home", models: "Models", account: "Account", settings: "Settings" },
+  nav: { home: "Home", talk: "Talk", train: "Train", journal: "Journal", models: "Models", account: "Account", settings: "Settings" },
   common: {
     refresh: "Refresh",
     retry: "Try again",
@@ -56,6 +56,18 @@ export const en = {
     greet: "greeting you", seek_attention: "asking for attention", eat: "eating", drink: "drinking", invite: "offering to help",
   } as Record<string, string>,
   stages: { puppy: "puppy", adolescent: "adolescent", young_adult: "young adult", mature: "mature dog" } as Record<string, string>,
+  talk: {
+    title: "Talk",
+    intro: "Say something to him, or ask a question. Simple cues work even without a model.",
+  },
+  train: {
+    title: "Train",
+    intro: "What he knows, what he is learning, and what he remembers.",
+  },
+  journal: {
+    title: "Journal",
+    intro: "What he did each day, without keeping your words.",
+  },
   models: {
     title: "Models",
     intro: "Golden Retriever lives without any model. Models only help him understand more.",

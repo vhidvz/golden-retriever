@@ -4,7 +4,7 @@ import type { Dictionary } from "./en";
 
 export const fa: Dictionary = {
   appName: "گلدن ریتریور",
-  nav: { home: "خانه", models: "مدل‌ها", account: "حساب", settings: "تنظیمات" },
+  nav: { home: "خانه", talk: "گفتگو", train: "آموزش", journal: "دفترچه", models: "مدل‌ها", account: "حساب", settings: "تنظیمات" },
   common: {
     refresh: "به‌روزرسانی",
     retry: "دوباره امتحان کنید",
@@ -58,6 +58,18 @@ export const fa: Dictionary = {
     seek_attention: "توجه می‌خواهد", eat: "غذا می‌خورد", drink: "آب می‌خورد", invite: "پیشنهاد کمک می‌دهد",
   },
   stages: { puppy: "توله", adolescent: "نوجوان", young_adult: "جوان بالغ", mature: "سگ پخته" },
+  talk: {
+    title: "گفتگو",
+    intro: "چیزی به او بگویید یا سؤالی بپرسید. نشانه‌های ساده حتی بدون مدل هم کار می‌کنند.",
+  },
+  train: {
+    title: "آموزش",
+    intro: "آنچه می‌داند، آنچه یاد می‌گیرد و آنچه به یاد می‌آورد.",
+  },
+  journal: {
+    title: "دفترچه",
+    intro: "آنچه هر روز کرده است، بدون نگه‌داشتن حرف‌های شما.",
+  },
   models: {
     title: "مدل‌ها",
     intro: "گلدن ریتریور بدون هیچ مدلی زندگی می‌کند. مدل‌ها فقط کمکش می‌کنند بیشتر بفهمد.",
