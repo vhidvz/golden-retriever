@@ -210,7 +210,7 @@ pub fn run_command(command: &str, timeout: Duration) -> Result<String, SkillFail
             Err(e) => return Err(SkillFailure::new("command_failed", e.to_string())),
         }
         if started.elapsed() > timeout {
-            stop(&mut child);
+            stop_child(&mut child);
             return Err(SkillFailure::new("command_timeout", String::new()));
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -223,7 +223,7 @@ pub fn run_command(command: &str, timeout: Duration) -> Result<String, SkillFail
 }
 
 /// Stops a command and, on Windows, the tree it started under the shell.
-fn stop(child: &mut Child) {
+pub(crate) fn stop_child(child: &mut Child) {
     #[cfg(windows)]
     {
         let pid = child.id().to_string();
