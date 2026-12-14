@@ -12,6 +12,7 @@ mod error;
 mod identity;
 mod life;
 mod log;
+mod mind;
 mod models;
 mod overlay;
 mod paths;
@@ -339,6 +340,15 @@ pub fn run() {
             models::ai_chat,
             models::ai_cancel,
             models::usage_recent,
+            mind::training_state,
+            mind::training_teach,
+            mind::training_forget,
+            mind::training_hear,
+            mind::training_feedback,
+            mind::memories_list,
+            mind::memory_forget,
+            mind::journal_list,
+            mind::export_data,
             account::account_overview,
             account::account_refresh,
             account::account_activity,

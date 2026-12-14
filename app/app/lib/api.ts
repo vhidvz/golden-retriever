@@ -69,6 +69,89 @@ export type LifeAction =
   | "pet" | "praise" | "feed" | "water" | "play" | "sleep" | "wake" | "show" | "hide"
   | "quiet_on" | "quiet_off" | "privacy_on" | "privacy_off";
 
+/** Where a cue's meaning came from (FR-TRAIN-1). */
+export type TrainingSource = "instinct" | "taught" | "learned";
+
+/** One cue and the trick it means to him. */
+export interface KnownWord {
+  cue: string;
+  trick: string;
+  strength: number;
+  source: TrainingSource;
+  rewards: number;
+  corrections: number;
+}
+
+/** One of the sixteen tricks he can do, with its built-in cue. */
+export interface Trick {
+  id: string;
+  name: string;
+  cue: string;
+}
+
+export interface TrainingState {
+  known: KnownWord[];
+  tricks: Trick[];
+}
+
+/** What the core understood, in the Rust enum's serde shape (adjacently tagged). */
+export type Heard =
+  | { kind: "cue"; detail: string }
+  | { kind: "praise" }
+  | { kind: "treat" }
+  | { kind: "approval" }
+  | { kind: "correction" }
+  | { kind: "stop" }
+  | { kind: "quiet" }
+  | { kind: "remember"; detail: string }
+  | { kind: "teach"; detail: { cue: string; trick: string } }
+  | { kind: "yes" }
+  | { kind: "always" }
+  | { kind: "not_now" }
+  | { kind: "no_help" }
+  | { kind: "task"; detail: { request: string; skill: string | null; argument: string | null } }
+  | { kind: "called" }
+  | { kind: "chat" }
+  | { kind: "unknown" };
+
+/** A memory he was told to keep, as the Train page lists it. */
+export interface MemoryView {
+  id: number;
+  ts: number;
+  text: string;
+  language: string;
+  source: string;
+}
+
+/** The kinds of feedback the Train page can give after hearing a cue. */
+export type FeedbackKind = "praise" | "treat" | "correct" | "quiet" | "stop";
+
+/**
+ * What an utterance meant and what came of it. `message` is a stable code the page words in
+ * the person's language: obeyed, puzzled, praised, corrected, remembered, and so on.
+ */
+export interface HearOutcome {
+  heard: Heard;
+  trick: string | null;
+  strength: number | null;
+  memory: MemoryView | null;
+  message: string;
+}
+
+/**
+ * One row of the journal. The store's public read has no row id, so `id` is this list's own
+ * key: 0 is the newest row.
+ */
+export interface JournalRow {
+  id: number;
+  ts: number;
+  kind: string;
+}
+
+export interface ExportResult {
+  path: string;
+}
+
 export type Setup = { state: "not_configured" } | { state: "invalid"; reason: string } | { state: "configured" };
 export type GatewayState = "not_configured" | "invalid" | "configured" | "reachable" | "unreachable";
 export type Blocker =
@@ -288,6 +371,16 @@ export const api = {
   aiCancel: (requestId: string) => invoke<void>("ai_cancel", { requestId }),
   usageRecent: (limit: number, before: number | null = null, beforeId: string | null = null) =>
     invoke<UsageRecordView[]>("usage_recent", { limit, before, beforeId }),
+
+  trainingState: () => invoke<TrainingState>("training_state"),
+  trainingTeach: (cue: string, trick: string) => invoke<TrainingState>("training_teach", { cue, trick }),
+  trainingForget: (cue: string) => invoke<TrainingState>("training_forget", { cue }),
+  trainingHear: (text: string) => invoke<HearOutcome>("training_hear", { text }),
+  trainingFeedback: (kind: FeedbackKind) => invoke<HearOutcome>("training_feedback", { kind }),
+  memoriesList: () => invoke<MemoryView[]>("memories_list"),
+  memoryForget: (id: number) => invoke<boolean>("memory_forget", { id }),
+  journalList: (limit: number) => invoke<JournalRow[]>("journal_list", { limit }),
+  exportData: () => invoke<ExportResult>("export_data"),
 
   accountOverview: () => invoke<AccountOverview>("account_overview"),
   accountRefresh: () => invoke<AccountOverview>("account_refresh"),

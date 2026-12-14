@@ -1,0 +1,546 @@
+//! The mind commands: what he knows, what he remembers, what he lived, and an export.
+//!
+//! The panel never opens the database: every read and write here goes through the same
+//! `Life` the simulation runs in, so the training he is using and the training the page
+//! shows are one record. The journal keeps the kind, never the person's words; the export
+//! is the store's own document, which holds no connection configuration, usage, purchases,
+//! conversation or token.
+
+use crate::AppState;
+use crate::error::CmdError;
+use crate::log::warning;
+use buddy_core::Output;
+use buddy_core::language::{self, Heard, TRICKS};
+use buddy_core::training::{Source, Training};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
+use tauri::State;
+
+/// One cue and the trick it means to him, as the Train page lists them.
+#[derive(Clone, Debug, Serialize)]
+pub struct KnownWord {
+    pub cue: String,
+    pub trick: String,
+    pub strength: f64,
+    pub source: Source,
+    pub rewards: u32,
+    pub corrections: u32,
+}
+
+/// One of the sixteen things he can do, with its built-in cue.
+#[derive(Clone, Debug, Serialize)]
+pub struct Trick {
+    pub id: String,
+    /// A plain name for the trick, for a page that has no translation of its own.
+    pub name: String,
+    /// The cue a person can use to ask for it.
+    pub cue: String,
+}
+
+/// What he knows, and what he could be taught.
+#[derive(Clone, Debug, Serialize)]
+pub struct TrainingState {
+    pub known: Vec<KnownWord>,
+    pub tricks: Vec<Trick>,
+}
+
+/// A memory he was told to keep, as the page lists it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MemoryView {
+    pub id: i64,
+    pub ts: i64,
+    pub text: String,
+    pub language: String,
+    pub source: String,
+}
+
+/// What an utterance meant, and what came of it.
+#[derive(Clone, Debug, Serialize)]
+pub struct HearOutcome {
+    /// The core's reading of the words: a cue, praise, a correction, something to remember.
+    pub heard: Heard,
+    /// The trick the cue means to him, or the pairing feedback strengthened.
+    pub trick: Option<String>,
+    pub strength: Option<f64>,
+    /// The memory just stored, when the words were "remember that …".
+    pub memory: Option<MemoryView>,
+    /// A stable code the page words in the person's language (see `message_for`).
+    pub message: String,
+}
+
+/// One row of the journal. The store's public read has no row id, so `id` is this list's
+/// own key: 0 is the newest row.
+#[derive(Clone, Debug, Serialize)]
+pub struct JournalRow {
+    pub id: i64,
+    pub ts: i64,
+    pub kind: String,
+}
+
+/// Where the export was written.
+#[derive(Clone, Debug, Serialize)]
+pub struct ExportResult {
+    pub path: String,
+}
+
+/// The sixteen tricks with a plain name and the cue the lexicon answers to (FR-TRAIN-1). The
+/// internal `snake_case` id never reaches the interface; `name` is a fallback for a page with
+/// no translation of its own.
+const TRICKS_INFO: [(&str, &str, &str); 16] = [
+    ("come", "Come", "come"),
+    ("sit", "Sit", "sit"),
+    ("down", "Down", "down"),
+    ("stand", "Stand", "stand"),
+    ("stay", "Stay", "stay"),
+    ("sleep", "Sleep", "sleep"),
+    ("wake", "Wake up", "wake up"),
+    ("speak", "Speak", "speak"),
+    ("paw", "Paw", "paw"),
+    ("spin", "Spin", "spin"),
+    ("roll_over", "Roll over", "roll over"),
+    ("bow", "Bow", "bow"),
+    ("shake", "Shake off", "shake off"),
+    ("stretch", "Stretch", "stretch"),
+    ("play", "Play", "play"),
+    ("look", "Look", "look"),
+];
+
+fn training_view(training: &Training) -> TrainingState {
+    let known = training
+        .known(&TRICKS)
+        .into_iter()
+        .map(|(cue, trick, pairing)| KnownWord {
+            cue,
+            trick,
+            strength: pairing.strength,
+            source: pairing.source,
+            rewards: pairing.rewarded,
+            corrections: pairing.corrected,
+        })
+        .collect();
+    let tricks = TRICKS
+        .iter()
+        .map(|id| {
+            let (name, cue) = TRICKS_INFO.iter().find(|(known, _, _)| known == id).map(|(_, name, cue)| (*name, *cue)).unwrap_or((*id, *id));
+            Trick { id: (*id).to_string(), name: name.to_string(), cue: cue.to_string() }
+        })
+        .collect();
+    TrainingState { known, tricks }
+}
+
+/// The strongest pairing for a cue: what the word means to him.
+fn strongest(training: &Training, cue: &str) -> (Option<String>, Option<f64>) {
+    training
+        .known(&TRICKS)
+        .into_iter()
+        .find(|(heard, _, _)| heard == cue)
+        .map(|(_, trick, pairing)| (Some(trick), Some(pairing.strength)))
+        .unwrap_or((None, None))
+}
+
+/// The pairing the feedback just changed, from the journal entry the simulation wrote.
+fn feedback_change(outputs: &[Output]) -> (Option<String>, Option<f64>) {
+    for output in outputs {
+        if let Output::Journal(entry) = output
+            && matches!(entry.kind, "reinforced" | "corrected")
+        {
+            let trick = entry.data.get("trick").and_then(Value::as_str).map(str::to_string);
+            let strength = entry.data.get("strength").and_then(Value::as_f64);
+            return (trick, strength);
+        }
+    }
+    (None, None)
+}
+
+/// A stable code; the page words it in the person's language (never vendor or internal text).
+fn message_for(heard: &Heard, confused: bool) -> &'static str {
+    match heard {
+        Heard::Cue(_) if confused => "puzzled",
+        Heard::Cue(_) => "obeyed",
+        Heard::Praise => "praised",
+        Heard::Treat => "treated",
+        Heard::Approval => "approved",
+        Heard::Correction => "corrected",
+        Heard::Stop => "stopped",
+        Heard::Quiet => "hushed",
+        Heard::Remember(_) => "remembered",
+        Heard::Teach { .. } => "taught",
+        Heard::Yes | Heard::Always => "agreed",
+        Heard::NotNow | Heard::NoHelp => "declined",
+        Heard::Task { .. } => "task",
+        Heard::Called => "called",
+        Heard::Chat => "chat",
+        Heard::Unknown => "unknown",
+    }
+}
+
+fn remember_view(state: &AppState, heard: &Heard) -> Option<MemoryView> {
+    let Heard::Remember(text) = heard else { return None };
+    let rows = state.life.memories().ok()?;
+    rows.into_iter().rev().find(|row| row.get("text").and_then(Value::as_str) == Some(text.as_str())).and_then(|row| serde_json::from_value(row).ok())
+}
+
+fn training_state_in(state: &AppState) -> TrainingState {
+    training_view(&state.life.training())
+}
+
+fn training_teach_in(state: &AppState, cue: &str, trick: &str) -> Result<TrainingState, CmdError> {
+    if !TRICKS.contains(&trick) {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let cue = language::normalise(cue);
+    if cue.is_empty() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    state.life.teach(&cue, trick);
+    Ok(training_view(&state.life.training()))
+}
+
+fn training_forget_in(state: &AppState, cue: &str) -> Result<TrainingState, CmdError> {
+    let cue = language::normalise(cue);
+    if cue.is_empty() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    state.life.forget(&cue);
+    Ok(training_view(&state.life.training()))
+}
+
+fn training_hear_in(state: &AppState, text: &str) -> Result<HearOutcome, CmdError> {
+    let training = state.life.training();
+    let name = state.life.status().state.name;
+    let taught = training.known_cues(&TRICKS);
+    let heard = language::understand(text, &[name.as_str()], &taught);
+    let _ = state.life.hear(heard.clone());
+    let training = state.life.training();
+    let (trick, strength) = match &heard {
+        Heard::Cue(cue) => strongest(&training, cue),
+        Heard::Teach { cue, .. } => strongest(&training, &language::normalise(cue)),
+        _ => (None, None),
+    };
+    let confused = state.life.status().state.confusion > 0.5;
+    let memory = remember_view(state, &heard);
+    let message = message_for(&heard, confused).to_string();
+    Ok(HearOutcome { heard, trick, strength, memory, message })
+}
+
+fn training_feedback_in(state: &AppState, kind: &str) -> Result<HearOutcome, CmdError> {
+    let heard = match kind {
+        "praise" => Heard::Praise,
+        "treat" => Heard::Treat,
+        "correct" => Heard::Correction,
+        "quiet" => Heard::Quiet,
+        "stop" => Heard::Stop,
+        _ => return Err(CmdError::new("invalid_request")),
+    };
+    let message = message_for(&heard, false).to_string();
+    let outputs = state.life.hear(heard.clone());
+    let (trick, strength) = feedback_change(&outputs);
+    Ok(HearOutcome { heard, trick, strength, memory: None, message })
+}
+
+fn memories_list_in(state: &AppState) -> Result<Vec<MemoryView>, CmdError> {
+    let rows = state.life.memories().map_err(|e| {
+        warning!("could not list memories: {e}");
+        CmdError::new("internal")
+    })?;
+    rows.into_iter()
+        .map(|row| {
+            serde_json::from_value(row).map_err(|e| {
+                warning!("a memory row did not parse: {e}");
+                CmdError::new("internal")
+            })
+        })
+        .collect()
+}
+
+fn memory_forget_in(state: &AppState, id: i64) -> Result<bool, CmdError> {
+    state.life.forget_memory(id).map_err(|e| {
+        warning!("could not forget memory {id}: {e}");
+        CmdError::new("internal")
+    })
+}
+
+fn journal_list_in(state: &AppState, limit: usize) -> Result<Vec<JournalRow>, CmdError> {
+    // The store keeps the last 5,000; a page asks for sixty, and this bounds any request.
+    let limit = limit.clamp(1, 5_000);
+    let rows = state.life.recent_journal(limit).map_err(|e| {
+        warning!("could not read the journal: {e}");
+        CmdError::new("internal")
+    })?;
+    Ok(rows
+        .into_iter()
+        .enumerate()
+        .map(|(index, row)| JournalRow {
+            id: index as i64,
+            ts: row.get("ts").and_then(Value::as_i64).unwrap_or(0),
+            kind: row.get("kind").and_then(Value::as_str).unwrap_or_default().to_string(),
+        })
+        .collect())
+}
+
+fn export_data_in(state: &AppState) -> Result<ExportResult, CmdError> {
+    let now = state.now_unix();
+    let document = state.life.export(now).map_err(|e| {
+        warning!("could not build the export: {e}");
+        CmdError::new("internal")
+    })?;
+    let dir = state.paths.data_dir.join("exports");
+    std::fs::create_dir_all(&dir).map_err(|e| {
+        warning!("could not create {}: {e}", dir.display());
+        CmdError::new("internal")
+    })?;
+    let date = chrono::DateTime::from_timestamp(now, 0).map(|at| at.format("%Y-%m-%d").to_string()).unwrap_or_else(|| now.to_string());
+    let path = dir.join(format!("buddy-{date}.json"));
+    let bytes = serde_json::to_vec_pretty(&document).map_err(|e| {
+        warning!("could not encode the export: {e}");
+        CmdError::new("internal")
+    })?;
+    crate::paths::write_atomically(&path, &bytes).map_err(|e| {
+        warning!("could not write {}: {e:#}", path.display());
+        CmdError::new("internal")
+    })?;
+    Ok(ExportResult { path: path.display().to_string() })
+}
+
+#[tauri::command]
+pub fn training_state(state: State<'_, Arc<AppState>>) -> TrainingState {
+    training_state_in(&state)
+}
+
+#[tauri::command]
+pub fn training_teach(state: State<'_, Arc<AppState>>, cue: String, trick: String) -> Result<TrainingState, CmdError> {
+    training_teach_in(&state, &cue, &trick)
+}
+
+#[tauri::command]
+pub fn training_forget(state: State<'_, Arc<AppState>>, cue: String) -> Result<TrainingState, CmdError> {
+    training_forget_in(&state, &cue)
+}
+
+#[tauri::command]
+pub fn training_hear(state: State<'_, Arc<AppState>>, text: String) -> Result<HearOutcome, CmdError> {
+    training_hear_in(&state, &text)
+}
+
+#[tauri::command]
+pub fn training_feedback(state: State<'_, Arc<AppState>>, kind: String) -> Result<HearOutcome, CmdError> {
+    training_feedback_in(&state, &kind)
+}
+
+#[tauri::command]
+pub fn memories_list(state: State<'_, Arc<AppState>>) -> Result<Vec<MemoryView>, CmdError> {
+    memories_list_in(&state)
+}
+
+#[tauri::command]
+pub fn memory_forget(state: State<'_, Arc<AppState>>, id: i64) -> Result<bool, CmdError> {
+    memory_forget_in(&state, id)
+}
+
+#[tauri::command]
+pub fn journal_list(state: State<'_, Arc<AppState>>, limit: usize) -> Result<Vec<JournalRow>, CmdError> {
+    journal_list_in(&state, limit)
+}
+
+#[tauri::command]
+pub fn export_data(state: State<'_, Arc<AppState>>) -> Result<ExportResult, CmdError> {
+    export_data_in(&state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use std::path::{Path, PathBuf};
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new() -> TempDir {
+            let path = std::env::temp_dir().join(format!("gr-mind-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+
+        fn paths(&self) -> Paths {
+            let data_dir = self.0.join("data");
+            let config_dir = self.0.join("config");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let settings = config_dir.join("gateways.json");
+            Paths::with_settings_file(data_dir, config_dir, settings)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state(dir: &TempDir) -> Arc<AppState> {
+        Arc::new(AppState::new(dir.paths(), None).unwrap())
+    }
+
+    fn strength_in(view: &TrainingState, cue: &str, trick: &str) -> Option<f64> {
+        view.known.iter().find(|w| w.cue == cue && w.trick == trick).map(|w| w.strength)
+    }
+
+    #[test]
+    fn training_state_reports_the_sixteen_tricks_and_an_instinct_row() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let view = training_state_in(&state);
+        assert_eq!(view.tricks.len(), 16, "the sixteen built-in tricks");
+        assert_eq!(view.known.iter().filter(|w| w.source == Source::Instinct).count(), 16, "one instinct row per trick");
+        let sit = view.known.iter().find(|w| w.cue == "sit" && w.trick == "sit").expect("the instinct row for sit");
+        assert_eq!(sit.source, Source::Instinct);
+        assert!((sit.strength - 0.35).abs() < 1e-9, "instinct strength: {}", sit.strength);
+        assert_eq!((sit.rewards, sit.corrections), (0, 0));
+        assert!(view.tricks.iter().any(|t| t.id == "roll_over" && t.name == "Roll over"));
+
+        // An instinct row has nothing to forget: it is still there afterwards.
+        let after = training_forget_in(&state, "sit").unwrap();
+        let sit = after.known.iter().find(|w| w.cue == "sit" && w.trick == "sit").expect("the instinct row returns");
+        assert_eq!(sit.source, Source::Instinct);
+    }
+
+    #[test]
+    fn teaching_adds_a_taught_cue() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let view = training_teach_in(&state, "Bang!", "roll_over").unwrap();
+        let row = view.known.iter().find(|w| w.cue == "bang" && w.trick == "roll_over").expect("the taught cue, normalised");
+        assert_eq!(row.source, Source::Taught);
+        assert!(row.strength >= 0.55);
+        assert!(training_teach_in(&state, "x", "fly").is_err(), "a trick he cannot do is refused");
+        assert!(training_teach_in(&state, "   ", "sit").is_err(), "an empty cue is refused");
+    }
+
+    #[test]
+    fn forgetting_a_taught_cue_returns_it_to_instinct() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let taught = training_teach_in(&state, "sit", "sit").unwrap();
+        assert!(strength_in(&taught, "sit", "sit").is_some());
+        assert!(taught.known.iter().any(|w| w.cue == "sit" && w.trick == "sit" && w.source == Source::Taught));
+
+        let after = training_forget_in(&state, "sit").unwrap();
+        let row = after.known.iter().find(|w| w.cue == "sit" && w.trick == "sit").expect("the instinct row");
+        assert_eq!(row.source, Source::Instinct);
+        assert!((row.strength - 0.35).abs() < 1e-9);
+        // Forgetting it again is harmless.
+        assert!(training_forget_in(&state, "sit").is_ok());
+    }
+
+    #[test]
+    fn hearing_a_built_in_cue_reports_the_cue_and_its_trick() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let outcome = training_hear_in(&state, "sit").unwrap();
+        assert_eq!(outcome.heard, Heard::Cue("sit".into()));
+        assert_eq!(outcome.trick.as_deref(), Some("sit"));
+        assert!(outcome.strength.is_some());
+        assert!(matches!(outcome.message.as_str(), "obeyed" | "puzzled"));
+
+        let unknown = training_hear_in(&state, "the weather is lovely").unwrap();
+        assert_eq!(unknown.heard, Heard::Unknown);
+        assert_eq!(unknown.trick, None);
+        assert_eq!(unknown.message, "unknown");
+    }
+
+    #[test]
+    fn feedback_after_he_obeys_raises_the_strength_and_reports_it() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        // He obeys a cue about half the time; ask until he does, then reward that response.
+        let mut heard = training_hear_in(&state, "sit").unwrap();
+        let mut tries = 0;
+        while heard.message != "obeyed" && tries < 200 {
+            heard = training_hear_in(&state, "sit").unwrap();
+            tries += 1;
+        }
+        assert_eq!(heard.message, "obeyed", "he obeyed within {tries} attempts");
+        let before = training_state_in(&state).known.iter().find(|w| w.cue == "sit" && w.trick == "sit").map(|w| w.strength).unwrap();
+
+        let feedback = training_feedback_in(&state, "praise").unwrap();
+        assert_eq!(feedback.heard, Heard::Praise);
+        assert_eq!(feedback.trick.as_deref(), Some("sit"));
+        let strength = feedback.strength.expect("the reward reports a strength");
+        assert!(strength > before, "praise raises it: {strength} > {before}");
+        let after = training_state_in(&state).known.iter().find(|w| w.cue == "sit" && w.trick == "sit").map(|w| w.strength).unwrap();
+        assert!(after > before);
+
+        assert!(training_feedback_in(&state, "pet").is_err(), "a kind of feedback he does not know is refused");
+    }
+
+    #[test]
+    fn memories_are_listed_and_forgotten() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let outcome = training_hear_in(&state, "remember that I prefer working late.").unwrap();
+        assert!(matches!(&outcome.heard, Heard::Remember(text) if text == "I prefer working late."));
+        let memory = outcome.memory.clone().expect("the stored memory");
+        assert_eq!(memory.text, "I prefer working late.");
+        assert_eq!(memory.language, "en");
+        assert_eq!(memory.source, "told");
+
+        let list = memories_list_in(&state).unwrap();
+        assert!(list.iter().any(|m| m.id == memory.id && m.text == memory.text));
+        assert!(memory_forget_in(&state, memory.id).unwrap());
+        assert!(!memory_forget_in(&state, memory.id).unwrap(), "nothing left to forget");
+        assert!(memories_list_in(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn journal_list_returns_the_newest_rows() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        for kind in ["probe_one", "probe_two", "probe_three"] {
+            state.life.journal(kind, &serde_json::json!({}));
+        }
+        let rows = journal_list_in(&state, 2).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].kind, "probe_three", "newest first");
+        assert_eq!(rows[1].kind, "probe_two");
+        let all = journal_list_in(&state, 60).unwrap();
+        assert!(all.iter().any(|r| r.kind == "session_start"), "the session event is in the journal");
+    }
+
+    #[test]
+    fn export_writes_the_documented_json_without_secrets() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        // A connection file with a secret the export must never read or carry.
+        std::fs::write(paths.settings_file(), br#"{"identity":{"token":"SECRET-TOKEN-XYZ"},"models":{"api_key":"SECRET-KEY-ABC"}}"#).unwrap();
+        let state = Arc::new(AppState::new(paths, None).unwrap());
+        state.life.journal("probe_export", &serde_json::json!({ "ok": true }));
+        training_hear_in(&state, "remember that the build is broken").unwrap();
+
+        let result = export_data_in(&state).unwrap();
+        let path = Path::new(&result.path);
+        assert!(path.exists(), "the export file exists at {}", result.path);
+        assert_eq!(path.parent().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some("exports"));
+        let name = path.file_name().and_then(|n| n.to_str()).expect("a file name");
+        assert!(name.starts_with("buddy-") && name.ends_with(".json"), "{name}");
+
+        let text = std::fs::read_to_string(path).unwrap();
+        let value: Value = serde_json::from_str(&text).unwrap();
+        let object = value.as_object().expect("the export is an object");
+        for key in ["schema_version", "state", "memories", "journal"] {
+            assert!(object.contains_key(key), "the export has {key}");
+        }
+        let allowed = ["schema_version", "exported_at", "state", "memories", "journal"];
+        assert!(object.keys().all(|key| allowed.contains(&key.as_str())), "only the documented keys: {:?}", object.keys().collect::<Vec<_>>());
+        assert!(value["memories"].as_array().unwrap().iter().any(|m| m["text"] == "the build is broken"));
+        assert!(value["journal"].as_array().unwrap().iter().any(|j| j["kind"] == "probe_export"));
+
+        for secret in ["SECRET-TOKEN-XYZ", "SECRET-KEY-ABC"] {
+            assert!(!text.contains(secret), "the export never carries {secret}");
+        }
+        for forbidden in ["gateways", "connections", "usage", "purchases", "api_key", "token"] {
+            assert!(!text.contains(forbidden), "the export never carries {forbidden}");
+        }
+    }
+}

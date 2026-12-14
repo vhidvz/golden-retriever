@@ -8,7 +8,8 @@
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use anyhow::Result;
-use buddy_core::{Body, Command, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Store};
+use buddy_core::training::Training;
+use buddy_core::{Body, Command, Heard, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Store};
 use serde::Serialize;
 use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -165,6 +166,61 @@ impl Life {
         self.lock().store.save("ui_language", &language, now() as i64)
     }
 
+    /// The mind as the panel reads it: a copy of the training under the lock, so no guard
+    /// outlives the call and the simulation keeps ticking.
+    pub fn training(&self) -> Training {
+        self.lock().sim.training.clone()
+    }
+
+    /// The user told him outright what a cue means. Saved at once, so the panel's next read
+    /// agrees with what the simulation holds.
+    pub fn teach(&self, cue: &str, trick: &str) {
+        let mut inner = self.lock();
+        inner.sim.training.teach(cue, trick);
+        save_mind(&inner);
+    }
+
+    /// Forgets everything about a cue. True when there was something to forget.
+    pub fn forget(&self, cue: &str) -> bool {
+        let mut inner = self.lock();
+        let forgotten = inner.sim.training.forget(cue);
+        save_mind(&inner);
+        forgotten
+    }
+
+    /// Something was said to him: the simulation acts, every output is recorded (the
+    /// journal, the memory) and the mind is saved. The outputs are returned so a command can
+    /// report what changed; the renderer-only ones are dropped by the caller as usual.
+    pub fn hear(&self, heard: Heard) -> Vec<Output> {
+        let mut inner = self.lock();
+        let at = now();
+        let outputs = inner.sim.hear(heard, at);
+        let seen = outputs.clone();
+        absorb(&mut inner, outputs, at);
+        if let Err(e) = persist(&inner, at) {
+            warning!("could not save what he understood: {e:#}");
+        }
+        seen
+    }
+
+    /// The store's own reads for the panel. Each answers a copy under the lock.
+    pub fn memories(&self) -> Result<Vec<serde_json::Value>> {
+        self.lock().store.memories()
+    }
+
+    pub fn forget_memory(&self, id: i64) -> Result<bool> {
+        self.lock().store.forget_memory(id)
+    }
+
+    pub fn recent_journal(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        self.lock().store.recent_journal(limit)
+    }
+
+    /// The store's own export document (D-040): his state, his memories and his journal.
+    pub fn export(&self, now: i64) -> Result<serde_json::Value> {
+        self.lock().store.export(now)
+    }
+
     /// Runs the loop on its own thread until [`Life::shut_down`].
     pub fn spawn(self: &Arc<Self>, app: AppHandle) {
         let life = Arc::clone(self);
@@ -231,6 +287,14 @@ fn persist(inner: &Inner, at: f64) -> Result<()> {
     inner.store.save("mind", &inner.sim.mind(), t)?;
     inner.store.backup_daily(t)?;
     Ok(())
+}
+
+/// Saves after a mind change that did not come from a tick. A failure is logged: the panel's
+/// answer still shows the change, and the next save tries again.
+fn save_mind(inner: &Inner) {
+    if let Err(e) = persist(inner, now()) {
+        warning!("could not save the mind: {e:#}");
+    }
 }
 
 fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent> {
