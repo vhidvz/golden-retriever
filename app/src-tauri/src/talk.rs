@@ -13,10 +13,13 @@ use crate::error::CmdError;
 use crate::log::warning;
 use crate::mind::{self, HearOutcome};
 use crate::models::{self, MAX_PROMPT_CHARS};
+use crate::ports::{AppOpener, Opener};
+use crate::skills::{Policy, SkillResult};
 use buddy_ai::{ModelEvent, Route};
 use buddy_core::language::Heard;
 use gateway_models::ChatMessage;
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager};
@@ -29,11 +32,71 @@ pub struct ChatLine {
     pub text: String,
 }
 
-/// What the core understood, and the model's answer when one was asked for.
+/// What came of a request for the computer.
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum TaskOutcome {
+    Ran { result: SkillResult },
+    Waiting { proposal: String },
+    Denied,
+}
+
+/// What the core understood, the model's answer when one was asked for, and what a spoken
+/// request did.
 #[derive(Clone, Debug, Serialize)]
 pub struct TalkOutcome {
     pub heard: HearOutcome,
     pub answer: Option<String>,
+    pub task: Option<TaskOutcome>,
+}
+
+/// The three sentences his own vocabulary turns into a skill and its argument.
+fn task_request(heard: &Heard) -> Option<(&'static str, Value)> {
+    let Heard::Task { skill: Some(skill), argument: Some(argument), .. } = heard else { return None };
+    match skill.as_str() {
+        "open_app" => Some(("open_app", json!({ "name": argument }))),
+        "find_files" => Some(("find_files", json!({ "query": argument }))),
+        "make_note" => Some(("make_note", json!({ "text": argument }))),
+        _ => None,
+    }
+}
+
+/// Runs a spoken request, or turns it into a proposal card when the policy asks first.
+fn run_task(state: &AppState, heard: &Heard, opener: &dyn Opener) -> Option<TaskOutcome> {
+    let (skill, arguments) = task_request(heard)?;
+    let permissions = state.life.permissions();
+    Some(match permissions.policy(skill) {
+        Policy::Deny => TaskOutcome::Denied,
+        Policy::Allow => match state.skills.run_approved(skill, &arguments, &permissions, opener) {
+            Ok(result) => {
+                state.life.journal_skill(skill, result.ok);
+                TaskOutcome::Ran { result }
+            }
+            Err(failure) => TaskOutcome::Ran {
+                result: SkillResult {
+                    skill: skill.to_string(),
+                    ok: false,
+                    code: failure.code.to_string(),
+                    data: Value::Null,
+                    detail: failure.detail,
+                    can_undo: false,
+                },
+            },
+        },
+        Policy::Ask => {
+            let proposal = state.life.notice_propose(skill, &arguments);
+            TaskOutcome::Waiting { proposal }
+        }
+    })
+}
+
+fn task_message(outcome: &TaskOutcome) -> &'static str {
+    match outcome {
+        TaskOutcome::Ran { result } if result.ok => "task_done",
+        TaskOutcome::Ran { .. } => "task_failed",
+        TaskOutcome::Waiting { .. } => "task_waiting",
+        TaskOutcome::Denied => "task_denied",
+    }
 }
 
 fn label(from: &str) -> &'static str {
@@ -107,6 +170,7 @@ async fn ask(
 }
 
 /// The command's body, apart from the Tauri handle and channel so tests can drive it directly.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn talk_in(
     state: &AppState,
     text: &str,
@@ -115,13 +179,18 @@ pub(crate) async fn talk_in(
     model: Option<String>,
     request_id: &str,
     send: &(dyn Fn(ModelEvent) + Send + Sync),
+    opener: &dyn Opener,
 ) -> Result<TalkOutcome, CmdError> {
     let text = text.trim();
     if text.is_empty() {
         // Nothing to hear: the chat commands refuse an empty prompt, and so does this one.
         return Err(CmdError::new("invalid_request"));
     }
-    let heard = hear(state, text);
+    let mut heard = hear(state, text);
+    let task = run_task(state, &heard.heard, opener);
+    if let Some(outcome) = &task {
+        heard.message = task_message(outcome).to_string();
+    }
     let answer = match (route.as_deref(), model.as_deref()) {
         (Some(route), Some(model)) if asks_the_model(&heard.heard) => match models::plan_for(state, route, model) {
             Ok((plan, tools)) => {
@@ -137,7 +206,7 @@ pub(crate) async fn talk_in(
         },
         _ => None,
     };
-    Ok(TalkOutcome { heard, answer: answer.flatten() })
+    Ok(TalkOutcome { heard, answer: answer.flatten(), task })
 }
 
 #[tauri::command]
@@ -151,10 +220,11 @@ pub async fn talk(
     on_event: Channel<ModelEvent>,
 ) -> Result<TalkOutcome, CmdError> {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let opener = AppOpener::new(app.clone());
     let send = |event: ModelEvent| {
         let _ = on_event.send(event);
     };
-    talk_in(&state, &text, history, route, model, &request_id, &send).await
+    talk_in(&state, &text, history, route, model, &request_id, &send, &opener).await
 }
 
 #[cfg(test)]
@@ -162,7 +232,7 @@ mod tests {
     use super::*;
     use crate::models::Ai;
     use crate::paths::Paths;
-    use crate::ports::SystemClock;
+    use crate::ports::{SystemClock, TestOpener};
     use buddy_ai::ModelEvent;
     use http_stub::{Reply, Stub};
     use std::path::PathBuf;
@@ -259,7 +329,7 @@ mod tests {
         let events = Events::default();
         let send = |event| events.send(event);
 
-        let outcome = talk_in(&state, "sit", Vec::new(), None, None, "req-cue", &send).await.unwrap();
+        let outcome = talk_in(&state, "sit", Vec::new(), None, None, "req-cue", &send, &TestOpener::new()).await.unwrap();
 
         assert_eq!(outcome.heard.heard, Heard::Cue("sit".into()));
         assert_eq!(outcome.heard.trick.as_deref(), Some("sit"));
@@ -277,7 +347,8 @@ mod tests {
         let events = Events::default();
         let send = |event| events.send(event);
 
-        let outcome = talk_in(&state, "remember that I prefer working late.", Vec::new(), None, None, "req-memory", &send).await.unwrap();
+        let outcome =
+            talk_in(&state, "remember that I prefer working late.", Vec::new(), None, None, "req-memory", &send, &TestOpener::new()).await.unwrap();
 
         assert_eq!(outcome.heard.heard, Heard::Remember("I prefer working late.".into()));
         let memory = outcome.heard.memory.expect("the stored memory");
@@ -290,6 +361,98 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_spoken_note_waits_for_an_answer_by_default() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let outcome = talk_in(&state, "make a note that the build is broken", Vec::new(), None, None, "req-note-wait", &send, &TestOpener::new())
+            .await
+            .unwrap();
+
+        let TaskOutcome::Waiting { proposal } = outcome.task.expect("a proposal") else { panic!("expected waiting") };
+        assert!(state.life.notice_proposal(&proposal).is_some(), "the card holds the request");
+        assert_eq!(outcome.heard.message, "task_waiting");
+        assert!(!state.paths.data_dir.join("notes.md").exists(), "nothing ran");
+        assert!(stub.requests().is_empty(), "no model was asked");
+    }
+
+    #[tokio::test]
+    async fn a_spoken_note_runs_when_the_policy_allows_it() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        let mut permissions = state.life.permissions();
+        permissions.set_policy("make_note", Policy::Allow).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let outcome =
+            talk_in(&state, "make a note that the build is broken", Vec::new(), None, None, "req-note-run", &send, &TestOpener::new()).await.unwrap();
+
+        match outcome.task {
+            Some(TaskOutcome::Ran { result }) => {
+                assert!(result.ok);
+                assert_eq!(result.code, "noted");
+            }
+            other => panic!("expected a run, got {other:?}"),
+        }
+        assert_eq!(outcome.heard.message, "task_done");
+        let notes = std::fs::read_to_string(state.paths.data_dir.join("notes.md")).unwrap();
+        assert!(notes.contains("the build is broken"));
+        assert!(stub.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_denied_skill_declines_and_runs_nothing() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        let mut permissions = state.life.permissions();
+        permissions.set_policy("make_note", Policy::Deny).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let outcome = talk_in(&state, "make a note that the build is broken", Vec::new(), None, None, "req-note-deny", &send, &TestOpener::new())
+            .await
+            .unwrap();
+
+        assert!(matches!(outcome.task, Some(TaskOutcome::Denied)));
+        assert_eq!(outcome.heard.message, "task_denied");
+        assert!(!state.paths.data_dir.join("notes.md").exists(), "a deny is final");
+    }
+
+    #[tokio::test]
+    async fn a_spoken_find_runs_by_default_and_reports_no_folders() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let outcome = talk_in(&state, "Find my tax report 2025", Vec::new(), None, None, "req-find", &send, &TestOpener::new()).await.unwrap();
+
+        match outcome.task {
+            Some(TaskOutcome::Ran { result }) => {
+                assert!(!result.ok);
+                assert_eq!(result.code, "no_folders");
+            }
+            other => panic!("expected a run, got {other:?}"),
+        }
+        assert_eq!(outcome.heard.message, "task_failed");
+    }
+
+    #[test]
+    fn an_unresolved_task_stays_a_look() {
+        let task = Heard::Task { request: "open something".into(), skill: None, argument: None };
+        assert!(task_request(&task).is_none());
+    }
+
+    #[tokio::test]
     async fn a_question_with_a_route_returns_the_model_answer_and_streams_it() {
         let dir = TempDir::new();
         let stub = local_runtime().await;
@@ -298,8 +461,18 @@ mod tests {
         let events = Events::default();
         let send = |event| events.send(event);
 
-        let outcome =
-            talk_in(&state, "What's the weather like?", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-ask", &send).await.unwrap();
+        let outcome = talk_in(
+            &state,
+            "What's the weather like?",
+            Vec::new(),
+            Some("local".into()),
+            Some("gemma4:e4b".into()),
+            "req-ask",
+            &send,
+            &TestOpener::new(),
+        )
+        .await
+        .unwrap();
 
         assert_eq!(outcome.heard.heard, Heard::Unknown);
         assert_eq!(outcome.answer.as_deref(), Some("Hello"));
@@ -339,7 +512,9 @@ mod tests {
         let send = |event| events.send(event);
         let history = vec![ChatLine { from: "panel".into(), text: "an earlier answer".into() }];
 
-        talk_in(&state, "and now?", history, Some("local".into()), Some("gemma4:e4b".into()), "req-history", &send).await.unwrap();
+        talk_in(&state, "and now?", history, Some("local".into()), Some("gemma4:e4b".into()), "req-history", &send, &TestOpener::new())
+            .await
+            .unwrap();
 
         let bodies = chat_bodies(&stub);
         let value: serde_json::Value = serde_json::from_str(&bodies[0]).unwrap();
@@ -358,7 +533,9 @@ mod tests {
         let events = Events::default();
         let send = |event| events.send(event);
 
-        let outcome = talk_in(&state, "sit", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-cue-route", &send).await.unwrap();
+        let outcome = talk_in(&state, "sit", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-cue-route", &send, &TestOpener::new())
+            .await
+            .unwrap();
 
         assert_eq!(outcome.answer, None);
         assert!(chat_bodies(&stub).is_empty(), "the cue never also reaches the model");
@@ -374,7 +551,9 @@ mod tests {
         let send = |event| events.send(event);
 
         let outcome =
-            talk_in(&state, "What's the weather like?", Vec::new(), Some("local".into()), Some("absent".into()), "req-x", &send).await.unwrap();
+            talk_in(&state, "What's the weather like?", Vec::new(), Some("local".into()), Some("absent".into()), "req-x", &send, &TestOpener::new())
+                .await
+                .unwrap();
 
         assert_eq!(outcome.heard.heard, Heard::Unknown);
         assert_eq!(outcome.answer, None, "no model, but the words still count");
@@ -390,7 +569,9 @@ mod tests {
         let events = Events::default();
         let send = |event| events.send(event);
 
-        let error = talk_in(&state, "   ", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-empty", &send).await.unwrap_err();
+        let error = talk_in(&state, "   ", Vec::new(), Some("local".into()), Some("gemma4:e4b".into()), "req-empty", &send, &TestOpener::new())
+            .await
+            .unwrap_err();
 
         assert_eq!(error.code, "invalid_request");
         assert!(chat_bodies(&stub).is_empty(), "an empty prompt runs no model turn");
