@@ -220,6 +220,21 @@ describe("Train", () => {
     wrapper.unmount();
   });
 
+  it("says a failed memories read failed, instead of staying on loading", async () => {
+    apiMock.memoriesList.mockRejectedValue({ code: "internal" });
+
+    const wrapper = await mountSuspended(App, { route: "/train" });
+    await flushPromises();
+
+    const text = wrapper.text();
+    expect(text).toContain("His memories could not be read. Try again in a moment.");
+    // The failure replaces the loading branch; the rest of the page is still there.
+    expect(text).not.toContain("Loading…");
+    expect(wrapper.find(".teach").exists()).toBe(true);
+
+    wrapper.unmount();
+  });
+
   it("shows the empty states when he knows and remembers nothing", async () => {
     apiMock.trainingState.mockResolvedValue({ known: [], tricks: TRICKS });
     apiMock.memoriesList.mockResolvedValue([]);

@@ -22,6 +22,7 @@ const memories = ref<MemoryView[] | null>(null);
 const status = ref<LifeStatus | null>(null);
 
 const loadFailed = ref(false);
+const memoriesFailed = ref(false);
 const name = ref("");
 const nameError = ref<string | null>(null);
 const trick = ref("");
@@ -91,13 +92,15 @@ function load(): void {
     .catch(() => {
       loadFailed.value = true;
     });
+  memoriesFailed.value = false;
   api
     .memoriesList()
     .then((value) => {
       memories.value = value;
     })
     .catch(() => {
-      memoriesError.value = "internal";
+      // The section must leave "Loading…" and say the read failed; the rest stays usable.
+      memoriesFailed.value = true;
     });
   // The name is a convenience: the rest of the page works when this read fails.
   api
@@ -281,7 +284,8 @@ function forgetMemory(memory: MemoryView): void {
 
   <section class="card">
     <h2>{{ t.train.memories }}</h2>
-    <p v-if="memories === null" class="muted">{{ t.common.loading }}</p>
+    <p v-if="memoriesFailed" role="alert" class="warn">{{ t.train.memoriesFailed }}</p>
+    <p v-else-if="memories === null" class="muted">{{ t.common.loading }}</p>
     <p v-else-if="memories.length === 0" class="muted">{{ t.train.noMemories }}</p>
     <ul v-else class="memories">
       <li v-for="memory in memories" :key="memory.id">

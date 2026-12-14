@@ -136,6 +136,7 @@ export const fa: Dictionary = {
     feedback: { praise: "تشویق", treat: "جایزه", correct: "اصلاح", quiet: "ساکت", stop: "ایست" } as Record<string, string>,
     feedbackStrength: "{trick} · قدرت {percent}",
     memories: "آنچه به یاد می‌آورد",
+    memoriesFailed: "حافظه‌اش خوانده نشد. کمی بعد دوباره امتحان کنید.",
     noMemories: "هنوز چیزی برای به یاد سپردن نیست. در گفتگو بگویید «یادت باشه که …».",
     memoryMeta: "{age} پیش · {language} · {source}",
     languages: { en: "انگلیسی", fa: "فارسی" } as Record<string, string>,

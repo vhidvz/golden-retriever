@@ -138,6 +138,7 @@ export const en = {
     feedback: { praise: "Praise", treat: "Treat", correct: "Correct", quiet: "Quiet", stop: "Stop" } as Record<string, string>,
     feedbackStrength: "{trick} · strength {percent}",
     memories: "What he remembers",
+    memoriesFailed: "His memories could not be read. Try again in a moment.",
     noMemories: "Nothing to remember yet. Say “remember that …” in Talk.",
     memoryMeta: "{age} old · {language} · {source}",
     languages: { en: "English", fa: "Persian" } as Record<string, string>,
