@@ -17,6 +17,11 @@ const tools = [
       required: ["text"],
     },
   },
+  {
+    name: "big",
+    description: "A large answer",
+    inputSchema: { type: "object", properties: {} },
+  },
 ];
 
 function send(message) {
@@ -71,6 +76,9 @@ lines.on("line", (line) => {
     case "tools/list":
       return result({ tools });
     case "tools/call": {
+      if (params && params.name === "big") {
+        return result({ content: [{ type: "text", text: "x".repeat(10000) }], isError: false });
+      }
       const text = params && params.arguments ? params.arguments.text : "";
       return result({ content: [{ type: "text", text: `echo: ${text}` }], isError: false });
     }

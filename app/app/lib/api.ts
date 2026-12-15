@@ -258,6 +258,40 @@ export interface Notice {
   data: Record<string, unknown>;
 }
 
+/** What the person allowed for one of a server's tools (the Rust enum's spelling). */
+export type McpPermission = "allow" | "ask" | "deny";
+
+export interface McpToolView {
+  name: string;
+  description: string | null;
+  permission: McpPermission;
+}
+
+/** One configured MCP server, with its runtime state and its tools. */
+export interface McpServerView {
+  name: string;
+  enabled: boolean;
+  transport: "local" | "remote";
+  state: "not set up" | "unreachable" | "connected";
+  error: string | null;
+  tools: McpToolView[];
+}
+
+/** One line of the call log; never the arguments or the output. */
+export interface McpCallRecord {
+  server: string;
+  tool: string;
+  at: number;
+  outcome: "done" | "failed" | "timed out";
+}
+
+export interface McpView {
+  configured: boolean;
+  file: string;
+  servers: McpServerView[];
+  calls: McpCallRecord[];
+}
+
 export interface NoticesView {
   notices: Notice[];
   unread: number;
@@ -531,6 +565,12 @@ export const api = {
   helperDryRun: (name: string, args: Record<string, string>) => invoke<HelperPreview>("helper_dry_run", { name, arguments: args }),
   helperRun: (name: string, args: Record<string, string>, confirmed: boolean) =>
     invoke<SkillOutcome>("helper_run", { name, arguments: args, confirmed }),
+  mcpState: () => invoke<McpView>("mcp_state"),
+  mcpRefresh: () => invoke<McpView>("mcp_refresh"),
+  mcpSetEnabled: (name: string, enabled: boolean) => invoke<McpView>("mcp_set_enabled", { name, enabled }),
+  mcpSetTool: (server: string, tool: string, permission: McpPermission) => invoke<McpView>("mcp_set_tool", { server, tool, permission }),
+  mcpDisconnect: (name: string) => invoke<McpView>("mcp_disconnect", { name }),
+
   noticesList: () => invoke<NoticesView>("notices_list"),
   noticesAction: (key: string, action: string) => invoke<NoticesView>("notices_action", { key, action }),
   noticesSeen: () => invoke<NoticesView>("notices_seen"),

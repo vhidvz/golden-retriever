@@ -201,7 +201,7 @@ async fn run_call(call: &ToolCall, registry: &ToolRegistry, limits: &Limits, on_
         Ok(Err(ToolError::Timeout)) => (error_result("timeout", None), true),
         Ok(Err(ToolError::Failed(detail))) => (error_result("failed", Some(&detail)), true),
         Ok(Ok(result)) => {
-            on_event(ModelEvent::ToolUsed { name: spec.name.to_owned() });
+            on_event(ModelEvent::ToolUsed { name: spec.name.to_string() });
             (cut_result(result, limits.max_result_bytes), true)
         }
     }
@@ -248,8 +248,8 @@ impl RoundDriver for GatewayDriver {
                 .map(|spec| ToolDefinition {
                     r#type: "function".to_owned(),
                     function: FunctionDefinition {
-                        name: spec.name.to_owned(),
-                        description: Some(spec.description.to_owned()),
+                        name: spec.name.to_string(),
+                        description: Some(spec.description.to_string()),
                         parameters: spec.parameters.clone(),
                     },
                 })
@@ -378,7 +378,7 @@ mod tests {
     }
 
     fn spec(name: &'static str, parameters: Value) -> ToolSpec {
-        ToolSpec { name, description: "a test tool", parameters }
+        ToolSpec { name: name.into(), description: "a test tool".into(), parameters }
     }
 
     /// A handler whose behavior is a closure, recording every argument map it received.

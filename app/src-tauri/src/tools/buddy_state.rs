@@ -23,8 +23,8 @@ impl BuddyState {
 impl ToolHandler for BuddyState {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
-            name: "buddy_state",
-            description: "His own current state: name, life stage, needs (0-100), current activity, and the local time of day.",
+            name: "buddy_state".into(),
+            description: "His own current state: name, life stage, needs (0-100), current activity, and the local time of day.".into(),
             parameters: json!({ "type": "object", "properties": {} }),
         }
     }

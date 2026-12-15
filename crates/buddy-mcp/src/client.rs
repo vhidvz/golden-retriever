@@ -175,10 +175,10 @@ mod tests {
     async fn a_stdio_server_lists_its_tools() {
         let client = McpClient::connect_stdio("test", "node", &args("modern"), &BTreeMap::new()).await.expect("the server starts");
         let tools = client.list_tools().await.expect("the tool list");
-        assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].name, "echo");
-        assert_eq!(tools[0].description.as_deref(), Some("Echo the text"));
-        assert_eq!(tools[0].input_schema["properties"]["text"]["type"], "string");
+        assert_eq!(tools.len(), 2, "the test server's tools");
+        let echo = tools.iter().find(|tool| tool.name == "echo").expect("echo");
+        assert_eq!(echo.description.as_deref(), Some("Echo the text"));
+        assert_eq!(echo.input_schema["properties"]["text"]["type"], "string");
 
         let call = client.call_tool("echo", arguments()).await.expect("the call");
         assert_eq!(call.text, "echo: hello");

@@ -5,6 +5,7 @@
 //! JSON error result for the model, never a crash (SC-44).
 
 use serde_json::{Map, Value};
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use std::sync::Arc;
 /// Only `type`, `properties` and `required` at the top level are read by validation.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ToolSpec {
-    pub name: &'static str,
-    pub description: &'static str,
+    pub name: Cow<'static, str>,
+    pub description: Cow<'static, str>,
     pub parameters: Value,
 }
 
@@ -56,7 +57,7 @@ impl ToolRegistry {
     }
 
     pub(crate) fn handler(&self, name: &str) -> Option<&Arc<dyn ToolHandler>> {
-        self.handlers.iter().find(|handler| handler.spec().name == name)
+        self.handlers.iter().find(|handler| handler.spec().name.as_ref() == name)
     }
 }
 

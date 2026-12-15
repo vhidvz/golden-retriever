@@ -12,6 +12,7 @@ mod error;
 mod identity;
 mod life;
 mod log;
+mod mcp;
 mod mind;
 mod models;
 mod notices;
@@ -53,6 +54,8 @@ pub struct AppState {
     connections: RwLock<Arc<Connections>>,
     pub ai: models::Ai,
     pub account: account::Account,
+    /// Other applications' MCP servers and their live clients (T9.3/T9.4).
+    pub mcp: mcp::McpHost,
     /// Where every request round is recorded (D-017). `None` when the file could not be
     /// opened; a chat then runs unrecorded instead of failing.
     pub usage: Option<UsageStore>,
@@ -90,6 +93,7 @@ impl AppState {
         let developer = session.is_some();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
         let skills = skills::Skills::new(paths.data_dir.clone());
+        let mcp = mcp::McpHost::new();
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
         let account = account::Account::open(paths.purchases());
         let usage_path = paths.usage_database();
@@ -108,6 +112,7 @@ impl AppState {
             connections: RwLock::new(Arc::new(connections)),
             ai,
             account,
+            mcp,
             usage,
             skills,
             clock,
@@ -285,6 +290,17 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // settled ones past their keep.
     state.startup_maintenance(state.now_unix());
     state.life.spawn(handle.clone());
+    // Connect the enabled MCP servers in the background; a server that is down never delays
+    // the panel, his life or a local answer.
+    let mcp_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        let path = mcp_state.paths.mcp_file();
+        match buddy_mcp::McpFile::load(&path) {
+            Ok(Some(file)) => mcp_state.mcp.refresh(&file.servers).await,
+            Ok(None) => {}
+            Err(error) => warning!("the MCP settings are invalid (code {})", error.code),
+        }
+    });
     // D-015: a stored refresh token resumes the session on launch. A developer session skips
     // the store entirely; a failed resume leaves the person signed out with the reason shown.
     let resume_state = Arc::clone(&state);
@@ -378,6 +394,11 @@ pub fn run() {
             skills::commands::skill_undo,
             skills::commands::helper_dry_run,
             skills::commands::helper_run,
+            mcp::mcp_state,
+            mcp::mcp_refresh,
+            mcp::mcp_set_enabled,
+            mcp::mcp_set_tool,
+            mcp::mcp_disconnect,
             notices::notices_list,
             notices::notices_action,
             notices::notices_seen,

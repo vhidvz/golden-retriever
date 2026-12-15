@@ -10,7 +10,7 @@ function source(file: string): string {
   return readFileSync(fileURLToPath(new URL(file, import.meta.url)), "utf8");
 }
 
-const PAGES = ["talk.vue", "train.vue", "journal.vue", "skills.vue", "notices.vue"];
+const PAGES = ["talk.vue", "train.vue", "journal.vue", "skills.vue", "notices.vue", "apps.vue"];
 
 describe("The mind pages' structure", () => {
   it("renders no desktop dog (D-039)", () => {

@@ -12,7 +12,7 @@ struct StateTool;
 
 impl ToolHandler for StateTool {
     fn spec(&self) -> ToolSpec {
-        ToolSpec { name: "buddy_state", description: "Read his own state", parameters: json!({"type": "object", "properties": {}}) }
+        ToolSpec { name: "buddy_state".into(), description: "Read his own state".into(), parameters: json!({"type": "object", "properties": {}}) }
     }
 
     fn call<'a>(&'a self, _args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {

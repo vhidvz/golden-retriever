@@ -36,7 +36,7 @@ struct FixedHandler {
 impl FixedHandler {
     fn handler(name: &'static str, result: &str) -> Arc<dyn ToolHandler> {
         Arc::new(FixedHandler {
-            spec: ToolSpec { name, description: "a test tool", parameters: json!({"type": "object"}) },
+            spec: ToolSpec { name: name.into(), description: "a test tool".into(), parameters: json!({"type": "object"}) },
             result: result.to_owned(),
         })
     }
@@ -54,7 +54,7 @@ impl ToolHandler for FixedHandler {
 }
 
 fn state_tools() -> Vec<ToolSpec> {
-    vec![ToolSpec { name: "buddy_state", description: "his state", parameters: json!({"type": "object"}) }]
+    vec![ToolSpec { name: "buddy_state".into(), description: "his state".into(), parameters: json!({"type": "object"}) }]
 }
 
 const SHOW_TOOLS: &str = r#"{"capabilities":["completion","tools"]}"#;
