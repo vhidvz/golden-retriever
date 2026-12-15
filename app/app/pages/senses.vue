@@ -25,7 +25,7 @@ let pollTimer: number | undefined;
 let lastEscape = 0;
 
 const sources: SenseSource[] = ["system", "desktop", "window_titles", "screen", "camera", "microphone", "accessibility", "context", "glances"];
-const notBuilt: SenseSource[] = ["accessibility", "context", "glances"];
+const notBuilt: SenseSource[] = ["system", "accessibility", "context", "glances"];
 const activeStates = ["thinking", "awaiting_approval", "executing"] as const;
 
 const working = computed(() => !!view.value && (activeStates as readonly string[]).includes(view.value.state));

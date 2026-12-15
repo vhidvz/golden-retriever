@@ -617,8 +617,8 @@ export const fa: Dictionary = {
     } as Record<string, string>,
     senseHints: {
       system: "زمان بی‌کاری، قفل و بار پردازنده بدون محتوا.",
-      desktop: "برنامهٔ فعال، تمام‌صفحه و نشانگر.",
-      window_titles: "عنوان پنجرهٔ فعال، جداگانه.",
+      desktop: "برنامه و پنجرهٔ فعال برای عامل دسکتاپ.",
+      window_titles: "عنوان پنجرهٔ فعال در پرامپت عامل.",
       screen: "دیدن صفحه هنگام درخواست و در طول کار دسکتاپ.",
       camera: "حضور و نگاه یک‌باره به دوربین.",
       microphone: "شنیدن و رونویسی محلی گفتار کوتاه.",
@@ -689,6 +689,7 @@ export const fa: Dictionary = {
     } as Record<string, string>,
     errors: {
       privacy_on: "حالت حریم خصوصی روشن است.",
+      invalid_request: "چیزی از این درخواست کم است.",
       sense_disabled: "اول آن حس را روشن کنید.",
       desktop_control_off: "کنترل دسکتاپ روشن نیست.",
       screen_sense_off: "حس صفحه روشن نیست.",

@@ -628,8 +628,8 @@ export const en = {
     } as Record<string, string>,
     senseHints: {
       system: "Idle time, lock state and load, with no content.",
-      desktop: "Focused app, fullscreen and pointer.",
-      window_titles: "The focused window's title, separately.",
+      desktop: "Focused app and window for the desktop agent.",
+      window_titles: "The focused window's title in the agent prompt.",
       screen: "Look at the screen on request and during a desktop task.",
       camera: "Presence and a one-shot look at the webcam.",
       microphone: "Hear short speech snippets and transcribe them locally.",
@@ -700,6 +700,7 @@ export const en = {
     } as Record<string, string>,
     errors: {
       privacy_on: "Privacy mode is on.",
+      invalid_request: "Something is missing from that request.",
       sense_disabled: "Turn that sense on first.",
       desktop_control_off: "Desktop control is off.",
       screen_sense_off: "The screen sense is off.",

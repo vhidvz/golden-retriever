@@ -49,7 +49,7 @@ base64 = "0.23.1"
 # Desktop senses and control (D-042): cross-platform screen capture, camera, audio capture and
 # synthetic input. All are client-side libraries; no service is involved.
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
-xcap = { version = "0.10.1", default-features = false, features = ["image"] }
+xcap = { version = "0.10.1", default-features = false }
 enigo = "0.6.1"
 cpal = "0.18.2"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }

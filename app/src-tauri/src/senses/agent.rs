@@ -306,11 +306,11 @@ async fn run_inner(
                     break;
                 }
                 Err(error) if attempt == 1 => {
-                    warning!("desktop plan rejected ({}): {}", error.code, error.detail);
+                    warning!("desktop plan rejected ({})", error.code);
                     prompt = format!("{base_prompt}\n\nYour previous answer was rejected: {}. Reply again with one valid JSON object.", error.detail);
                 }
                 Err(error) => {
-                    warning!("desktop plan rejected twice ({}): {}", error.code, error.detail);
+                    warning!("desktop plan rejected twice ({})", error.code);
                     return (AgentState::Error, Some("bad_plan".into()), rounds, actions_run);
                 }
             }
