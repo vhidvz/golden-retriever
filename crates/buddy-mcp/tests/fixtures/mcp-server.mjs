@@ -79,6 +79,16 @@ lines.on("line", (line) => {
     case "tools/list":
       // A server that completes the probe and then never answers the list.
       if (mode === "hang-list") return;
+      // A server that lists more tools than the app accepts.
+      if (mode === "many-tools") {
+        return result({
+          tools: Array.from({ length: 201 }, (_, index) => ({
+            name: `tool_${index}`,
+            description: "One of many",
+            inputSchema: { type: "object", properties: {} },
+          })),
+        });
+      }
       return result({ tools });
     case "tools/call": {
       // A server that dies while a tool runs, as a crashed process does.

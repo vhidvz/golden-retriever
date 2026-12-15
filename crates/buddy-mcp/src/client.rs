@@ -128,6 +128,12 @@ impl McpClient {
             .await
             .map_err(|_| McpFailure::new("timeout", format!("{}: the tool list did not answer in time", self.name)))?
             .map_err(|error| self.failure(service_code(&error), error))?;
+        if tools.len() > crate::registry::MAX_TOOLS_PER_SERVER {
+            return Err(McpFailure::new(
+                "result_too_large",
+                format!("{}: the server lists {} tools; the limit is {}", self.name, tools.len(), crate::registry::MAX_TOOLS_PER_SERVER),
+            ));
+        }
         Ok(tools
             .into_iter()
             .map(|tool| ToolInfo {
@@ -240,6 +246,15 @@ mod tests {
         let error = client.list_tools().await.expect_err("the list never answers");
         assert_eq!(error.code, "timeout");
         assert!(error.detail.contains("hung"));
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_list_over_the_limit_is_refused() {
+        let client = McpClient::connect_stdio("many", "node", &args("many-tools"), &BTreeMap::new()).await.expect("the server starts");
+        let error = client.list_tools().await.expect_err("too many tools");
+        assert_eq!(error.code, "result_too_large");
+        assert!(error.detail.contains("201"));
         client.close().await;
     }
 

@@ -35,6 +35,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A remote server in the server file reads not available in this version, never as a passing outage. @vhidvz
 - A server can be added from the page, saved off until you connect it, and removed with a second press. @vhidvz
 - A server's own error output goes to the log with its name, so a failure can be read afterward. @vhidvz
+- The server file is limited to 20 servers and 200 tools each; a bigger list is refused, never cut. @vhidvz
 
 ### Changed
 

@@ -561,6 +561,7 @@ export const en = {
       unknown_transport: "A server names a transport other than stdio or http.",
       bad_name: "A server name may only use letters, digits, - and _ (up to 60).",
       duplicate_name: "Two servers share one name.",
+      too_many: "The server file names more servers or tools than this app accepts.",
       missing_command: "A server has no command to run.",
       bad_tool: "A tool name is empty or too long.",
       bad_url: "That address is not a valid URL.",

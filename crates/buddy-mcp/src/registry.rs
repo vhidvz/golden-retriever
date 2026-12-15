@@ -23,6 +23,11 @@ impl McpError {
     }
 }
 
+/// The most servers one file may name, and the most tools one server may be configured with or
+/// list. The model's tools array and the page stay bounded (FR-MCP-5).
+pub const MAX_SERVERS: usize = 20;
+pub const MAX_TOOLS_PER_SERVER: usize = 200;
+
 /// The whole `mcp.json` document.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
@@ -103,6 +108,9 @@ impl McpFile {
     /// Every rule the settings file shares with `gateways.json`, plus a server name that is
     /// safe inside the model's `<server>.<tool>` namespace.
     pub fn validate(&self) -> Result<(), McpError> {
+        if self.servers.len() > MAX_SERVERS {
+            return Err(McpError::new("too_many", format!("the file names {} servers; the limit is {MAX_SERVERS}", self.servers.len())));
+        }
         let mut names = BTreeSet::new();
         for server in &self.servers {
             if !valid_name(&server.name) {
@@ -110,6 +118,12 @@ impl McpFile {
             }
             if !names.insert(server.name.clone()) {
                 return Err(McpError::new("duplicate_name", format!("two servers are named '{}'", server.name)));
+            }
+            if server.tools.len() > MAX_TOOLS_PER_SERVER {
+                return Err(McpError::new(
+                    "too_many",
+                    format!("server '{}' names {} tools; the limit is {MAX_TOOLS_PER_SERVER}", server.name, server.tools.len()),
+                ));
             }
             match &server.transport {
                 Transport::Stdio { command, args, env } => {
@@ -227,6 +241,17 @@ mod tests {
         let text = file(r#"{"name":"x","transport":{"kind":"websocket","url":"wss://mcp.acme.dev"}}"#);
         let error = McpFile::parse(&text).unwrap_err();
         assert_eq!(error.code, "unknown_transport");
+    }
+
+    #[test]
+    fn the_file_and_a_servers_tools_are_bounded() {
+        let servers: Vec<String> =
+            (0..=MAX_SERVERS).map(|i| format!(r#"{{"name":"s{i}","transport":{{"kind":"stdio","command":"node"}}}}"#)).collect();
+        assert_eq!(McpFile::parse(&file(&servers.join(","))).unwrap_err().code, "too_many");
+
+        let tools: Vec<String> = (0..=MAX_TOOLS_PER_SERVER).map(|i| format!(r#""t{i}":"deny""#)).collect();
+        let text = file(&format!(r#"{{"name":"s","transport":{{"kind":"stdio","command":"node"}},"tools":{{{}}}}}"#, tools.join(",")));
+        assert_eq!(McpFile::parse(&text).unwrap_err().code, "too_many");
     }
 
     #[test]
