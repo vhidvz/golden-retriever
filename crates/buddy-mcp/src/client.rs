@@ -69,6 +69,9 @@ pub struct McpClient {
     /// Bounds the tool list as well as the handshake; a server that completes the probe and then
     /// never answers `tools/list` must not wedge the page.
     timeout: Duration,
+    /// The server's own diagnostics, piped so the shell can put them in its log; never shown in
+    /// the interface and never mixed with the protocol stream.
+    stderr: Option<tokio::process::ChildStderr>,
 }
 
 impl std::fmt::Debug for McpClient {
@@ -100,14 +103,21 @@ impl McpClient {
         command.args(args);
         command.env_clear();
         command.envs(env);
-        let transport = TokioChildProcess::new(command).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
+        let builder = TokioChildProcess::builder(command).stderr(std::process::Stdio::piped());
+        let (transport, stderr) = builder.spawn().map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
         let config = ClientConfig::new(Default::default(), Implementation::new("Golden Retriever", env!("CARGO_PKG_VERSION")));
         let lifecycle = ClientLifecycleMode::Auto { preferred_versions: PREFERRED.to_vec(), legacy_version: Some(LEGACY) };
         let running = tokio::time::timeout(timeout, config.serve_with_lifecycle(transport, lifecycle))
             .await
             .map_err(|_| McpFailure::new("timeout", name))?
             .map_err(|error| McpFailure::new(connect_code(&error), format!("{name}: {error}")))?;
-        Ok(McpClient { name: name.to_string(), running, timeout })
+        Ok(McpClient { name: name.to_string(), running, timeout, stderr })
+    }
+
+    /// Takes the server's stderr reader once, so the shell can forward it to the log. The child
+    /// keeps running the same way; a reader left here is dropped with the client.
+    pub fn take_stderr(&mut self) -> Option<tokio::process::ChildStderr> {
+        self.stderr.take()
     }
 
     /// The tools the server lists, in its own words. Bounded by the connect timeout: a server
@@ -230,6 +240,21 @@ mod tests {
         let error = client.list_tools().await.expect_err("the list never answers");
         assert_eq!(error.code, "timeout");
         assert!(error.detail.contains("hung"));
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_servers_stderr_is_captured_for_the_log() {
+        use tokio::io::AsyncBufReadExt;
+        let mut client = McpClient::connect_stdio("noisy", "node", &args("stderr"), &BTreeMap::new()).await.expect("the server starts");
+        let stderr = client.take_stderr().expect("stderr is piped, never the app's own");
+        let mut lines = tokio::io::BufReader::new(stderr).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("the line arrives")
+            .expect("the pipe is readable")
+            .expect("a line");
+        assert_eq!(line, "server is ready");
         client.close().await;
     }
 }

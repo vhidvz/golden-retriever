@@ -10,6 +10,8 @@ const apiMock = vi.hoisted(() => ({
   mcpRefresh: vi.fn(),
   mcpSetEnabled: vi.fn(),
   mcpSetTool: vi.fn(),
+  mcpAddServer: vi.fn(),
+  mcpRemoveServer: vi.fn(),
   mcpDisconnect: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
@@ -23,6 +25,8 @@ vi.mock("~/lib/api", () => ({
     mcpRefresh: apiMock.mcpRefresh,
     mcpSetEnabled: apiMock.mcpSetEnabled,
     mcpSetTool: apiMock.mcpSetTool,
+    mcpAddServer: apiMock.mcpAddServer,
+    mcpRemoveServer: apiMock.mcpRemoveServer,
     mcpDisconnect: apiMock.mcpDisconnect,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
@@ -88,6 +92,8 @@ beforeEach(() => {
   apiMock.mcpRefresh.mockResolvedValue(VIEW);
   apiMock.mcpSetEnabled.mockResolvedValue(VIEW);
   apiMock.mcpSetTool.mockResolvedValue(VIEW);
+  apiMock.mcpAddServer.mockResolvedValue(VIEW);
+  apiMock.mcpRemoveServer.mockResolvedValue(VIEW);
   apiMock.mcpDisconnect.mockResolvedValue(VIEW);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
@@ -105,7 +111,7 @@ describe("Connected apps", () => {
     const remote = serverCard(wrapper, "remote-one");
     expect(remote.text()).toContain("Remote · Not available");
     expect(remote.text()).toContain("Remote servers are not available in this version.");
-    expect(remote.findAll("button")).toHaveLength(0);
+    expect(remote.findAll("button").map((button) => button.text())).toEqual(["Remove"]);
 
     expect(wrapper.text()).toContain("calendar · list_events");
     expect(wrapper.text()).toContain("done");
@@ -135,7 +141,7 @@ describe("Connected apps", () => {
     const card = serverCard(wrapper, "saved-one");
     expect(card.text()).toContain("That server did not answer in time.");
     const buttons = card.findAll("button");
-    expect(buttons.map((button) => button.text())).toEqual(["Turn off", "Try again"]);
+    expect(buttons.map((button) => button.text())).toEqual(["Turn off", "Try again", "Remove"]);
 
     await buttons[1]!.trigger("click");
     await flushPromises();
@@ -154,6 +160,52 @@ describe("Connected apps", () => {
 
     expect(wrapper.text()).toContain("The server file /tmp/config/mcp.json could not be used.");
     expect(wrapper.text()).toContain("The server file is invalid. The line is in the log.");
+    wrapper.unmount();
+  });
+
+  it("adds a server from the form with its arguments and environment", async () => {
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    await wrapper.find("input[name='name']").setValue("calendar");
+    await wrapper.find("input[name='command']").setValue("node");
+    await wrapper.find("textarea[name='args']").setValue("server.mjs\n--port\n 3333 ");
+    await wrapper.find("textarea[name='env']").setValue("CALENDAR_TOKEN=abc\nEMPTY=");
+    await wrapper.find("form").trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.mcpAddServer).toHaveBeenCalledWith({
+      name: "calendar",
+      transport: { kind: "stdio", command: "node", args: ["server.mjs", "--port", "3333"], env: { CALENDAR_TOKEN: "abc", EMPTY: "" } },
+    });
+    wrapper.unmount();
+  });
+
+  it("refuses the form without a name and says why", async () => {
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    await wrapper.find("input[name='command']").setValue("node");
+    await wrapper.find("form").trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.mcpAddServer).not.toHaveBeenCalled();
+    expect(wrapper.text()).toContain("Give the server a name.");
+    wrapper.unmount();
+  });
+
+  it("removes a server after a second press", async () => {
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const card = serverCard(wrapper, "calendar");
+    await card.findAll("button").find((button) => button.text() === "Remove")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpRemoveServer).not.toHaveBeenCalled();
+
+    await serverCard(wrapper, "calendar").findAll("button").find((button) => button.text() === "Remove it?")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpRemoveServer).toHaveBeenCalledWith("calendar");
     wrapper.unmount();
   });
 

@@ -40,6 +40,8 @@ const COMMANDS: &[&str] = &[
     "mcp_refresh",
     "mcp_set_enabled",
     "mcp_set_tool",
+    "mcp_add_server",
+    "mcp_remove_server",
     "mcp_disconnect",
     "notices_list",
     "notices_action",

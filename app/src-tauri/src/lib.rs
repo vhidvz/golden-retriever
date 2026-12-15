@@ -398,6 +398,8 @@ pub fn run() {
             mcp::mcp_refresh,
             mcp::mcp_set_enabled,
             mcp::mcp_set_tool,
+            mcp::mcp_add_server,
+            mcp::mcp_remove_server,
             mcp::mcp_disconnect,
             notices::notices_list,
             notices::notices_action,

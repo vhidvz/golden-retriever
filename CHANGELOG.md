@@ -33,6 +33,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Connected apps page shows each server's tools; one you allow joins the model in chat and Talk. @vhidvz
 - A connected app's calls are logged by server, tool, time and outcome; disconnecting stops a call at once. @vhidvz
 - A remote server in the server file reads not available in this version, never as a passing outage. @vhidvz
+- A server can be added from the page, saved off until you connect it, and removed with a second press. @vhidvz
+- A server's own error output goes to the log with its name, so a failure can be read afterward. @vhidvz
 
 ### Changed
 

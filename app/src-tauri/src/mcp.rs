@@ -163,7 +163,7 @@ impl McpHost {
             },
             None => self.disconnect(&server.name),
         }
-        let client = match &server.transport {
+        let mut client = match &server.transport {
             Transport::Stdio { command, args, env } => McpClient::connect_stdio(&server.name, command, args, env).await,
             Transport::Http { .. } => unreachable!("a remote server was refused above"),
         }?;
@@ -174,6 +174,28 @@ impl McpHost {
                 return Err(error);
             }
         };
+        // The server's own diagnostics go to the app's log, never into the interface and never
+        // into the protocol stream. A chatty server is cut so it cannot fill the log.
+        if let Some(stderr) = client.take_stderr() {
+            let name = server.name.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let mut lines = tokio::io::BufReader::new(stderr).lines();
+                let mut seen = 0usize;
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    seen += 1;
+                    if seen <= 200 {
+                        let line: String = line.chars().take(400).collect();
+                        warning!("MCP server '{name}' stderr: {line}");
+                    } else if seen == 201 {
+                        warning!("MCP server '{name}' stderr: further output was not logged");
+                    }
+                }
+            });
+        }
         info!("MCP server '{}' connected with {} tool(s)", server.name, tools.len());
         self.clear_error(&server.name);
         let (cancel, _) = watch::channel(false);
@@ -416,6 +438,25 @@ mod tests {
         assert_eq!(shown.servers[0].error, None, "an unbuilt transport is not an outage");
         assert_eq!(shown.servers[0].transport, "remote");
     }
+
+    #[test]
+    fn a_form_server_is_saved_disabled_and_obeys_the_file_rules() {
+        let form = |name: &str| NewServer {
+            name: name.into(),
+            transport: NewTransport::Stdio { command: "node".into(), args: vec!["server.mjs".into()], env: BTreeMap::new() },
+        };
+        let saved = with_server(File::default(), form("calendar")).expect("a valid server");
+        assert!(!saved.servers[0].enabled, "adding never runs anything");
+        assert!(saved.servers[0].tools.is_empty(), "no tool is allowed before the person says so");
+
+        assert_eq!(with_server(saved.clone(), form("calendar")).unwrap_err().code, "duplicate_name");
+        assert_eq!(with_server(saved, form("bad name")).unwrap_err().code, "bad_name");
+
+        let docs = NewServer { name: "remote".into(), transport: NewTransport::Http { url: "https://example.com/mcp".into() } };
+        assert_eq!(with_server(File::default(), docs).unwrap_err().code, "documentation_address");
+        let secret = NewServer { name: "remote".into(), transport: NewTransport::Http { url: "https://mcp.acme.dev/mcp?token=x".into() } };
+        assert_eq!(with_server(File::default(), secret).unwrap_err().code, "secret");
+    }
 }
 
 // --- The Connected apps page's commands (T9.4) -------------------------------------------
@@ -530,6 +571,90 @@ pub fn mcp_set_tool(state: State<'_, Arc<AppState>>, server: String, tool: Strin
     entry.tools.insert(tool.clone(), permission);
     save(&path, &file)?;
     state.mcp.set_permission(&server, &tool, permission);
+    Ok(state.mcp.view(&file.servers, true, &path))
+}
+
+/// A server the person fills in on the page. It is saved **disabled**: adding a definition
+/// never runs anything.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct NewServer {
+    pub name: String,
+    pub transport: NewTransport,
+}
+
+/// The form's transport; the same shape `mcp.json` uses.
+#[derive(Clone, Debug, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NewTransport {
+    Stdio {
+        command: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: BTreeMap<String, String>,
+    },
+    Http {
+        url: String,
+    },
+}
+
+impl NewServer {
+    fn into_config(self) -> ServerConfig {
+        ServerConfig {
+            name: self.name,
+            enabled: false,
+            transport: match self.transport {
+                NewTransport::Stdio { command, args, env } => Transport::Stdio { command, args, env },
+                NewTransport::Http { url } => Transport::Http { url },
+            },
+            tools: BTreeMap::new(),
+        }
+    }
+}
+
+/// Appends one server to the file and runs the file's own validation, so the page's form and a
+/// hand-edited file share every rule. A refused server is never written.
+fn with_server(mut file: File, server: NewServer) -> Result<File, buddy_mcp::McpError> {
+    file.servers.push(server.into_config());
+    file.validate()?;
+    Ok(file)
+}
+
+fn load_or_empty(path: &Path) -> Result<File, CmdError> {
+    match File::load(path) {
+        Ok(Some(file)) => Ok(file),
+        Ok(None) => Ok(File::default()),
+        Err(error) => {
+            warning!("the MCP settings are invalid: {}: {}", error.code, error.detail);
+            Err(CmdError::new("invalid"))
+        }
+    }
+}
+
+#[tauri::command]
+pub fn mcp_add_server(state: State<'_, Arc<AppState>>, server: NewServer) -> Result<McpView, CmdError> {
+    let path = state.paths.mcp_file();
+    let file = load_or_empty(&path)?;
+    let file = with_server(file, server).map_err(|error| {
+        warning!("the MCP settings refused a server: {}: {}", error.code, error.detail);
+        CmdError::new(error.code)
+    })?;
+    save(&path, &file)?;
+    Ok(state.mcp.view(&file.servers, true, &path))
+}
+
+#[tauri::command]
+pub fn mcp_remove_server(state: State<'_, Arc<AppState>>, name: String) -> Result<McpView, CmdError> {
+    let path = state.paths.mcp_file();
+    let mut file = load(&path)?;
+    let before = file.servers.len();
+    file.servers.retain(|server| server.name != name);
+    if file.servers.len() == before {
+        return Err(CmdError::new("unknown_server"));
+    }
+    save(&path, &file)?;
+    state.mcp.disconnect(&name);
+    state.mcp.clear_error(&name);
     Ok(state.mcp.view(&file.servers, true, &path))
 }
 

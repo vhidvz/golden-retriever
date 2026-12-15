@@ -7,6 +7,9 @@ import { createInterface } from "node:readline";
 
 const mode = process.argv[2] ?? "modern";
 
+// A server that writes a diagnostic on its own stderr, as real ones do.
+if (mode === "stderr") process.stderr.write("server is ready\n");
+
 const tools = [
   {
     name: "echo",

@@ -295,6 +295,17 @@ export interface McpView {
   error: string | null;
 }
 
+/** The form's transport, the same shape `mcp.json` uses. */
+export type NewMcpTransport =
+  | { kind: "stdio"; command: string; args?: string[]; env?: Record<string, string> }
+  | { kind: "http"; url: string };
+
+/** A server filled in on the page; it is saved disabled. */
+export interface NewMcpServer {
+  name: string;
+  transport: NewMcpTransport;
+}
+
 export interface NoticesView {
   notices: Notice[];
   unread: number;
@@ -572,6 +583,8 @@ export const api = {
   mcpRefresh: () => invoke<McpView>("mcp_refresh"),
   mcpSetEnabled: (name: string, enabled: boolean) => invoke<McpView>("mcp_set_enabled", { name, enabled }),
   mcpSetTool: (server: string, tool: string, permission: McpPermission) => invoke<McpView>("mcp_set_tool", { server, tool, permission }),
+  mcpAddServer: (server: NewMcpServer) => invoke<McpView>("mcp_add_server", { server }),
+  mcpRemoveServer: (name: string) => invoke<McpView>("mcp_remove_server", { name }),
   mcpDisconnect: (name: string) => invoke<McpView>("mcp_disconnect", { name }),
 
   noticesList: () => invoke<NoticesView>("notices_list"),
