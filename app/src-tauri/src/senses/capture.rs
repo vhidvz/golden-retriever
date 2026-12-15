@@ -118,6 +118,34 @@ pub fn camera_available() -> bool {
     nokhwa::query(ApiBackend::Auto).map(|devices| !devices.is_empty()).unwrap_or(false)
 }
 
+/// Filters one focused-window sample: our own process and blank names are not a user app.
+pub fn pick_focused(app: &str, pid: u32, own_pid: u32) -> Option<String> {
+    if pid == own_pid {
+        return None;
+    }
+    let app = app.trim();
+    (!app.is_empty()).then(|| app.to_string())
+}
+
+/// The focused application's name, never its title or contents.
+///
+/// On Linux this reads the X11 `_NET_ACTIVE_WINDOW` and the window's `WM_CLASS` through
+/// `xcap`; a Wayland-native session with no X11 active window reports `None`.
+pub fn focus_app() -> Option<String> {
+    let windows = xcap::Window::all().ok()?;
+    for window in windows {
+        if !window.is_focused().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let pid = window.pid().unwrap_or(0);
+        let app = window.app_name().unwrap_or_default();
+        if let Some(app) = pick_focused(&app, pid, std::process::id()) {
+            return Some(app);
+        }
+    }
+    None
+}
+
 /// The focused window's application and title, or `None` when it cannot be determined.
 pub fn foreground() -> Option<Foreground> {
     let windows = xcap::Window::all().ok()?;
@@ -158,5 +186,12 @@ mod tests {
         assert!(encoded.starts_with("/9j/"), "JPEG base64 magic: {encoded}");
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
         assert_eq!(&bytes[..2], &[0xff, 0xd8], "JPEG SOI");
+    }
+
+    #[test]
+    fn pick_focused_skips_own_process_and_blank_names() {
+        assert_eq!(pick_focused("  Firefox ", 42, 7), Some("Firefox".into()));
+        assert_eq!(pick_focused("Golden Retriever", 7, 7), None, "our own windows are not a user app");
+        assert_eq!(pick_focused("   ", 42, 7), None);
     }
 }

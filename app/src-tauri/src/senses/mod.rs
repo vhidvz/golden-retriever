@@ -9,6 +9,7 @@ pub mod agent;
 pub mod audio;
 pub mod capture;
 pub mod commands;
+pub mod desktop;
 pub mod input;
 pub mod plan;
 pub mod voice;
@@ -97,6 +98,10 @@ pub trait Platform: Send + Sync {
     fn capture_screen(&self) -> Result<capture::ScreenFrame, String>;
     fn capture_camera(&self) -> Result<capture::CameraFrame, String>;
     fn foreground(&self) -> Option<capture::Foreground>;
+    /// The focused application's name only, for the habit engine.
+    fn focus_app(&self) -> Option<String> {
+        self.foreground().map(|foreground| foreground.app)
+    }
     fn execute(&self, action: &DesktopAction, cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String>;
     fn release(&self);
     fn screen_available(&self) -> bool;
@@ -114,6 +119,9 @@ impl Platform for RealPlatform {
     }
     fn foreground(&self) -> Option<capture::Foreground> {
         capture::foreground()
+    }
+    fn focus_app(&self) -> Option<String> {
+        capture::focus_app()
     }
     fn execute(&self, action: &DesktopAction, cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
         input::execute(action, cancel)
