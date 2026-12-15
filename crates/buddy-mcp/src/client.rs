@@ -5,10 +5,11 @@
 //! not know is a visible error naming the server, never a silent downgrade (contract §Protocol).
 
 use crate::tools::{ToolCall, ToolInfo};
+use rmcp::ServiceError;
 use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock, Implementation, ProtocolVersion};
-use rmcp::service::{ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
+use rmcp::service::{ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
 use rmcp::transport::child_process::TokioChildProcess;
-use rmcp::transport::child_process::process_wrap::tokio::CommandWrap;
+use rmcp::transport::which_command;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -18,6 +19,35 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 /// The protocol revisions this app speaks, newest first, and the one it falls back to.
 const PREFERRED: [ProtocolVersion; 1] = [ProtocolVersion::V_2026_07_28];
 const LEGACY: ProtocolVersion = ProtocolVersion::V_2025_11_25;
+
+/// A failed handshake as the contract's codes: an unreachable process is not a protocol error.
+fn connect_code(error: &ClientInitializeError) -> &'static str {
+    match error {
+        ClientInitializeError::TransportError { .. } | ClientInitializeError::ConnectionClosed(_) | ClientInitializeError::Cancelled => "unreachable",
+        ClientInitializeError::ResponseTooLarge { .. } => "result_too_large",
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => connect_code(fallback),
+        _ => "protocol",
+    }
+}
+
+/// A failed list as the contract's codes.
+fn service_code(error: &ServiceError) -> &'static str {
+    match error {
+        ServiceError::TransportSend(_) | ServiceError::TransportClosed | ServiceError::Cancelled { .. } => "unreachable",
+        ServiceError::Timeout { .. } => "timeout",
+        ServiceError::ListPaginationExceeded { .. } | ServiceError::ResponseTooLarge { .. } => "result_too_large",
+        _ => "protocol",
+    }
+}
+
+/// A failed call: the server's own rejection is `tool_failed`; transport and limits keep their
+/// codes.
+fn call_code(error: &ServiceError) -> &'static str {
+    match error {
+        ServiceError::McpError(_) => "tool_failed",
+        other => service_code(other),
+    }
+}
 
 /// A connection or call failure, as a code the interface words and a log-only detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -48,28 +78,27 @@ impl McpClient {
     /// Launches a configured command over stdio and completes the protocol probe. The child
     /// gets only the configured environment, never the app's own tokens.
     pub async fn connect_stdio(name: &str, command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<McpClient, McpFailure> {
-        let program = command.to_string();
-        let args = args.to_vec();
-        let env = env.clone();
-        let wrap = CommandWrap::with_new(program, move |cmd| {
-            cmd.args(&args);
-            cmd.env_clear();
-            cmd.envs(&env);
-        });
-        let transport = TokioChildProcess::new(wrap).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
+        // Resolve the program on the app's PATH first, then give the child only its configured
+        // environment. A bare `node` or `npx` is found where the person installed it, including
+        // the `.cmd`/`.exe` shims on Windows.
+        let mut command = which_command(command).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
+        command.args(args);
+        command.env_clear();
+        command.envs(env);
+        let transport = TokioChildProcess::new(command).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
         let config = ClientConfig::new(Default::default(), Implementation::new("Golden Retriever", env!("CARGO_PKG_VERSION")));
         let lifecycle = ClientLifecycleMode::Auto { preferred_versions: PREFERRED.to_vec(), legacy_version: Some(LEGACY) };
         let running = tokio::time::timeout(CONNECT_TIMEOUT, config.serve_with_lifecycle(transport, lifecycle))
             .await
             .map_err(|_| McpFailure::new("timeout", name))?
-            .map_err(|error| McpFailure::new("protocol", format!("{name}: {error}")))?;
+            .map_err(|error| McpFailure::new(connect_code(&error), format!("{name}: {error}")))?;
         Ok(McpClient { name: name.to_string(), running })
     }
 
     /// The tools the server lists, in its own words.
     pub async fn list_tools(&self) -> Result<Vec<ToolInfo>, McpFailure> {
         // Every page: a server with more tools than one page must not be silently cut short.
-        let tools = self.running.list_all_tools().await.map_err(|error| self.failure("unreachable", error))?;
+        let tools = self.running.list_all_tools().await.map_err(|error| self.failure(service_code(&error), error))?;
         Ok(tools
             .into_iter()
             .map(|tool| ToolInfo {
@@ -84,7 +113,7 @@ impl McpClient {
     /// caller to log, never for a notification.
     pub async fn call_tool(&self, tool: &str, arguments: Map<String, Value>) -> Result<ToolCall, McpFailure> {
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(arguments);
-        let result = self.running.call_tool(params).await.map_err(|error| self.failure("tool_failed", error))?;
+        let result = self.running.call_tool(params).await.map_err(|error| self.failure(call_code(&error), error))?;
         let text = result
             .content
             .iter()
@@ -124,6 +153,13 @@ mod tests {
         let mut arguments = Map::new();
         arguments.insert("text".into(), Value::String("hello".into()));
         arguments
+    }
+
+    #[test]
+    fn a_bare_program_is_resolved_on_the_app_path() {
+        let command = which_command("node").expect("node is on PATH");
+        let program = command.as_std().get_program();
+        assert!(std::path::Path::new(program).is_absolute(), "{program:?} is resolved before the child environment is cleared");
     }
 
     #[tokio::test]

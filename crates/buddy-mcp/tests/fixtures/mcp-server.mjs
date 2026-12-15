@@ -58,6 +58,11 @@ lines.on("line", (line) => {
         cacheScope: "private",
       });
     case "initialize":
+      // A modern server has no initialize; a legacy one accepts only its own version.
+      if (mode !== "legacy") return error(-32601, "This server has no initialize");
+      if (!params || params.protocolVersion !== "2025-11-25") {
+        return error(-32602, "unexpected protocol version");
+      }
       return result({
         protocolVersion: "2025-11-25",
         capabilities: { tools: {} },

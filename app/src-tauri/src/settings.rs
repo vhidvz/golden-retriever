@@ -107,7 +107,9 @@ pub fn mcp_setup(path: &Path) -> McpSetup {
         Ok(Some(_)) => Setup::Configured,
         Ok(None) => Setup::NotConfigured,
         Err(error) => {
-            warning!("the MCP settings are invalid: {}", error.detail);
+            // The code only: a serde message can echo a value the person mistyped, and a
+            // credential must never reach the log (contract §Credentials).
+            warning!("the MCP settings are invalid (code {})", error.code);
             Setup::Invalid { reason: error.code.to_string() }
         }
     };

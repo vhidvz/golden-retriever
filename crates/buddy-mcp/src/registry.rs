@@ -76,9 +76,9 @@ impl McpFile {
     pub fn parse(text: &str) -> Result<McpFile, McpError> {
         let file: McpFile = serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
-            // A bad transport names the transport variants; an unknown tool permission is just
-            // another invalid document, not a transport problem.
-            let transport = message.contains("unknown variant") && (message.contains("`stdio`") || message.contains("`http`"));
+            // A bad transport expects exactly the transport variants; an unknown tool permission
+            // expects the permission variants and is just another invalid document.
+            let transport = message.contains("expected `stdio` or `http`");
             let code = if transport { "unknown_transport" } else { "invalid" };
             McpError::new(code, message)
         })?;
@@ -161,7 +161,7 @@ fn loopback(host: Option<Host<&str>>) -> bool {
     match host {
         Some(Host::Ipv4(address)) => address.is_loopback(),
         Some(Host::Ipv6(address)) => address.is_loopback(),
-        Some(Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+        Some(Host::Domain(name)) => name.trim_end_matches('.').eq_ignore_ascii_case("localhost"),
         None => false,
     }
 }
@@ -231,8 +231,10 @@ mod tests {
 
     #[test]
     fn an_unknown_tool_permission_is_invalid_not_a_transport_problem() {
-        let text = file(r#"{"name":"x","transport":{"kind":"stdio","command":"node"},"tools":{"echo":"sometimes"}}"#);
-        assert_eq!(McpFile::parse(&text).unwrap_err().code, "invalid");
+        for permission in ["sometimes", "stdio", "http"] {
+            let text = file(&format!(r#"{{"name":"x","transport":{{"kind":"stdio","command":"node"}},"tools":{{"echo":"{permission}"}}}}"#));
+            assert_eq!(McpFile::parse(&text).unwrap_err().code, "invalid", "{permission}");
+        }
     }
 
     #[test]
@@ -247,7 +249,8 @@ mod tests {
 
     #[test]
     fn a_secret_is_never_written() {
-        // A server-level token is an unknown field: the model has no place for a secret.
+        // A server-level token is an unknown field. The app's own secret is never part of this
+        // model; a stdio server's environment is the person's own configuration.
         let with_token = file(r#"{"name":"x","token":"sk-live-123","transport":{"kind":"stdio","command":"node"}}"#);
         assert!(McpFile::parse(&with_token).is_err(), "a token cannot enter the model");
         // A credential in the url is refused too.
@@ -270,7 +273,7 @@ mod tests {
     fn an_http_server_needs_https_or_loopback() {
         let plain = file(r#"{"name":"x","transport":{"kind":"http","url":"http://mcp.acme.dev/mcp"}}"#);
         assert_eq!(McpFile::parse(&plain).unwrap_err().code, "plain_http");
-        for url in ["http://127.0.0.1:8765/mcp", "http://[::1]:8765/mcp", "http://localhost:8765/mcp"] {
+        for url in ["http://127.0.0.1:8765/mcp", "http://[::1]:8765/mcp", "http://localhost:8765/mcp", "http://localhost.:8765/mcp"] {
             let text = file(&format!(r#"{{"name":"x","transport":{{"kind":"http","url":"{url}"}}}}"#));
             assert!(McpFile::parse(&text).is_ok(), "{url}");
         }

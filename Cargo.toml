@@ -41,7 +41,7 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 keyring = "4.2.0"
 # The MCP client (D-028): the official SDK, client side and the stdio child transport. The
 # Streamable HTTP feature is added with its task (T9.5, OQ-23).
-rmcp = { version = "3.14.0", default-features = false, features = ["client", "transport-child-process"] }
+rmcp = { version = "3.14.0", default-features = false, features = ["client", "transport-child-process", "which-command"] }
 # The simulator's HTTP framework and the webhook signature primitives, chosen from the
 # official crates.io/docs.rs pages; the simulator and the identity client share them.
 axum = "0.8.9"
