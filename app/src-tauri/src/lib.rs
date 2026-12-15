@@ -210,18 +210,26 @@ struct SetupInfo {
     model_gateway: Setup,
     payment_gateway: Setup,
     identity: Setup,
+    /// The other applications' server file (D-028): configured is not connected.
+    mcp: Setup,
+    mcp_file: String,
+    mcp_file_exists: bool,
     language: String,
 }
 
 #[tauri::command]
 fn setup_info(state: State<'_, Arc<AppState>>) -> SetupInfo {
     let c = state.connections();
+    let mcp = settings::mcp_setup(&state.paths.mcp_file());
     SetupInfo {
         settings_file: c.file.display().to_string(),
         settings_file_exists: c.file_exists,
         model_gateway: c.models.clone(),
         payment_gateway: c.payments.clone(),
         identity: c.identity.clone(),
+        mcp: mcp.state,
+        mcp_file: mcp.file.display().to_string(),
+        mcp_file_exists: mcp.file_exists,
         language: state.life.language().filter(|l| l == "fa" || l == "en").unwrap_or_else(|| "en".into()),
     }
 }

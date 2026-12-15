@@ -57,6 +57,12 @@ impl Paths {
         self.data_dir.join("logs")
     }
 
+    /// The other applications' server definitions (D-028). The person writes it; the app only
+    /// reads and validates it.
+    pub fn mcp_file(&self) -> PathBuf {
+        self.config_dir.join("mcp.json")
+    }
+
     /// The connection settings file: an explicit test path, otherwise `BUDDY_GATEWAYS_FILE`,
     /// otherwise `<config>/gateways.json`.
     pub fn settings_file(&self) -> PathBuf {

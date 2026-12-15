@@ -4,6 +4,7 @@ members = [
     "crates/buddy-account",
     "crates/buddy-ai",
     "crates/buddy-identity",
+    "crates/buddy-mcp",
     "crates/buddy-usage",
     "crates/gateway-models",
     "crates/gateway-payments",
@@ -38,6 +39,9 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The OS credential store for the refresh token (D-015). The v1 default features select the
 # Windows Credential Manager, the macOS Keychain and the Linux Secret Service.
 keyring = "4.2.0"
+# The MCP client (D-028): the official SDK, client side and the stdio child transport. The
+# Streamable HTTP feature is added with its task (T9.5, OQ-23).
+rmcp = { version = "3.14.0", default-features = false, features = ["client", "transport-child-process"] }
 # The simulator's HTTP framework and the webhook signature primitives, chosen from the
 # official crates.io/docs.rs pages; the simulator and the identity client share them.
 axum = "0.8.9"
@@ -49,6 +53,7 @@ buddy-core = { path = "crates/buddy-core" }
 buddy-account = { path = "crates/buddy-account" }
 buddy-ai = { path = "crates/buddy-ai" }
 buddy-identity = { path = "crates/buddy-identity" }
+buddy-mcp = { path = "crates/buddy-mcp" }
 buddy-usage = { path = "crates/buddy-usage" }
 gateway-models = { path = "crates/gateway-models" }
 gateway-payments = { path = "crates/gateway-payments" }

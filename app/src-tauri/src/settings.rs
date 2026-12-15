@@ -8,6 +8,7 @@
 use crate::log::{info, warning};
 use buddy_account::{AccountSession, Cents, SecretToken, TopUpLimits};
 use buddy_identity::IdentityConfig;
+use buddy_mcp::McpFile;
 use gateway_models::{ModelGateway, ModelGatewayConfig, validate_base_url};
 use gateway_payments::{PaymentGateway, PaymentGatewayConfig, PaymentSettings};
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,30 @@ pub struct Connections {
     pub top_up: TopUpLimits,
     pub identity: Setup,
     pub identity_config: Option<Arc<IdentityConfig>>,
+}
+
+/// The other applications' server file (D-028), as the interface sees it. A well-formed file is
+/// **configured**; whether a server answers is the client's own state, observed separately.
+#[derive(Clone, Debug, Serialize)]
+pub struct McpSetup {
+    pub file: PathBuf,
+    pub file_exists: bool,
+    pub state: Setup,
+}
+
+/// Reads `mcp.json` and validates it. A missing file is not set up; a broken one is invalid with
+/// the registry's stable code, never with a raw message in the interface.
+pub fn mcp_setup(path: &Path) -> McpSetup {
+    let file_exists = path.exists();
+    let state = match McpFile::load(path) {
+        Ok(Some(_)) => Setup::Configured,
+        Ok(None) => Setup::NotConfigured,
+        Err(error) => {
+            warning!("the MCP settings are invalid: {}", error.detail);
+            Setup::Invalid { reason: error.code.to_string() }
+        }
+    };
+    McpSetup { file: path.to_owned(), file_exists, state }
 }
 
 /// A developer session from `BUDDY_ACCOUNT_*`: a labelled permanent override. While it is
@@ -364,6 +389,43 @@ mod tests {
         std::fs::write(&file, "{ not json").unwrap();
         let c = Connections::load(&file, None);
         assert!(matches!(c.models, Setup::Invalid { .. }) && matches!(c.payments, Setup::Invalid { .. }));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    fn mcp_file(name: &str, text: Option<&str>) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("gr-mcp-settings-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mcp.json");
+        if let Some(text) = text {
+            std::fs::write(&file, text).unwrap();
+        }
+        (dir, file)
+    }
+
+    #[test]
+    fn a_missing_mcp_file_reads_not_configured() {
+        let (dir, file) = mcp_file("missing", None);
+        let setup = mcp_setup(&file);
+        assert!(!setup.file_exists);
+        assert_eq!(setup.state, Setup::NotConfigured);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_well_formed_mcp_file_reads_configured() {
+        let (dir, file) =
+            mcp_file("good", Some(r#"{"servers":[{"name":"calendar","transport":{"kind":"stdio","command":"node","args":["server.mjs"]}}]}"#));
+        let setup = mcp_setup(&file);
+        assert!(setup.file_exists);
+        assert_eq!(setup.state, Setup::Configured, "configured, not connected");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_invalid_mcp_file_reads_invalid_with_its_code() {
+        let (dir, file) = mcp_file("invalid", Some(r#"{"servers":[{"name":"x","transport":{"kind":"websocket","url":"wss://mcp.acme.dev"}}]}"#));
+        assert_eq!(mcp_setup(&file).state, Setup::Invalid { reason: "unknown_transport".into() });
         let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,0 +1,75 @@
+#!/usr/bin/env node
+// A tiny MCP server over stdio for the client tests. It speaks the 2026-07-28 discovery
+// shape in "modern" mode, the 2025-11-25 initialize handshake in "legacy" mode, and a
+// version the client does not know in "mismatch" mode.
+
+import { createInterface } from "node:readline";
+
+const mode = process.argv[2] ?? "modern";
+
+const tools = [
+  {
+    name: "echo",
+    description: "Echo the text",
+    inputSchema: {
+      type: "object",
+      properties: { text: { type: "string" } },
+      required: ["text"],
+    },
+  },
+];
+
+function send(message) {
+  process.stdout.write(JSON.stringify(message) + "\n");
+}
+
+const lines = createInterface({ input: process.stdin });
+lines.on("line", (line) => {
+  if (!line.trim()) return;
+  let message;
+  try {
+    message = JSON.parse(line);
+  } catch {
+    return;
+  }
+  // A notification (no id) needs no answer; the client sends one after a legacy handshake.
+  if (message.id === undefined) return;
+  const { id, method, params } = message;
+  const result = (value) => send({ jsonrpc: "2.0", id, result: value });
+  const error = (code, text) => send({ jsonrpc: "2.0", id, error: { code, message: text } });
+
+  switch (method) {
+    case "server/discover":
+      if (mode === "legacy") return error(-32601, "Method not found");
+      if (mode === "mismatch") {
+        return result({
+          resultType: "complete",
+          supportedVersions: ["2099-01-01"],
+          capabilities: { tools: {} },
+          ttlMs: 0,
+          cacheScope: "private",
+        });
+      }
+      return result({
+        resultType: "complete",
+        supportedVersions: ["2026-07-28"],
+        capabilities: { tools: {} },
+        ttlMs: 0,
+        cacheScope: "private",
+      });
+    case "initialize":
+      return result({
+        protocolVersion: "2025-11-25",
+        capabilities: { tools: {} },
+        serverInfo: { name: "legacy-test", version: "0.1.0" },
+      });
+    case "tools/list":
+      return result({ tools });
+    case "tools/call": {
+      const text = params && params.arguments ? params.arguments.text : "";
+      return result({ content: [{ type: "text", text: `echo: ${text}` }], isError: false });
+    }
+    default:
+      return error(-32601, "Method not found");
+  }
+});

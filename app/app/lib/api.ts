@@ -451,6 +451,10 @@ export interface SetupInfo {
   model_gateway: Setup;
   payment_gateway: Setup;
   identity: Setup;
+  /** The other applications' server file (D-028); configured is not connected. */
+  mcp?: Setup;
+  mcp_file?: string;
+  mcp_file_exists?: boolean;
   language: Language;
 }
 

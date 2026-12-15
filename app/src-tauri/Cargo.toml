@@ -19,6 +19,7 @@ buddy-account.workspace = true
 buddy-ai.workspace = true
 buddy-core.workspace = true
 buddy-identity.workspace = true
+buddy-mcp.workspace = true
 buddy-usage.workspace = true
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 gateway-models.workspace = true
