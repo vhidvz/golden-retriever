@@ -156,6 +156,15 @@ mod tests {
     }
 
     #[test]
+    fn transport_failures_keep_their_own_codes() {
+        assert_eq!(connect_code(&ClientInitializeError::ConnectionClosed("closed".into())), "unreachable");
+        assert_eq!(connect_code(&ClientInitializeError::ResponseTooLarge { max_line_length: 1 }), "result_too_large");
+        assert_eq!(service_code(&ServiceError::TransportClosed), "unreachable");
+        assert_eq!(service_code(&ServiceError::Timeout { timeout: Duration::from_secs(1) }), "timeout");
+        assert_eq!(service_code(&ServiceError::ListPaginationExceeded { max_pages: 64 }), "result_too_large");
+    }
+
+    #[test]
     fn a_bare_program_is_resolved_on_the_app_path() {
         let command = which_command("node").expect("node is on PATH");
         let program = command.as_std().get_program();
