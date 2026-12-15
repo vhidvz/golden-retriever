@@ -272,11 +272,7 @@ mod tests {
     }
 
     fn seed_offer(state: &AppState, app: &str) -> String {
-        state.life.push_output_for_test(buddy_core::Output::Offer {
-            habit: "terminal > editor > browser".into(),
-            app: app.into(),
-            standing: false,
-        });
+        state.life.push_output_for_test(buddy_core::Output::Offer { habit: "terminal > editor > browser".into(), app: app.into(), standing: false });
         let (notices, _, _) = state.life.notices();
         notices.iter().find(|notice| notice.kind == NoticeKind::Offer).expect("an offer card").key.clone()
     }
@@ -298,10 +294,7 @@ mod tests {
             view.notices
         );
         let journal = state.life.recent_journal(20).unwrap();
-        assert!(
-            journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "yes"),
-            "the answer is journaled: {journal:?}"
-        );
+        assert!(journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "yes"), "the answer is journaled: {journal:?}");
     }
 
     #[test]

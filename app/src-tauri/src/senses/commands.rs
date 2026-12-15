@@ -403,11 +403,7 @@ pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
         let settings = state.life.settings();
         let allowed = !settings.privacy_mode && settings.senses.desktop;
         let platform = state.senses.platform();
-        let app = if allowed {
-            tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None)
-        } else {
-            None
-        };
+        let app = if allowed { tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None) } else { None };
         if let Some(app) = sensor.poll(allowed, || app) {
             let events = state.life.sense_focus(&app);
             crate::life::emit_all(&handle, events);

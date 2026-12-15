@@ -400,7 +400,7 @@ impl Life {
     }
 
     /// Takes one focused-application sample from the desktop sense into the simulation.
-    pub fn sense_focus(&self, app: &str) -> Vec<RendererEvent> {
+    pub(crate) fn sense_focus(&self, app: &str) -> Vec<RendererEvent> {
         self.sense_focus_at(app, now())
     }
 
@@ -417,17 +417,17 @@ impl Life {
     }
 
     #[cfg(test)]
-    pub fn sense_focus_for_test(&self, app: &str, at: f64) -> Vec<RendererEvent> {
+    pub(crate) fn sense_focus_for_test(&self, app: &str, at: f64) -> Vec<RendererEvent> {
         self.sense_focus_at(app, at)
     }
 
     #[cfg(test)]
-    pub fn tracked_patterns_for_test(&self) -> usize {
+    pub(crate) fn tracked_patterns_for_test(&self) -> usize {
         self.lock().sim.tracked_patterns()
     }
 
     #[cfg(test)]
-    pub fn push_output_for_test(&self, output: Output) {
+    pub(crate) fn push_output_for_test(&self, output: Output) {
         let mut inner = self.lock();
         let at = now();
         let _ = absorb(&mut inner, vec![output], at);
@@ -435,7 +435,7 @@ impl Life {
     }
 
     #[cfg(test)]
-    pub fn expire_offer_for_test(&self) {
+    pub(crate) fn expire_offer_for_test(&self) {
         let mut inner = self.lock();
         let at = now();
         if let Some(offer) = inner.pending_offer.as_mut() {
@@ -639,11 +639,12 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
     if inner.pending_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
         drop_pending_offer(inner, at);
     }
-    let offer = inner
-        .pending_offer
-        .as_ref()
-        .filter(|offer| !offer.standing)
-        .map(|offer| OfferInput { id: offer.id.clone(), habit: offer.habit.clone(), app: offer.app.clone(), his_idea: true });
+    let offer = inner.pending_offer.as_ref().filter(|offer| !offer.standing).map(|offer| OfferInput {
+        id: offer.id.clone(),
+        habit: offer.habit.clone(),
+        app: offer.app.clone(),
+        his_idea: true,
+    });
     let state = inner.sim.snapshot(at);
     let mind = inner.sim.mind();
     let input = NoticeInput {
@@ -862,11 +863,7 @@ mod tests {
     #[test]
     fn an_offer_output_becomes_a_notice_card() {
         let (dir, life) = offer_life("offer-card");
-        life.push_output_for_test(Output::Offer {
-            habit: "terminal > editor > browser".into(),
-            app: "browser".into(),
-            standing: false,
-        });
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: false });
         let (notices, unread, _) = life.notices();
         let card = notices.iter().find(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer).expect("an offer card");
         assert!(card.key.starts_with("offer-"));
@@ -881,11 +878,7 @@ mod tests {
     #[test]
     fn an_offer_lapses_after_ninety_seconds() {
         let (dir, life) = offer_life("offer-lapse");
-        life.push_output_for_test(Output::Offer {
-            habit: "terminal > editor > browser".into(),
-            app: "browser".into(),
-            standing: false,
-        });
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: false });
         assert!(life.notices().0.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer));
         life.expire_offer_for_test();
         let (notices, _, _) = life.notices();
@@ -898,15 +891,8 @@ mod tests {
     #[test]
     fn a_standing_offer_is_handed_to_the_loop_instead_of_a_card() {
         let (dir, life) = offer_life("offer-standing");
-        life.push_output_for_test(Output::Offer {
-            habit: "terminal > editor > browser".into(),
-            app: "browser".into(),
-            standing: true,
-        });
-        assert!(
-            life.notices().0.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer),
-            "a standing yes does not ask again"
-        );
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: true });
+        assert!(life.notices().0.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer), "a standing yes does not ask again");
         assert_eq!(life.take_standing_offer(), Some(("terminal > editor > browser".into(), "browser".into())));
         assert_eq!(life.take_standing_offer(), None, "taken once");
         life.shut_down();
@@ -916,11 +902,7 @@ mod tests {
     #[test]
     fn clearing_notices_clears_a_waiting_offer() {
         let (dir, life) = offer_life("offer-clear");
-        life.push_output_for_test(Output::Offer {
-            habit: "terminal > editor > browser".into(),
-            app: "browser".into(),
-            standing: false,
-        });
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: false });
         assert!(life.notices().0.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer));
         life.notice_clear();
         assert!(
