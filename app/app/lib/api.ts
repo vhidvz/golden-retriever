@@ -172,6 +172,68 @@ export interface TalkOutcome {
   task: TaskOutcome | null;
 }
 
+/** One of the nine senses, as the Senses page switches it (FR-SENSE-1, D-042). */
+export type SenseSource =
+  | "system" | "desktop" | "window_titles" | "screen" | "camera" | "microphone" | "accessibility" | "context" | "glances";
+
+export type SensesSettings = Record<SenseSource, boolean>;
+export type SensesAgentState = "idle" | "listening" | "thinking" | "awaiting_approval" | "executing" | "done" | "stopped" | "error";
+
+/** One action a desktop plan asks for; coordinates are screen pixels after validation. */
+export interface DesktopAction {
+  action: string;
+  [key: string]: unknown;
+}
+
+export interface PendingPlanView {
+  request: string;
+  round: number;
+  risky: boolean;
+  say: string | null;
+  actions: DesktopAction[];
+}
+
+export interface SenseModelChoice {
+  route: "local" | "remote";
+  model: string;
+}
+
+export interface SensesCapabilities {
+  screen: boolean;
+  camera: boolean;
+  microphone: boolean;
+}
+
+/** The Senses page's whole view of the shell's senses and desktop agent (D-042). */
+export interface SensesView {
+  senses: SensesSettings;
+  privacy: boolean;
+  desktop_control: boolean;
+  desktop_listen: boolean;
+  camera_vision: boolean;
+  vision_route: string;
+  vision_model: string;
+  audio_model: string;
+  state: SensesAgentState;
+  last_error: string | null;
+  last_say: string | null;
+  last_heard: string | null;
+  last_rounds: number;
+  last_actions: string[];
+  pending: PendingPlanView | null;
+  audio_level: number;
+  audio_active: boolean;
+  audio_error: string | null;
+  capabilities: SensesCapabilities;
+  vision_models: SenseModelChoice[];
+  audio_models: SenseModelChoice[];
+}
+
+/** The answer to one screen or camera look; the frame itself is never kept. */
+export interface LookResult {
+  summary: string;
+}
+
 export type SkillRisk = "looks" | "changes" | "sensitive";
 export type SkillPolicy = "ask" | "allow" | "deny";
 
@@ -586,6 +648,22 @@ export const api = {
   mcpAddServer: (server: NewMcpServer) => invoke<McpView>("mcp_add_server", { server }),
   mcpRemoveServer: (name: string) => invoke<McpView>("mcp_remove_server", { name }),
   mcpDisconnect: (name: string) => invoke<McpView>("mcp_disconnect", { name }),
+
+  sensesState: () => invoke<SensesView>("senses_state"),
+  sensesRefresh: () => invoke<SensesView>("senses_refresh"),
+  sensesSet: (source: SenseSource, on: boolean) => invoke<SensesView>("senses_set", { source, on }),
+  sensesSetModel: (kind: "vision" | "audio", target: SenseModelChoice) =>
+    invoke<SensesView>("senses_set_model", { kind, route: target.route, model: target.model }),
+  sensesSetControl: (on: boolean) => invoke<SensesView>("senses_set_control", { on }),
+  sensesSetListen: (on: boolean) => invoke<SensesView>("senses_set_listen", { on }),
+  sensesSetCameraVision: (on: boolean) => invoke<SensesView>("senses_set_camera_vision", { on }),
+  sensesLookScreen: () => invoke<LookResult>("senses_look_screen"),
+  sensesLookCamera: () => invoke<LookResult>("senses_look_camera"),
+  desktopCommand: (text: string) => invoke<SensesView>("desktop_command", { text }),
+  desktopApprove: () => invoke<SensesView>("desktop_approve"),
+  desktopCancel: () => invoke<SensesView>("desktop_cancel"),
+  desktopStop: () => invoke<SensesView>("desktop_stop"),
+  desktopVoice: (on: boolean) => invoke<SensesView>("desktop_voice", { on }),
 
   noticesList: () => invoke<NoticesView>("notices_list"),
   noticesAction: (key: string, action: string) => invoke<NoticesView>("notices_action", { key, action }),

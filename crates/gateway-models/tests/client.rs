@@ -16,7 +16,9 @@ fn gateway(stub: &Stub, token: Option<&str>) -> ModelGateway {
 fn hello() -> ChatRequest {
     ChatRequest {
         model: "vendor/model".into(),
-        messages: vec![ChatMessage { role: "user".into(), content: "سلام".into(), tool_calls: Vec::new(), tool_call_id: None }],
+        messages: vec![ChatMessage {
+            role: "user".into(), content: "سلام".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new()
+        }],
         max_tokens: Some(64),
         temperature: None,
         tools: None,

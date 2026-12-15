@@ -19,6 +19,12 @@ pub struct ChatMessage {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default)]
     pub tool_call_id: Option<String>,
+    /// Inline images attached to a user message, as base64 JPEG/PNG bytes without a data-URL
+    /// prefix. Omitted when empty, so a plain message keeps the base protocol's shape. With
+    /// images the content becomes an OpenAI-compatible parts array (text + `image_url` data
+    /// URLs); the local runtime gets them as its own `images` array instead.
+    #[serde(default)]
+    pub images: Vec<String>,
 }
 
 impl Serialize for ChatMessage {
@@ -33,8 +39,22 @@ impl Serialize for ChatMessage {
         }
         let mut state = serializer.serialize_struct("ChatMessage", fields)?;
         state.serialize_field("role", &self.role)?;
-        let content = if has_calls && self.content.is_empty() { None } else { Some(&self.content) };
-        state.serialize_field("content", &content)?;
+        if !self.images.is_empty() {
+            let mut parts: Vec<serde_json::Value> = Vec::with_capacity(self.images.len() + 1);
+            if !self.content.is_empty() {
+                parts.push(serde_json::json!({ "type": "text", "text": self.content }));
+            }
+            for image in &self.images {
+                parts.push(serde_json::json!({
+                    "type": "image_url",
+                    "image_url": { "url": format!("data:image/jpeg;base64,{image}") }
+                }));
+            }
+            state.serialize_field("content", &serde_json::Value::Array(parts))?;
+        } else {
+            let content = if has_calls && self.content.is_empty() { None } else { Some(&self.content) };
+            state.serialize_field("content", &content)?;
+        }
         if has_calls {
             state.serialize_field("tool_calls", &self.tool_calls)?;
         }
@@ -431,10 +451,37 @@ mod tests {
     }
 
     #[test]
+    fn a_message_with_images_serialises_as_ordered_content_parts() {
+        let with_image = ChatMessage {
+            role: "user".into(),
+            content: "What is on screen?".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            images: vec!["AAAA".into()],
+        };
+        assert_eq!(
+            serde_json::to_value(&with_image).unwrap(),
+            serde_json::json!({
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "What is on screen?"},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}
+                ]
+            })
+        );
+        let image_only = ChatMessage { content: String::new(), ..with_image };
+        assert_eq!(
+            serde_json::to_value(&image_only).unwrap()["content"],
+            serde_json::json!([{"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,AAAA"}}]),
+            "an empty caption sends only the image part"
+        );
+    }
+
+    #[test]
     fn request_omits_unset_options() {
         let req = ChatRequest {
             model: "m".into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None }],
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }],
             max_tokens: None,
             temperature: None,
             tools: None,
@@ -462,6 +509,8 @@ mod tests {
                 },
             ],
             tool_call_id: None,
+
+            images: Vec::new(),
         };
         assert_eq!(
             serde_json::to_value(&assistant).unwrap(),
@@ -477,7 +526,13 @@ mod tests {
             })
         );
 
-        let tool = ChatMessage { role: "tool".into(), content: "Rex".into(), tool_calls: Vec::new(), tool_call_id: Some("call_abc123".into()) };
+        let tool = ChatMessage {
+            role: "tool".into(),
+            content: "Rex".into(),
+            tool_calls: Vec::new(),
+            tool_call_id: Some("call_abc123".into()),
+            images: Vec::new(),
+        };
         assert_eq!(serde_json::to_value(&tool).unwrap(), serde_json::json!({"role": "tool", "content": "Rex", "tool_call_id": "call_abc123"}));
     }
 
@@ -485,7 +540,7 @@ mod tests {
     fn a_request_with_tools_carries_tools_and_choice() {
         let with_tools = ChatRequest {
             model: "vendor/model".into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None }],
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }],
             max_tokens: None,
             temperature: None,
             tools: Some(vec![ToolDefinition {

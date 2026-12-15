@@ -1,0 +1,270 @@
+import { beforeEach, describe, expect, it, vi } from "vitest";
+import { flushPromises, type VueWrapper } from "@vue/test-utils";
+import { mountSuspended } from "@nuxt/test-utils/runtime";
+import type { SensesView } from "~/lib/api";
+import App from "~/app.vue";
+
+const apiMock = vi.hoisted(() => ({
+  setupInfo: vi.fn(),
+  setLanguage: vi.fn(),
+  lifeStatus: vi.fn(),
+  lifeAction: vi.fn(),
+  noticesList: vi.fn(),
+  sensesState: vi.fn(),
+  sensesSet: vi.fn(),
+  sensesSetModel: vi.fn(),
+  sensesSetControl: vi.fn(),
+  sensesSetCameraVision: vi.fn(),
+  sensesLookScreen: vi.fn(),
+  sensesLookCamera: vi.fn(),
+  desktopCommand: vi.fn(),
+  desktopApprove: vi.fn(),
+  desktopCancel: vi.fn(),
+  desktopStop: vi.fn(),
+  desktopVoice: vi.fn(),
+}));
+
+vi.mock("~/lib/api", () => ({
+  api: apiMock,
+  errorCode: (error: unknown) => {
+    if (error && typeof error === "object" && "code" in error && typeof (error as { code?: string }).code === "string") {
+      return (error as { code: string }).code;
+    }
+    return "internal";
+  },
+}));
+
+const SETUP = {
+  settings_file: "",
+  settings_file_exists: false,
+  model_gateway: { state: "configured" },
+  payment_gateway: { state: "configured" },
+  identity: { state: "configured" },
+  language: "en",
+};
+
+const STATUS = { state: { name: "Rex" }, needs: {}, asleep_by_user: false, show_desktop_dog: false, data_dir: "/tmp/buddy" };
+
+const BASE: SensesView = {
+  senses: {
+    system: true,
+    desktop: true,
+    window_titles: false,
+    screen: false,
+    camera: false,
+    microphone: false,
+    accessibility: false,
+    context: false,
+    glances: false,
+  },
+  privacy: false,
+  desktop_control: false,
+  desktop_listen: false,
+  camera_vision: false,
+  vision_route: "local",
+  vision_model: "gemma4:e4b",
+  audio_model: "gemma4:e4b",
+  state: "idle",
+  last_error: null,
+  last_say: null,
+  last_heard: null,
+  last_rounds: 0,
+  last_actions: [],
+  pending: null,
+  audio_level: 0,
+  audio_active: false,
+  audio_error: null,
+  capabilities: { screen: true, camera: false, microphone: true },
+  vision_models: [{ route: "local", model: "gemma4:e4b" }],
+  audio_models: [{ route: "local", model: "gemma4:e2b" }],
+};
+
+const PENDING: SensesView = {
+  ...BASE,
+  senses: { ...BASE.senses, screen: true },
+  desktop_control: true,
+  state: "awaiting_approval",
+  pending: {
+    request: "click save and write hello",
+    round: 1,
+    risky: false,
+    say: "I will click Save",
+    actions: [
+      { action: "click", x: 10, y: 20, button: "left", count: 1 },
+      { action: "type", text: "hello" },
+    ],
+  },
+};
+
+function card(wrapper: VueWrapper, title: string) {
+  const found = wrapper.findAll("section.card").find((section) => section.findAll("h2").some((heading) => heading.text() === title));
+  expect(found, title).toBeDefined();
+  return found!;
+}
+
+async function setLanguage(label: "English" | "فارسی"): Promise<void> {
+  const settings = await mountSuspended(App, { route: "/settings" });
+  await flushPromises();
+  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
+  expect(radio).toBeDefined();
+  await radio!.trigger("click");
+  await flushPromises();
+  settings.unmount();
+}
+
+beforeEach(() => {
+  vi.clearAllMocks();
+  apiMock.setupInfo.mockResolvedValue(SETUP);
+  apiMock.setLanguage.mockResolvedValue(undefined);
+  apiMock.lifeStatus.mockResolvedValue(STATUS);
+  apiMock.lifeAction.mockResolvedValue(STATUS);
+  apiMock.noticesList.mockResolvedValue({ notices: [], unread: 0, quiet: false });
+  apiMock.sensesState.mockResolvedValue(BASE);
+  apiMock.sensesSet.mockImplementation(async (source: string, on: boolean) => ({
+    ...BASE,
+    senses: { ...BASE.senses, [source]: on },
+  }));
+  apiMock.sensesSetModel.mockResolvedValue(BASE);
+  apiMock.sensesSetControl.mockResolvedValue({ ...BASE, desktop_control: true });
+  apiMock.sensesSetCameraVision.mockResolvedValue({ ...BASE, camera_vision: true });
+  apiMock.sensesLookScreen.mockResolvedValue({ summary: "A notes window with a list." });
+  apiMock.sensesLookCamera.mockResolvedValue({ summary: "Someone is sitting at the desk." });
+  apiMock.desktopCommand.mockResolvedValue(PENDING);
+  apiMock.desktopApprove.mockResolvedValue({ ...PENDING, state: "executing", pending: null });
+  apiMock.desktopCancel.mockResolvedValue({ ...PENDING, state: "stopped", pending: null });
+  const STOPPED: SensesView = {
+    ...BASE,
+    senses: { ...BASE.senses, screen: true, microphone: true },
+    desktop_control: true,
+    state: "stopped",
+  };
+  apiMock.desktopStop.mockResolvedValue(STOPPED);
+  apiMock.desktopVoice.mockResolvedValue({ ...BASE, desktop_listen: true, state: "listening" });
+});
+
+describe("Senses", () => {
+  it("shows the nine senses, hardware and the desktop switches, all off by default", async () => {
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const section = card(wrapper, "Senses and control");
+    const rows = section.findAll(".known li");
+    expect(rows).toHaveLength(9);
+    expect(section.text()).toContain("Screen");
+    expect(section.text()).toContain("Not built yet");
+    const screen = rows.find((row) => row.text().includes("Look at the screen on request"))!;
+    expect((screen.find("input[type='checkbox']").element as HTMLInputElement).checked).toBe(false);
+    expect(card(wrapper, "Hardware").text()).toContain("Unavailable");
+    expect(card(wrapper, "Desktop control").text()).toContain("Allow desktop control");
+    wrapper.unmount();
+  });
+
+  it("toggles a sense and shows the shell's answer", async () => {
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const section = card(wrapper, "Senses and control");
+    const screen = section.findAll(".known li").find((row) => row.text().includes("Look at the screen on request"))!;
+    await screen.find("input[type='checkbox']").trigger("change");
+    await flushPromises();
+    expect(apiMock.sensesSet).toHaveBeenCalledWith("screen", true);
+    const updated = card(wrapper, "Senses and control");
+    const screenAgain = updated.findAll(".known li").find((row) => row.text().includes("Look at the screen on request"))!;
+    expect((screenAgain.find("input[type='checkbox']").element as HTMLInputElement).checked).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("looks at the screen and camera and shows each summary, or the refusal", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, screen: true, camera: true },
+      capabilities: { ...BASE.capabilities, camera: true },
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const looks = card(wrapper, "Look");
+    const screenButton = looks.findAll("button").find((b) => b.text() === "Look at the screen")!;
+    await screenButton.trigger("click");
+    await flushPromises();
+    expect(apiMock.sensesLookScreen).toHaveBeenCalledTimes(1);
+    expect(card(wrapper, "Look").text()).toContain("A notes window with a list.");
+
+    apiMock.sensesLookCamera.mockRejectedValueOnce({ code: "camera_unavailable" });
+    const cameraButton = card(wrapper, "Look").findAll("button").find((b) => b.text() === "Look at the camera")!;
+    await cameraButton.trigger("click");
+    await flushPromises();
+    expect(card(wrapper, "Look").text()).toContain("The camera is not available.");
+    wrapper.unmount();
+  });
+
+  it("runs a desktop request, describes the pending plan and approves it", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, screen: true },
+      desktop_control: true,
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const control = card(wrapper, "Desktop control");
+    await control.find("form input").setValue("click save and write hello");
+    await flushPromises();
+    await card(wrapper, "Desktop control").find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.desktopCommand).toHaveBeenCalledWith("click save and write hello");
+    const updated = card(wrapper, "Desktop control");
+    expect(updated.text()).toContain("Waiting for your answer.");
+    expect(updated.text()).toContain("Click left at 10, 20");
+    expect(updated.text()).toContain("Type: hello");
+    await updated.findAll("button").find((b) => b.text() === "Approve and run")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.desktopApprove).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
+  it("stops a running task, toggles the voice session and shows privacy", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, screen: true, microphone: true },
+      desktop_control: true,
+      state: "executing",
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const control = card(wrapper, "Desktop control");
+    await control.findAll("button").find((b) => b.text() === "Stop")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.desktopStop).toHaveBeenCalledTimes(1);
+    const stopped = card(wrapper, "Desktop control");
+    await stopped.findAll("button").find((b) => b.text() === "Start voice session")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.desktopVoice).toHaveBeenCalledWith(true);
+    wrapper.unmount();
+  });
+
+  it("shows the privacy banner and turns privacy off", async () => {
+    apiMock.sensesState.mockResolvedValue({ ...BASE, privacy: true });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    expect(wrapper.text()).toContain("Privacy mode is on.");
+    await wrapper.findAll("button").find((b) => b.text() === "Turn privacy off")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.lifeAction).toHaveBeenCalledWith("privacy_off");
+    wrapper.unmount();
+  });
+
+  it("renders Persian labels and keeps the actions localized", async () => {
+    await setLanguage("فارسی");
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, screen: true },
+      desktop_control: true,
+      state: "awaiting_approval",
+      pending: PENDING.pending,
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    expect(wrapper.text()).toContain("حس‌ها و کنترل");
+    expect(wrapper.text()).toContain("کلیک چپ در ۱۰، ۲۰");
+    expect(wrapper.text()).toContain("نوشتن: hello");
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+});

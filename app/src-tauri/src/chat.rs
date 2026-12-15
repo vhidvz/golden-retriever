@@ -481,7 +481,7 @@ mod tests {
             request_id: request_id.into(),
             route,
             model: model.into(),
-            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None }],
+            messages: vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }],
             tools: false,
         }
     }

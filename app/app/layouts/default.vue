@@ -29,6 +29,7 @@ const nav = computed<NavItem[]>(() => [
   { to: "/talk", label: t.value.nav.talk },
   { to: "/train", label: t.value.nav.train },
   { to: "/journal", label: t.value.nav.journal },
+  { to: "/senses", label: t.value.nav.senses },
   { to: "/skills", label: t.value.nav.skills },
   { to: "/apps", label: t.value.nav.apps },
   { to: "/models", label: t.value.nav.models },

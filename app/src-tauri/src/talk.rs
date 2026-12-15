@@ -153,7 +153,7 @@ async fn ask(
     if prompt.is_empty() {
         return None;
     }
-    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None }];
+    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }];
     let cancel = state.ai.begin_request(request_id);
     let turn = ChatTurn { request_id: request_id.to_owned(), route: plan, model: model.to_owned(), messages, tools };
     let answer = Mutex::new(String::new());

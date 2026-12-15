@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn hello() -> Vec<ChatMessage> {
-    vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None }]
+    vec![ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }]
 }
 
 /// Collects the events of one round, so a test can assert everything the driver emitted.
@@ -171,8 +171,16 @@ async fn a_local_tool_call_gets_a_synthesized_id_and_its_result_goes_back_by_nam
         content: first_round.text.clone(),
         tool_calls: first_round.tool_calls.clone(),
         tool_call_id: None,
+
+        images: Vec::new(),
     });
-    with_result.push(ChatMessage { role: "tool".into(), content: "Rex".into(), tool_calls: Vec::new(), tool_call_id: Some("local-1".into()) });
+    with_result.push(ChatMessage {
+        role: "tool".into(),
+        content: "Rex".into(),
+        tool_calls: Vec::new(),
+        tool_call_id: Some("local-1".into()),
+        images: Vec::new(),
+    });
 
     let (second_events, second_on_event) = collector();
     let second_round =
@@ -468,7 +476,7 @@ async fn a_malformed_tool_call_when_none_were_offered_does_not_fail_the_chat() {
 #[test]
 fn conversion_uses_an_empty_object_for_invalid_arguments_and_keeps_unknown_names_empty() {
     let messages = vec![
-        ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None },
+        ChatMessage { role: "user".into(), content: "hi".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() },
         ChatMessage {
             role: "assistant".into(),
             content: String::new(),
@@ -485,9 +493,10 @@ fn conversion_uses_an_empty_object_for_invalid_arguments_and_keeps_unknown_names
                 },
             ],
             tool_call_id: None,
+            images: Vec::new(),
         },
-        ChatMessage { role: "tool".into(), content: "fine".into(), tool_calls: Vec::new(), tool_call_id: Some("local-1".into()) },
-        ChatMessage { role: "tool".into(), content: "who".into(), tool_calls: Vec::new(), tool_call_id: Some("absent".into()) },
+        ChatMessage { role: "tool".into(), content: "fine".into(), tool_calls: Vec::new(), tool_call_id: Some("local-1".into()), images: Vec::new() },
+        ChatMessage { role: "tool".into(), content: "who".into(), tool_calls: Vec::new(), tool_call_id: Some("absent".into()), images: Vec::new() },
     ];
 
     let local = to_local_messages(&messages);
@@ -499,4 +508,42 @@ fn conversion_uses_an_empty_object_for_invalid_arguments_and_keeps_unknown_names
     assert_eq!(local[1]["tool_calls"][1]["function"]["arguments"], json!({}), "invalid JSON text becomes an empty object");
     assert_eq!(local[2], json!({"role": "tool", "tool_name": "state", "content": "fine"}), "the result's name is found by its call id");
     assert_eq!(local[3], json!({"role": "tool", "tool_name": "", "content": "who"}), "an unknown id leaves the name empty");
+}
+
+#[test]
+fn local_messages_carry_inline_images_only_when_present() {
+    let messages = vec![
+        ChatMessage { role: "user".into(), content: "look".into(), tool_calls: Vec::new(), tool_call_id: None, images: vec!["AAAA".into()] },
+        ChatMessage { role: "user".into(), content: "plain".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() },
+    ];
+    let local = to_local_messages(&messages);
+    assert_eq!(local[0], json!({"role": "user", "content": "look", "images": ["AAAA"]}));
+    assert_eq!(local[1], json!({"role": "user", "content": "plain"}), "no images key when empty");
+}
+
+#[tokio::test]
+async fn transcribe_posts_a_wav_multipart_and_returns_the_text() {
+    let stub = Stub::start(vec![Reply::json(200, "  سلام دنیا \n")]).await;
+    let rt = LocalRuntime::new(&stub.base).unwrap();
+    let wav = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+    let text = rt.transcribe("gemma4:e2b", wav.clone()).await.unwrap();
+    assert_eq!(text, "سلام دنیا", "the transcript is trimmed");
+    let request = &stub.requests()[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/v1/audio/transcriptions");
+    let body = request.body_text();
+    assert!(body.contains("name=\"model\"") && body.contains("gemma4:e2b"));
+    assert!(body.contains("name=\"file\"") && body.contains("filename=\"audio.wav\""));
+    assert!(body.contains("name=\"response_format\"") && body.contains("text"));
+    assert!(request.body.windows(wav.len()).any(|window| window == wav.as_slice()), "the WAV bytes travel unchanged");
+}
+
+#[tokio::test]
+async fn transcribe_reports_a_missing_model_and_a_stopped_runtime() {
+    let stub = Stub::start(vec![Reply::json(404, r#"{"error":"model not found"}"#)]).await;
+    let rt = LocalRuntime::new(&stub.base).unwrap();
+    assert_eq!(rt.transcribe("nope", b"RIFF".to_vec()).await.unwrap_err(), LocalError::ModelMissing("nope".into()));
+    let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    let rt = LocalRuntime::new(&format!("http://127.0.0.1:{port}")).unwrap();
+    assert!(matches!(rt.transcribe("m", b"RIFF".to_vec()).await.unwrap_err(), LocalError::NotRunning(_)));
 }

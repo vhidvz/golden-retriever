@@ -231,7 +231,7 @@ mod tests {
             &mut driver,
             &registry,
             &Limits::default(),
-            vec![ChatMessage { role: "user".into(), content: "go".into(), tool_calls: Vec::new(), tool_call_id: None }],
+            vec![ChatMessage { role: "user".into(), content: "go".into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }],
             &on_event,
         )
         .await

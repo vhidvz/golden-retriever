@@ -1,0 +1,413 @@
+<script setup lang="ts">
+import { computed, onMounted, onUnmounted, ref } from "vue";
+import {
+  api,
+  errorCode,
+  type DesktopAction,
+  type SenseModelChoice,
+  type SenseSource,
+  type SensesView,
+} from "~/lib/api";
+import { fill, formatNumber, formatPercent } from "~/lib/i18n";
+import { useI18n } from "~/composables/useI18n";
+
+const { lang, t } = useI18n();
+
+const view = ref<SensesView | null>(null);
+const loadFailed = ref(false);
+const error = ref<string | null>(null);
+const busy = ref(false);
+const request = ref("");
+const looking = ref<"screen" | "camera" | null>(null);
+const look = ref<{ kind: "screen" | "camera"; summary: string } | null>(null);
+const lookError = ref<string | null>(null);
+let pollTimer: number | undefined;
+let lastEscape = 0;
+
+const sources: SenseSource[] = ["system", "desktop", "window_titles", "screen", "camera", "microphone", "accessibility", "context", "glances"];
+const notBuilt: SenseSource[] = ["accessibility", "context", "glances"];
+const activeStates = ["thinking", "awaiting_approval", "executing"] as const;
+
+const working = computed(() => !!view.value && (activeStates as readonly string[]).includes(view.value.state));
+const listening = computed(() => view.value?.state === "listening");
+const canRun = computed(
+  () => !!view.value && view.value.desktop_control && !view.value.privacy && !working.value && request.value.trim().length > 0,
+);
+const pending = computed(() => view.value?.pending ?? null);
+const visionKey = computed(() => (view.value ? `${view.value.vision_route}:${view.value.vision_model}` : ""));
+const audioKey = computed(() => (view.value ? `local:${view.value.audio_model}` : ""));
+
+const visionOptions = computed<SenseModelChoice[]>(() => {
+  const current = view.value;
+  if (!current) return [];
+  const list = [...current.vision_models];
+  const route = current.vision_route === "remote" ? "remote" : "local";
+  if (!list.some((choice) => choice.route === route && choice.model === current.vision_model)) {
+    list.unshift({ route, model: current.vision_model });
+  }
+  return list;
+});
+const audioOptions = computed<SenseModelChoice[]>(() => {
+  const current = view.value;
+  if (!current) return [];
+  const list = [...current.audio_models];
+  if (!list.some((choice) => choice.model === current.audio_model)) {
+    list.unshift({ route: "local", model: current.audio_model });
+  }
+  return list;
+});
+
+function errorText(code: string): string {
+  return t.value.senses.errors[code] ?? t.value.errors[code] ?? t.value.errors.internal ?? code;
+}
+
+function modelLabel(choice: SenseModelChoice): string {
+  const kind = t.value.senses.models[choice.route === "local" ? "local" : "cloud"];
+  return `${kind} · ${choice.model}`;
+}
+
+function stateLabel(): string {
+  return view.value ? (t.value.senses.states[view.value.state] ?? view.value.state) : "";
+}
+
+function actionKindLabel(kind: string): string {
+  return t.value.senses.actionKinds[kind] ?? kind;
+}
+
+/** A plan action in the person's words; the approval card must show what will happen. */
+function describeAction(action: DesktopAction): string {
+  const kind = action.action;
+  const text = (key: string) => (action[key] == null ? "" : String(action[key]));
+  const values: Record<string, string | number> = {};
+  for (const key of ["x", "y", "from_x", "from_y", "to_x", "to_y", "dx", "dy"]) {
+    values[key] = formatNumber(lang.value, Number(action[key] ?? 0));
+  }
+  if (kind === "hotkey") {
+    values.keys = Array.isArray(action.keys) ? (action.keys as unknown[]).map(String).join(" + ") : "";
+  }
+  if (kind === "key") values.key = text("key");
+  if (kind === "type") values.text = text("text");
+  if (kind === "wait") values.ms = formatNumber(lang.value, Number(action.ms ?? 0));
+  if (kind === "ask") values.question = text("question");
+  if (kind === "click") {
+    const button = text("button") || "left";
+    values.button = t.value.senses.buttons[button] ?? button;
+    if (Number(action.count ?? 1) === 2) {
+      return fill(t.value.senses.actions.double_click ?? "", values);
+    }
+  }
+  const template = t.value.senses.actions[kind] ?? t.value.senses.actions.unknown ?? "";
+  return fill(template, values);
+}
+
+function lookDisabled(kind: "screen" | "camera"): boolean {
+  const current = view.value;
+  if (!current || current.privacy || busy.value || looking.value !== null) return true;
+  if (kind === "screen") return !current.senses.screen || !current.capabilities.screen;
+  return !current.senses.camera || !current.capabilities.camera;
+}
+
+async function load(): Promise<void> {
+  try {
+    view.value = await api.sensesState();
+    loadFailed.value = false;
+  } catch {
+    if (!view.value) loadFailed.value = true;
+  }
+}
+
+function schedulePoll(): void {
+  pollTimer = window.setTimeout(async () => {
+    if (view.value && (working.value || listening.value || view.value.audio_active)) {
+      await load();
+    } else {
+      // Keep the hardware/model state fresh at a quiet cadence.
+      await load();
+    }
+    if (pollTimer !== undefined) schedulePoll();
+  }, 800);
+}
+
+async function apply(work: Promise<SensesView>): Promise<void> {
+  busy.value = true;
+  error.value = null;
+  try {
+    view.value = await work;
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function toggleSense(source: SenseSource): void {
+  if (!view.value) return;
+  void apply(api.sensesSet(source, !view.value.senses[source]));
+}
+
+function setVision(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  const separator = value.indexOf(":");
+  const route = value.slice(0, separator) === "remote" ? "remote" : "local";
+  const model = value.slice(separator + 1);
+  void apply(api.sensesSetModel("vision", { route, model }));
+}
+
+function setAudio(event: Event): void {
+  const value = (event.target as HTMLSelectElement).value;
+  void apply(api.sensesSetModel("audio", { route: "local", model: value }));
+}
+
+function setControl(event: Event): void {
+  void apply(api.sensesSetControl((event.target as HTMLInputElement).checked));
+}
+
+function setCameraVision(event: Event): void {
+  void apply(api.sensesSetCameraVision((event.target as HTMLInputElement).checked));
+}
+
+function toggleListen(): void {
+  if (!view.value) return;
+  void apply(api.desktopVoice(!view.value.desktop_listen));
+}
+
+async function lookAt(kind: "screen" | "camera"): Promise<void> {
+  looking.value = kind;
+  lookError.value = null;
+  try {
+    const result = kind === "screen" ? await api.sensesLookScreen() : await api.sensesLookCamera();
+    look.value = { kind, summary: result.summary };
+  } catch (e) {
+    lookError.value = errorText(errorCode(e));
+  } finally {
+    looking.value = null;
+  }
+}
+
+async function runCommand(): Promise<void> {
+  if (!canRun.value || !view.value) return;
+  const text = request.value.trim();
+  busy.value = true;
+  error.value = null;
+  try {
+    view.value = await api.desktopCommand(text);
+    request.value = "";
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function approve(): void {
+  void apply(api.desktopApprove());
+}
+
+function cancel(): void {
+  void apply(api.desktopCancel());
+}
+
+function stop(): void {
+  void apply(api.desktopStop());
+}
+
+async function privacyOff(): Promise<void> {
+  try {
+    await api.lifeAction("privacy_off");
+  } catch {
+    // The panel still shows privacy on; a later refresh sees the shell's state.
+  }
+  await load();
+}
+
+function onKey(event: KeyboardEvent): void {
+  if (event.key !== "Escape" || !view.value) return;
+  const now = Date.now();
+  if (now - lastEscape < 700 && (working.value || listening.value)) {
+    lastEscape = 0;
+    stop();
+    return;
+  }
+  lastEscape = now;
+}
+
+onMounted(() => {
+  void load();
+  schedulePoll();
+  window.addEventListener("keydown", onKey);
+});
+
+onUnmounted(() => {
+  if (pollTimer !== undefined) {
+    window.clearTimeout(pollTimer);
+    pollTimer = undefined;
+  }
+  window.removeEventListener("keydown", onKey);
+});
+</script>
+
+<template>
+  <header class="page-head">
+    <h1>{{ t.senses.title }}</h1>
+    <p class="muted">{{ t.senses.intro }}</p>
+  </header>
+
+  <p v-if="!view && loadFailed" role="alert" class="warn">{{ t.senses.loadFailed }}</p>
+  <p v-else-if="!view" class="muted">{{ t.common.loading }}</p>
+
+  <template v-else>
+    <section v-if="view.privacy" class="card">
+      <p role="alert" class="warn">{{ t.senses.privacy }}</p>
+      <button :disabled="busy" @click="privacyOff">{{ t.senses.privacyOff }}</button>
+    </section>
+
+    <p v-if="error" role="alert" class="warn">{{ error }}</p>
+
+    <section class="card">
+      <h2>{{ t.senses.title }}</h2>
+      <div class="actions">
+        <button :disabled="busy" @click="load()">{{ t.senses.refresh }}</button>
+      </div>
+      <ul class="known">
+        <li v-for="source in sources" :key="source">
+          <div class="grow">
+            <strong>{{ t.senses.senses[source] }}</strong>
+            <p class="muted small">{{ t.senses.senseHints[source] }}</p>
+            <p v-if="notBuilt.includes(source)" class="muted small">{{ t.senses.notBuilt }}</p>
+          </div>
+          <label class="inline">
+            <input
+              type="checkbox"
+              :checked="view.senses[source]"
+              :disabled="busy || view.privacy"
+              :aria-label="t.senses.senses[source]"
+              @change="toggleSense(source)"
+            />
+          </label>
+        </li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.availability.title }}</h2>
+      <dl class="facts">
+        <dt>{{ t.senses.availability.screen }}</dt>
+        <dd>{{ view.capabilities.screen ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
+        <dt>{{ t.senses.availability.camera }}</dt>
+        <dd>{{ view.capabilities.camera ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
+        <dt>{{ t.senses.availability.microphone }}</dt>
+        <dd>{{ view.capabilities.microphone ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
+      </dl>
+      <p v-if="view.audio_active" class="small muted">
+        {{ t.senses.control.audioLevel }}: {{ formatPercent(lang, view.audio_level) }}
+      </p>
+      <p v-if="view.audio_error" role="alert" class="warn">{{ errorText(view.audio_error) }}</p>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.models.title }}</h2>
+      <p v-if="visionOptions.length === 0 && audioOptions.length === 0" class="muted">{{ t.senses.models.none }}</p>
+      <label class="arg-field">
+        <span>{{ t.senses.models.vision }}</span>
+        <select :value="visionKey" :disabled="busy" :aria-label="t.senses.models.vision" @change="setVision">
+          <option v-for="choice in visionOptions" :key="`${choice.route}:${choice.model}`" :value="`${choice.route}:${choice.model}`">
+            {{ modelLabel(choice) }}
+          </option>
+        </select>
+      </label>
+      <label class="arg-field">
+        <span>{{ t.senses.models.audio }}</span>
+        <select :value="audioKey" :disabled="busy" :aria-label="t.senses.models.audio" @change="setAudio">
+          <option v-for="choice in audioOptions" :key="`${choice.route}:${choice.model}`" :value="`${choice.route}:${choice.model}`">
+            {{ modelLabel(choice) }}
+          </option>
+        </select>
+      </label>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.looks.title }}</h2>
+      <p v-if="looking" class="muted">{{ t.senses.looks.looking }}</p>
+      <div class="actions">
+        <button :disabled="lookDisabled('screen')" @click="lookAt('screen')">{{ t.senses.looks.screen }}</button>
+        <button :disabled="lookDisabled('camera')" @click="lookAt('camera')">{{ t.senses.looks.camera }}</button>
+      </div>
+      <p v-if="!view.senses.screen" class="small muted">{{ t.senses.looks.screenOff }}</p>
+      <p v-if="!view.senses.camera" class="small muted">{{ t.senses.looks.cameraOff }}</p>
+      <p v-if="lookError" role="alert" class="warn">{{ lookError }}</p>
+      <div v-if="look" class="detail" dir="auto">
+        <p class="small muted">{{ look.kind === "screen" ? t.senses.looks.screenSummary : t.senses.looks.cameraSummary }}</p>
+        <p>{{ look.summary }}</p>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.control.title }}</h2>
+      <p class="muted">{{ t.senses.control.description }}</p>
+      <label class="inline">
+        <input type="checkbox" :checked="view.desktop_control" :disabled="busy || view.privacy" @change="setControl" />
+        <span>{{ t.senses.control.enable }}</span>
+      </label>
+      <label class="inline">
+        <input type="checkbox" :checked="view.camera_vision" :disabled="busy || view.privacy || !view.senses.camera" @change="setCameraVision" />
+        <span>{{ t.senses.control.cameraVision }}</span>
+      </label>
+      <div class="actions">
+        <button :disabled="busy || view.privacy || !view.desktop_control || !view.senses.microphone" @click="toggleListen">
+          {{ view.desktop_listen ? t.senses.control.stopVoice : t.senses.control.startVoice }}
+        </button>
+        <button v-if="working || listening" class="link" :disabled="busy" @click="stop">{{ t.senses.control.stop }}</button>
+      </div>
+      <p class="small muted" aria-live="polite">
+        {{ stateLabel() }}
+        <span v-if="view.last_rounds > 0"> · {{ fill(t.senses.control.rounds, { n: formatNumber(lang, view.last_rounds) }) }}</span>
+      </p>
+      <p v-if="view.last_error" role="alert" class="warn">{{ errorText(view.last_error) }}</p>
+
+      <form @submit.prevent="runCommand">
+        <label class="arg-field">
+          <span>{{ t.senses.control.requestLabel }}</span>
+          <input
+            v-model="request"
+            dir="auto"
+            :placeholder="t.senses.control.requestPlaceholder"
+            :disabled="busy || working || view.privacy || !view.desktop_control"
+          />
+        </label>
+        <button type="submit" :disabled="busy || !canRun">{{ t.senses.control.run }}</button>
+      </form>
+      <p v-if="working && !pending" class="muted">{{ t.senses.control.noPlan }}</p>
+
+      <div v-if="pending" class="confirm">
+        <h3>{{ t.senses.control.planTitle }}</h3>
+        <p>{{ t.senses.control.waiting }}</p>
+        <p class="small muted">
+          {{ fill(t.senses.control.round, { n: formatNumber(lang, pending.round) }) }} ·
+          {{ t.senses.control.requestLabel }}: <span dir="auto">{{ pending.request }}</span>
+        </p>
+        <p v-if="pending.say" dir="auto">{{ t.senses.control.sayLabel }}: {{ pending.say }}</p>
+        <p v-if="pending.risky" role="alert" class="warn">{{ t.senses.control.risky }}</p>
+        <ul class="known">
+          <li v-for="(action, index) in pending.actions" :key="index">
+            <span class="grow" dir="auto">{{ describeAction(action) }}</span>
+          </li>
+        </ul>
+        <div class="actions">
+          <button :disabled="busy" @click="approve">{{ t.senses.control.approve }}</button>
+          <button class="link" :disabled="busy" @click="cancel">{{ t.senses.control.cancel }}</button>
+        </div>
+      </div>
+
+      <div v-if="view.last_heard || view.last_say || view.last_actions.length > 0" class="detail">
+        <p v-if="view.last_heard" dir="auto"><strong>{{ t.senses.control.lastHeard }}:</strong> {{ view.last_heard }}</p>
+        <p v-if="view.last_say" dir="auto"><strong>{{ t.senses.control.lastSay }}:</strong> {{ view.last_say }}</p>
+        <div v-if="view.last_actions.length > 0">
+          <strong>{{ t.senses.control.lastActions }}:</strong>
+          <ul>
+            <li v-for="(kind, index) in view.last_actions" :key="index">{{ actionKindLabel(kind) }}</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+  </template>
+</template>

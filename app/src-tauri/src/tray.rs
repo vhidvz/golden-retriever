@@ -16,14 +16,28 @@ struct Words {
     show: &'static str,
     quiet_on: &'static str,
     quiet_off: &'static str,
+    stop: &'static str,
     quit: &'static str,
 }
 
-const EN: Words =
-    Words { open: "Open the panel", hide: "Hide him", show: "Show him", quiet_on: "Quiet, please", quiet_off: "Sounds back on", quit: "Quit" };
+const EN: Words = Words {
+    open: "Open the panel",
+    hide: "Hide him",
+    show: "Show him",
+    quiet_on: "Quiet, please",
+    quiet_off: "Sounds back on",
+    stop: "Stop desktop control",
+    quit: "Quit",
+};
 
 const FA: Words = Words {
-    open: "باز کردن پنل", hide: "پنهانش کن", show: "نشانش بده", quiet_on: "ساکت باش", quiet_off: "صداها روشن", quit: "خروج"
+    open: "باز کردن پنل",
+    hide: "پنهانش کن",
+    show: "نشانش بده",
+    quiet_on: "ساکت باش",
+    quiet_off: "صداها روشن",
+    stop: "توقف کنترل دسکتاپ",
+    quit: "خروج",
 };
 
 fn words(language: Option<&str>) -> &'static Words {
@@ -39,19 +53,20 @@ fn menu(app: &AppHandle, state: &AppState) -> tauri::Result<Menu<tauri::Wry>> {
     } else {
         MenuItem::with_id(app, "quiet_on", w.quiet_on, true, None::<&str>)?
     };
+    let stop = MenuItem::with_id(app, "stop", w.stop, true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", w.quit, true, None::<&str>)?;
     // With the desktop dog off (D-039), hiding or showing him would change nothing on
     // screen, so the item is left out rather than offered as a dead click.
     if !status.show_desktop_dog {
-        return Menu::with_items(app, &[&open, &quiet, &separator, &quit]);
+        return Menu::with_items(app, &[&open, &quiet, &stop, &separator, &quit]);
     }
     let visible = if status.state.hidden {
         MenuItem::with_id(app, "show", w.show, true, None::<&str>)?
     } else {
         MenuItem::with_id(app, "hide", w.hide, true, None::<&str>)?
     };
-    Menu::with_items(app, &[&open, &visible, &quiet, &separator, &quit])
+    Menu::with_items(app, &[&open, &visible, &quiet, &stop, &separator, &quit])
 }
 
 pub fn create(app: &AppHandle) -> tauri::Result<()> {
@@ -75,6 +90,13 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                 "show" => Command::Show,
                 "quiet_on" => Command::Quiet(true),
                 "quiet_off" => Command::Quiet(false),
+                "stop" => {
+                    state.senses.stop();
+                    let _ = state.life.update_settings(|settings| settings.desktop_listen = false);
+                    state.senses.set_listening(false);
+                    refresh(app);
+                    return;
+                }
                 _ => return,
             };
             state.life.apply(app, command);

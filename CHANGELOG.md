@@ -36,6 +36,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A server can be added from the page, saved off until you connect it, and removed with a second press. @vhidvz
 - A server's own error output goes to the log with its name, so a failure can be read afterward. @vhidvz
 - The server file is limited to 20 servers and 200 tools each; a bigger list is refused, never cut. @vhidvz
+- A Senses page: screen and camera looks, microphone level, model choices and privacy controls. @vhidvz
+- Desktop control: a vision-guided agent plans from the screen and acts as mouse and keyboard. @vhidvz
+- Desktop safety: sensitive windows blocked, risky plans re-confirmed, Stop and privacy cancel. @vhidvz
+- Voice: local VAD and transcription through the selected audio model; nothing is stored. @vhidvz
+- Camera frames join a desktop task only when camera vision is enabled. @vhidvz
+- A tray Stop item and Escape twice on the Senses page cancel a running desktop task. @vhidvz
 
 ### Changed
 
@@ -48,6 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A failed delayed payment is recognised, and pressing Buy again resumes the open checkout. @vhidvz
 - Dog sounds rise slightly in pitch with intensity; puppy recordings stay as recorded. @vhidvz
 - The desktop dog is off by default; the panel and his life keep working, and the setting brings him back. @vhidvz
+- Model messages can carry inline images; local transcription posts WAV to the local runtime. @vhidvz
 
 ### Removed
 
@@ -70,5 +77,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An export never carries the permissions, an approved command or a notice card. @vhidvz
 - Setting a skill to Deny stops an open confirmation and a waiting card at once. @vhidvz
 - A helper edited after its preview is refused; the approval is bound to the exact argv shown. @vhidvz
+- Senses and the desktop agent journal only action kinds, counts and outcomes, never text or frames. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main

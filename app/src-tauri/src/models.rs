@@ -58,6 +58,10 @@ pub struct RemoteModel {
     pub completion_per_million: Option<f64>,
     /// What the model's list entry says it accepts. Only `tools` is read here (D-018).
     pub supported_parameters: Vec<String>,
+    /// Input modalities from the model list entry (for example `text`, `image`); used by the
+    /// Senses page to offer vision-capable models (D-042).
+    #[serde(default)]
+    pub input_modalities: Vec<String>,
 }
 
 #[derive(Serialize)]
@@ -112,6 +116,7 @@ impl RemoteModel {
             access: r.access,
             context_length: r.context_length,
             supported_parameters: r.supported_parameters,
+            input_modalities: r.architecture.input_modalities,
         })
     }
 
@@ -121,13 +126,55 @@ impl RemoteModel {
     }
 
     /// `None` for an access class this version does not know: listed, never used.
-    fn route(&self) -> Option<Route> {
+    pub(crate) fn route(&self) -> Option<Route> {
         match self.access {
             AccessClass::TimePass => Some(Route::TimePass),
             AccessClass::Metered => Some(Route::Metered),
             AccessClass::Unknown => None,
         }
     }
+}
+
+/// The cached local model list, for the Senses page's model picker.
+pub(crate) fn cached_local_models(state: &AppState) -> Vec<LocalModel> {
+    state.ai.cache().local_models.clone()
+}
+
+/// The cached remote model list, for the Senses page's model picker.
+pub(crate) fn cached_remote_models(state: &AppState) -> Vec<RemoteModel> {
+    state.ai.cache().remote_models.clone()
+}
+
+/// Refreshes the model lists once if they have not been read this run.
+pub(crate) async fn ensure_refreshed(state: &AppState) {
+    if !state.ai.cache().refreshed {
+        refresh(state).await;
+    }
+}
+
+/// Whether a route is usable right now (the same availability rule every model call uses).
+pub(crate) fn route_ready(state: &AppState, route: Route) -> bool {
+    let connections = state.connections();
+    let gateway = state.ai.gateway_state(&connections.models);
+    let entitlements = state.account.entitlements();
+    let cache = state.ai.cache();
+    let local = if cache.local_running == Some(true) { LocalState::Running } else { LocalState::NotRunning };
+    let inputs = AccessInputs { local, gateway, sign_in: state.sign_in_state(), entitlements: &entitlements, monotonic_now: state.mono() };
+    matches!(availability(route, &inputs), Availability::Ready)
+}
+
+/// Seeds the local model cache for a test that drives the senses or the desktop agent without
+/// a real runtime.
+#[cfg(test)]
+pub(crate) fn seed_local_models_for_test(state: &AppState, names: &[&str]) {
+    let models = names
+        .iter()
+        .map(|name| LocalModel { name: (*name).to_string(), size_bytes: None, family: None, parameter_size: None, quantization: None, remote: false })
+        .collect();
+    let mut cache = state.ai.cache();
+    cache.refreshed = true;
+    cache.local_running = Some(true);
+    cache.local_models = models;
 }
 
 impl Ai {
@@ -327,7 +374,7 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
         return Err(CmdError::new("invalid_request"));
     }
-    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None }];
+    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }];
     let (plan, tools) = plan_for(&state, &route, &model)?;
 
     let id = uuid::Uuid::new_v4().to_string();
@@ -494,6 +541,7 @@ mod tests {
             prompt_per_million: None,
             completion_per_million: None,
             supported_parameters: parameters,
+            input_modalities: Vec::new(),
         };
         assert_eq!(m(AccessClass::TimePass, Vec::new()).route(), Some(Route::TimePass));
         assert_eq!(m(AccessClass::Metered, Vec::new()).route(), Some(Route::Metered));
@@ -511,6 +559,7 @@ mod tests {
             prompt_per_million: None,
             completion_per_million: None,
             supported_parameters: parameters,
+            input_modalities: Vec::new(),
         };
         assert!(m(vec!["tools".into(), "temperature".into()]).supports_tools());
         assert!(!m(vec!["temperature".into()]).supports_tools());

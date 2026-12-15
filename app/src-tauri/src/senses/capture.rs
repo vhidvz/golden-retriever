@@ -1,0 +1,162 @@
+//! Screen, window and camera capture, all local and in-memory.
+//!
+//! Screen and window information come from xcap (DXGI/GDI on Windows, X11/Wayland on Linux);
+//! camera frames come from nokhwa (Media Foundation on Windows, V4L2 on Linux). Frames are
+//! scaled and JPEG-encoded in memory for the vision model and dropped with their buffer; no
+//! capture is ever written to disk.
+
+use base64::Engine;
+use image::{DynamicImage, RgbaImage};
+
+/// A screen capture prepared for the vision model. `screen_*` are the real screen pixels the
+/// model's image coordinates are mapped back to; `image_*` are the scaled JPEG dimensions.
+#[derive(Clone, Debug)]
+pub struct ScreenFrame {
+    pub jpeg_base64: String,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub screen_width: u32,
+    pub screen_height: u32,
+}
+
+/// One camera frame prepared for the vision model.
+#[derive(Clone, Debug)]
+pub struct CameraFrame {
+    pub jpeg_base64: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// The focused window, as the safety classifier sees it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Foreground {
+    pub app: String,
+    pub title: String,
+}
+
+/// The scaled dimensions of an image within the given box, never upscaling.
+fn fitted(width: u32, height: u32, max_width: u32, max_height: u32) -> (u32, u32) {
+    if width == 0 || height == 0 {
+        return (0, 0);
+    }
+    let scale = (f64::from(max_width) / f64::from(width)).min(f64::from(max_height) / f64::from(height)).min(1.0);
+    (((f64::from(width) * scale).round() as u32).max(1), ((f64::from(height) * scale).round() as u32).max(1))
+}
+
+fn encode_rgba(image: RgbaImage, max_width: u32, max_height: u32) -> Result<(String, u32, u32), String> {
+    let (width, height) = (image.width(), image.height());
+    if width == 0 || height == 0 {
+        return Err("the capture is empty".into());
+    }
+    let (new_width, new_height) = fitted(width, height, max_width, max_height);
+    let resized = if (new_width, new_height) == (width, height) {
+        image
+    } else {
+        image::imageops::resize(&image, new_width, new_height, image::imageops::FilterType::Triangle)
+    };
+    let rgb = DynamicImage::ImageRgba8(resized).to_rgb8();
+    let mut bytes = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut bytes, 72);
+    encoder.encode_image(&DynamicImage::ImageRgb8(rgb)).map_err(|e| format!("could not encode the frame: {e}"))?;
+    Ok((base64::engine::general_purpose::STANDARD.encode(&bytes), new_width, new_height))
+}
+
+/// Captures the primary monitor (or the first monitor xcap lists) and prepares a scaled JPEG.
+pub fn capture_screen() -> Result<ScreenFrame, String> {
+    let monitors = xcap::Monitor::all().map_err(|e| format!("screen capture unavailable: {e}"))?;
+    let monitor = monitors
+        .iter()
+        .find(|monitor| monitor.is_primary().unwrap_or(false))
+        .or_else(|| monitors.first())
+        .ok_or_else(|| "no display was found".to_string())?;
+    let screen_width = monitor.width().map_err(|e| format!("screen size unavailable: {e}"))?;
+    let screen_height = monitor.height().map_err(|e| format!("screen size unavailable: {e}"))?;
+    let image = monitor.capture_image().map_err(|e| format!("screen capture failed: {e}"))?;
+    let (jpeg_base64, image_width, image_height) = encode_rgba(image, 1280, 720)?;
+    Ok(ScreenFrame {
+        jpeg_base64,
+        image_width,
+        image_height,
+        screen_width: screen_width.max(image_width),
+        screen_height: screen_height.max(image_height),
+    })
+}
+
+/// Whether a screen can be captured right now. Cheap enough for a state read; it lists displays
+/// without grabbing a frame.
+pub fn screen_available() -> bool {
+    xcap::Monitor::all().map(|monitors| !monitors.is_empty()).unwrap_or(false)
+}
+
+/// Captures one frame from the first camera and prepares a scaled JPEG for the vision model.
+/// The camera is opened for this look and dropped (stopped) before returning.
+pub fn capture_camera() -> Result<CameraFrame, String> {
+    use nokhwa::Camera;
+    use nokhwa::pixel_format::RgbFormat;
+    use nokhwa::utils::{ApiBackend, CameraIndex, RequestedFormat, RequestedFormatType};
+    let devices = nokhwa::query(ApiBackend::Auto).map_err(|e| format!("camera unavailable: {e}"))?;
+    if devices.is_empty() {
+        return Err("no camera was found".into());
+    }
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    let mut camera = Camera::new(CameraIndex::Index(0), requested).map_err(|e| format!("camera unavailable: {e}"))?;
+    camera.open_stream().map_err(|e| format!("camera could not start: {e}"))?;
+    // A short settle gives UVC cameras a frame after opening; the stream is closed right after.
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let frame = camera.frame().map_err(|e| format!("camera capture failed: {e}"))?;
+    let rgb = frame.decode_image::<RgbFormat>().map_err(|e| format!("camera frame could not be decoded: {e}"))?;
+    let rgba =
+        DynamicImage::ImageRgb8(image::RgbImage::from_raw(rgb.width(), rgb.height(), rgb.into_raw()).ok_or_else(|| "bad camera frame".to_string())?)
+            .to_rgba8();
+    let (jpeg_base64, width, height) = encode_rgba(rgba, 640, 480)?;
+    Ok(CameraFrame { jpeg_base64, width, height })
+}
+
+/// Whether a camera is present. Enumerates devices without opening one.
+pub fn camera_available() -> bool {
+    use nokhwa::utils::ApiBackend;
+    nokhwa::query(ApiBackend::Auto).map(|devices| !devices.is_empty()).unwrap_or(false)
+}
+
+/// The focused window's application and title, or `None` when it cannot be determined.
+pub fn foreground() -> Option<Foreground> {
+    let windows = xcap::Window::all().ok()?;
+    for window in windows {
+        if !window.is_focused().unwrap_or(false) {
+            continue;
+        }
+        if window.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let app = window.app_name().unwrap_or_default();
+        let title = window.title().unwrap_or_default();
+        if app.trim().is_empty() && title.trim().is_empty() {
+            continue;
+        }
+        return Some(Foreground { app: app.trim().to_string(), title: title.trim().to_string() });
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_dimensions_preserve_aspect_and_never_upscale() {
+        assert_eq!(fitted(3840, 2160, 1280, 720), (1280, 720));
+        assert_eq!(fitted(800, 600, 1280, 720), (800, 600));
+        assert_eq!(fitted(1000, 1000, 1280, 720), (720, 720));
+        assert_eq!(fitted(0, 10, 100, 100), (0, 0));
+    }
+
+    #[test]
+    fn a_frame_encodes_to_a_jpeg_base64_string_with_its_dimensions() {
+        let image = RgbaImage::from_pixel(100, 50, image::Rgba([10, 20, 30, 255]));
+        let (encoded, width, height) = encode_rgba(image, 1280, 720).unwrap();
+        assert_eq!((width, height), (100, 50));
+        assert!(encoded.starts_with("/9j/"), "JPEG base64 magic: {encoded}");
+        let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
+        assert_eq!(&bytes[..2], &[0xff, 0xd8], "JPEG SOI");
+    }
+}

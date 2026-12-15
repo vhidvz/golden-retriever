@@ -60,6 +60,24 @@ pub struct Settings {
     /// Draw him on the desktop: create and show the overlay window at launch (D-039). Off
     /// unless the person turns it back on; the panel and his life in it are unaffected.
     pub show_desktop_dog: bool,
+    /// The person's permission for synthetic mouse/keyboard input and the desktop agent
+    /// (D-042). Off until they turn it on; privacy mode overrides it.
+    #[serde(default)]
+    pub desktop_control: bool,
+    /// A voice session: microphone utterances go straight to the desktop agent.
+    #[serde(default)]
+    pub desktop_listen: bool,
+    /// Camera frames may be sent to the vision model while the camera sense is on.
+    #[serde(default)]
+    pub camera_vision: bool,
+    /// Which route serves the vision model: "local" (the free runtime) or "remote" (the
+    /// configured model gateway).
+    #[serde(default = "default_vision_route")]
+    pub vision_route: String,
+}
+
+fn default_vision_route() -> String {
+    "local".into()
 }
 
 impl Default for Settings {
@@ -79,6 +97,10 @@ impl Default for Settings {
             night_shift_hours: 0.0,
             pictures: "away".into(),
             show_desktop_dog: false,
+            desktop_control: false,
+            desktop_listen: false,
+            camera_vision: false,
+            vision_route: default_vision_route(),
         }
     }
 }
@@ -239,5 +261,24 @@ mod tests {
         assert_eq!(old.adult_days, 300.0, "the rest of the record is kept");
         let on: Settings = serde_json::from_value(serde_json::json!({ "show_desktop_dog": true })).unwrap();
         assert!(on.show_desktop_dog, "the setting is parsed, not only defaulted");
+    }
+
+    // D-042: desktop control, listening and camera vision are off by default; an older
+    // settings record reads them as off and the vision route as local.
+    #[test]
+    fn desktop_settings_default_off_and_older_records_migrate_to_off() {
+        let d = Settings::default();
+        assert!(!d.desktop_control && !d.desktop_listen && !d.camera_vision);
+        assert_eq!(d.vision_route, "local");
+        let old: Settings = serde_json::from_value(serde_json::json!({ "adult_days": 300.0 })).unwrap();
+        assert!(!old.desktop_control && !old.desktop_listen && !old.camera_vision);
+        assert_eq!(old.vision_route, "local");
+        assert_eq!(old.adult_days, 300.0);
+        let on: Settings = serde_json::from_value(serde_json::json!({
+            "desktop_control": true, "desktop_listen": true, "camera_vision": true, "vision_route": "remote"
+        }))
+        .unwrap();
+        assert!(on.desktop_control && on.desktop_listen && on.camera_vision);
+        assert_eq!(on.vision_route, "remote");
     }
 }

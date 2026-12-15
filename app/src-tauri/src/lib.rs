@@ -21,6 +21,7 @@ mod paths;
 mod ports;
 mod purchase;
 mod reconcile;
+mod senses;
 mod settings;
 pub mod skills;
 mod talk;
@@ -62,6 +63,8 @@ pub struct AppState {
     /// The skills host: the one-at-a-time run, the pending approval, the last result and the
     /// way back. The page only sends names and arguments.
     pub skills: skills::Skills,
+    /// Desktop senses, voice capture and the vision-guided desktop agent (D-042).
+    pub senses: Arc<senses::SensesHost>,
     clock: Arc<dyn Clock>,
 }
 
@@ -92,6 +95,7 @@ impl AppState {
     ) -> anyhow::Result<AppState> {
         let developer = session.is_some();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
+        let senses = senses::SensesHost::new(Arc::clone(&life), Arc::new(senses::RealPlatform));
         let skills = skills::Skills::new(paths.data_dir.clone());
         let mcp = mcp::McpHost::new();
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
@@ -115,6 +119,7 @@ impl AppState {
             mcp,
             usage,
             skills,
+            senses,
             clock,
         })
     }
@@ -290,6 +295,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // settled ones past their keep.
     state.startup_maintenance(state.now_unix());
     state.life.spawn(handle.clone());
+    tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state)));
+    tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state)));
     // Connect the enabled MCP servers in the background; a server that is down never delays
     // the panel, his life or a local answer.
     let mcp_state = Arc::clone(&state);
@@ -404,6 +411,20 @@ pub fn run() {
             notices::notices_list,
             notices::notices_action,
             notices::notices_seen,
+            senses::commands::senses_state,
+            senses::commands::senses_refresh,
+            senses::commands::senses_set,
+            senses::commands::senses_set_model,
+            senses::commands::senses_set_control,
+            senses::commands::senses_set_listen,
+            senses::commands::senses_set_camera_vision,
+            senses::commands::senses_look_screen,
+            senses::commands::senses_look_camera,
+            senses::commands::desktop_command,
+            senses::commands::desktop_approve,
+            senses::commands::desktop_cancel,
+            senses::commands::desktop_stop,
+            senses::commands::desktop_voice,
             account::account_overview,
             account::account_refresh,
             account::account_activity,
@@ -421,6 +442,7 @@ pub fn run() {
         RunEvent::ExitRequested { code: None, api, .. } => api.prevent_exit(),
         RunEvent::Exit => {
             if let Some(state) = app.try_state::<Arc<AppState>>() {
+                state.senses.shutdown();
                 state.life.shut_down();
             }
         }

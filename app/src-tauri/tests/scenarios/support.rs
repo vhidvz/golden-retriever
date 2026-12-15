@@ -1079,7 +1079,13 @@ pub fn turn(request_id: &str, route: Route, model: &str, prompt: &str, tools: bo
         request_id: request_id.to_owned(),
         route,
         model: model.to_owned(),
-        messages: vec![ChatMessage { role: "user".to_owned(), content: prompt.to_owned(), tool_calls: Vec::new(), tool_call_id: None }],
+        messages: vec![ChatMessage {
+            role: "user".to_owned(),
+            content: prompt.to_owned(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+            images: Vec::new(),
+        }],
         tools,
     }
 }

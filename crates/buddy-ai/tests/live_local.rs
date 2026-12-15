@@ -30,6 +30,8 @@ async fn a_real_local_runtime_lists_and_answers() {
         content: "Answer with one word: what sound does a dog make?".into(),
         tool_calls: Vec::new(),
         tool_call_id: None,
+
+        images: Vec::new(),
     }];
     runtime
         .chat_stream(&chosen, &messages, |event| match event {

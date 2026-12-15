@@ -347,6 +347,21 @@ impl LocalRuntime {
         let details: ModelDetails = checked(resp).await?.json().await.map_err(|e| LocalError::Protocol(e.to_string()))?;
         Ok(details.capabilities.unwrap_or_default())
     }
+
+    /// `POST /v1/audio/transcriptions`: transcribes a WAV recording with a local audio model.
+    /// The audio stays on this machine; only the transcript comes back. A 404 means the model
+    /// is not installed, as with chat.
+    pub async fn transcribe(&self, model: &str, wav: Vec<u8>) -> Result<String, LocalError> {
+        let part =
+            reqwest::multipart::Part::bytes(wav).file_name("audio.wav").mime_str("audio/wav").map_err(|e| LocalError::Protocol(e.to_string()))?;
+        let form = reqwest::multipart::Form::new().text("model", model.to_owned()).part("file", part).text("response_format", "text");
+        let resp = self.http.post(self.url("v1/audio/transcriptions")).multipart(form).timeout(self.idle_timeout).send().await.map_err(transport)?;
+        if resp.status().as_u16() == 404 {
+            return Err(LocalError::ModelMissing(model.to_owned()));
+        }
+        let text = checked(resp).await?.text().await.map_err(transport)?;
+        Ok(text.trim().to_owned())
+    }
 }
 
 /// Converts the shared conversation shape into the local runtime's shape. An assistant message
@@ -382,7 +397,11 @@ pub fn to_local_messages(messages: &[ChatMessage]) -> Vec<Value> {
             let tool_name = message.tool_call_id.as_deref().and_then(|id| names.get(id).copied()).unwrap_or_default();
             local.push(json!({ "role": "tool", "tool_name": tool_name, "content": message.content }));
         } else {
-            local.push(json!({ "role": message.role, "content": message.content }));
+            let mut value = json!({ "role": message.role, "content": message.content });
+            if !message.images.is_empty() {
+                value["images"] = Value::Array(message.images.iter().cloned().map(Value::String).collect());
+            }
+            local.push(value);
         }
     }
     local

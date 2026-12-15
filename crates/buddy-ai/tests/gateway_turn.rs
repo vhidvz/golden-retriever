@@ -21,7 +21,7 @@ impl ToolHandler for StateTool {
 }
 
 fn user(text: &str) -> ChatMessage {
-    ChatMessage { role: "user".into(), content: text.into(), tool_calls: Vec::new(), tool_call_id: None }
+    ChatMessage { role: "user".into(), content: text.into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }
 }
 
 /// The round outcome carries what the app's usage record needs: the effective generation id

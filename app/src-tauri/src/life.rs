@@ -369,6 +369,16 @@ impl Life {
         self.lock().sim.settings.clone()
     }
 
+    /// Changes one or more settings and saves them at once, so the panel's next read and the
+    /// shell's sense supervisor agree with what the simulation holds. The change is applied
+    /// under the life lock; a save failure is returned for the caller to report.
+    pub fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
+        let mut inner = self.lock();
+        change(&mut inner.sim.settings);
+        inner.store.save("settings", &inner.sim.settings, now() as i64)?;
+        Ok(inner.sim.settings.clone())
+    }
+
     /// Applies a command from the panel or tray, journals what it produced, and returns the
     /// new status.
     pub fn apply(&self, app: &AppHandle, command: Command) -> LifeStatus {

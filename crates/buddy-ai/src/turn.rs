@@ -167,7 +167,13 @@ pub async fn run_turn(
 
         // The assistant message keeps its text and its calls; one tool message per call ties
         // the result back by id, in the order the driver returned the calls.
-        messages.push(ChatMessage { role: "assistant".into(), content: outcome.text, tool_calls: outcome.tool_calls.clone(), tool_call_id: None });
+        messages.push(ChatMessage {
+            role: "assistant".into(),
+            content: outcome.text,
+            tool_calls: outcome.tool_calls.clone(),
+            tool_call_id: None,
+            images: Vec::new(),
+        });
         for call in &outcome.tool_calls {
             let content = if executed >= limits.max_calls {
                 // Not executed, but answered: the conversation must stay valid.
@@ -177,7 +183,13 @@ pub async fn run_turn(
                 executed += u32::from(ran);
                 content
             };
-            messages.push(ChatMessage { role: "tool".into(), content, tool_calls: Vec::new(), tool_call_id: Some(call.id.clone()) });
+            messages.push(ChatMessage {
+                role: "tool".into(),
+                content,
+                tool_calls: Vec::new(),
+                tool_call_id: Some(call.id.clone()),
+                images: Vec::new(),
+            });
         }
         round += 1;
     }
@@ -358,7 +370,7 @@ mod tests {
     }
 
     fn user(text: &str) -> Vec<ChatMessage> {
-        vec![ChatMessage { role: "user".into(), content: text.into(), tool_calls: Vec::new(), tool_call_id: None }]
+        vec![ChatMessage { role: "user".into(), content: text.into(), tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }]
     }
 
     fn call(id: &str, name: &str, arguments: &str) -> ToolCall {

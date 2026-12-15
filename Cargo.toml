@@ -34,7 +34,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "i
 # native-tls: SChannel and the OS trust store on Windows, OpenSSL on Linux (already a Tauri
 # prerequisite). It avoids the C/NASM toolchain the default rustls+aws-lc-rs provider needs
 # on Windows.
-reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "charset", "system-proxy", "json", "stream"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["native-tls", "http2", "charset", "system-proxy", "json", "stream", "multipart"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # The OS credential store for the refresh token (D-015). The v1 default features select the
 # Windows Credential Manager, the macOS Keychain and the Linux Secret Service.
@@ -46,6 +46,13 @@ rmcp = { version = "3.14.0", default-features = false, features = ["client", "tr
 # official crates.io/docs.rs pages; the simulator and the identity client share them.
 axum = "0.8.9"
 base64 = "0.23.1"
+# Desktop senses and control (D-042): cross-platform screen capture, camera, audio capture and
+# synthetic input. All are client-side libraries; no service is involved.
+image = { version = "0.25.10", default-features = false, features = ["jpeg", "png"] }
+xcap = { version = "0.10.1", default-features = false, features = ["image"] }
+enigo = "0.6.1"
+cpal = "0.18.2"
+nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
 hmac = "0.13.0"
 sha2 = "0.11.3"
 
