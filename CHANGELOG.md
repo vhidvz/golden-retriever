@@ -27,6 +27,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Owner-written helpers run as separate arguments, dry-run first, and every run asks. @vhidvz
 - A Notices page with need, offer and proposal cards, an unread count and quiet mode. @vhidvz
 - A spoken request in Talk runs a look, asks before a change, or waits as a card on Notices. @vhidvz
+- The MCP client crate connects to a local server over stdio and lists and calls its tools. @vhidvz
+- `mcp.json` is validated: unknown transports, documentation hosts, plain HTTP and URL credentials are refused. @vhidvz
+- Settings tell the other applications' server file as set up or invalid, never connected. @vhidvz
 
 ### Changed
 
