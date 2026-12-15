@@ -37,6 +37,9 @@ pub struct McpHost {
     connected: Arc<Mutex<BTreeMap<String, Connected>>>,
     last_error: Arc<Mutex<BTreeMap<String, String>>>,
     calls: Arc<Mutex<Vec<CallRecord>>>,
+    /// One connect at a time: the launch refresh and a page action can otherwise both spawn
+    /// the same server and one child would be left running with no owner.
+    connecting: tokio::sync::Mutex<()>,
 }
 
 /// One line of the call log.
@@ -134,6 +137,7 @@ impl McpHost {
     /// asked for its tool list again — a client that no longer answers is restarted once; a
     /// changed definition restarts it too, so a hand-edited permission is never kept stale.
     pub async fn connect(&self, server: &ServerConfig) -> Result<(), McpFailure> {
+        let _connecting = self.connecting.lock().await;
         if !server.enabled {
             self.disconnect(&server.name);
             return Ok(());
