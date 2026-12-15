@@ -142,9 +142,10 @@ impl Patterns {
     }
 
     /// If the last two applications are how one of his noticed habits begins, the
-    /// habit and the application that usually comes third.
-    pub fn anticipate(&self) -> Option<(String, String)> {
-        if self.recent.len() < 2 {
+    /// habit and the application that usually comes third. A break longer than
+    /// [`BREAK_SECS`] ends the sequence, so a quiet stretch never offers stale help.
+    pub fn anticipate(&self, now: f64) -> Option<(String, String)> {
+        if self.recent.len() < 2 || now - self.last_step > BREAK_SECS {
             return None;
         }
         let begun = format!("{} > {} > ", self.recent[self.recent.len() - 2], self.recent[self.recent.len() - 1]);
@@ -153,6 +154,17 @@ impl Patterns {
             .filter(|(key, seen)| key.starts_with(&begun) && seen.is_habit() && !seen.never)
             .max_by_key(|(_, seen)| seen.times)
             .map(|(key, _)| (key.clone(), key[begun.len()..].to_string()))
+    }
+
+    /// Forgets the current sequence when the desktop sense or privacy mode pauses it.
+    pub fn pause(&mut self) {
+        self.recent.clear();
+        self.pending = None;
+    }
+
+    /// The latest time any habit was offered, across restarts (the records are persisted).
+    pub fn latest_offer(&self) -> Option<f64> {
+        self.sequences.values().map(|seen| seen.last_offer).filter(|at| *at > 0.0).reduce(f64::max)
     }
 
     /// Whether this application is part of any sequence he has learned as a habit.
@@ -284,12 +296,38 @@ mod tests {
         let day = 86_400.0 * 5.0;
         p.focus("terminal", day);
         p.focus("editor", day + 30.0);
-        assert_eq!(p.anticipate(), None, "the editor has only just come to the front");
+        assert_eq!(p.anticipate(day + 40.0), None, "the editor has only just come to the front");
         p.settle(day + 40.0);
-        let (habit, next) = p.anticipate().expect("he sees it coming");
+        let (habit, next) = p.anticipate(day + 40.0).expect("he sees it coming");
         assert_eq!((habit.as_str(), next.as_str()), ("terminal > editor > browser", "browser"));
         p.habit_mut(&habit).unwrap().never = true;
-        assert_eq!(p.anticipate(), None, "told not to help with this, he does not offer");
+        assert_eq!(p.anticipate(day + 40.0), None, "told not to help with this, he does not offer");
+    }
+
+    #[test]
+    fn a_stale_sequence_is_not_anticipated_after_a_long_break() {
+        let mut p = Patterns::default();
+        for d in 0..3 {
+            work(&mut p, 86_400.0 * f64::from(d), &["terminal", "editor", "browser", "terminal", "editor", "browser", "files"]);
+        }
+        let day = 86_400.0 * 5.0;
+        p.focus("terminal", day);
+        p.focus("editor", day + 30.0);
+        p.settle(day + 40.0);
+        assert!(p.anticipate(day + 40.0).is_some());
+        assert_eq!(p.anticipate(day + 40.0 + 16.0 * 60.0), None, "a 15-minute break ends the sequence");
+    }
+
+    #[test]
+    fn the_latest_offer_is_remembered_across_habits() {
+        let mut p = Patterns::default();
+        for d in 0..3 {
+            work(&mut p, 86_400.0 * f64::from(d), &["a", "b", "c", "a", "b", "c", "d", "b", "c", "d"]);
+        }
+        assert_eq!(p.latest_offer(), None);
+        p.habit_mut("a > b > c").unwrap().last_offer = 500.0;
+        p.habit_mut("b > c > d").unwrap().last_offer = 900.0;
+        assert_eq!(p.latest_offer(), Some(900.0));
     }
 
     #[test]

@@ -337,11 +337,20 @@ impl Life {
     /// Takes a standing offer (the person already said "always"): the loop runs it without a card.
     pub fn take_standing_offer(&self) -> Option<(String, String)> {
         let mut inner = self.lock();
+        let at = now();
+        if inner.sim.settings.privacy_mode || !inner.sim.settings.senses.desktop {
+            return None;
+        }
         if !inner.pending_offer.as_ref().is_some_and(|offer| offer.standing) {
             return None;
         }
+        if inner.pending_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
+            drop_pending_offer(&mut inner, at);
+            refresh_notices(&mut inner, at);
+            return None;
+        }
         let offer = inner.pending_offer.take()?;
-        refresh_notices(&mut inner, now());
+        refresh_notices(&mut inner, at);
         Some((offer.habit, offer.app))
     }
 
@@ -442,6 +451,15 @@ impl Life {
             offer.expires_at = at - 1.0;
         }
         refresh_notices(&mut inner, at);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn backdate_pending_offer_for_test(&self) {
+        let mut inner = self.lock();
+        let at = now();
+        if let Some(offer) = inner.pending_offer.as_mut() {
+            offer.expires_at = at - 1.0;
+        }
     }
 
     /// The simulation's settings as they stand. A copy, so no lock outlives the call.
@@ -909,6 +927,28 @@ mod tests {
             life.notices().0.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer),
             "clear all does not bring a cleared offer back"
         );
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_standing_offer_is_not_taken_after_it_lapses_or_in_privacy() {
+        let (dir, life) = offer_life("offer-standing-expiry");
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: true });
+        life.backdate_pending_offer_for_test();
+        assert_eq!(life.take_standing_offer(), None, "a lapsed standing offer is ignored");
+        let journal = life.recent_journal(20).unwrap();
+        assert!(
+            journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "ignored"),
+            "the lapse is journaled as ignored: {journal:?}"
+        );
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let (dir, life) = offer_life("offer-standing-privacy");
+        life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: true });
+        life.apply_for_test(Command::Privacy(true));
+        assert_eq!(life.take_standing_offer(), None, "privacy mode blocks a standing offer");
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -265,8 +265,6 @@ pub struct Sim {
     sit_on_arrival: bool,
     inhibited: Option<(Activity, f64)>,
     hushed_until: f64,
-    /// When he last offered to help with anything, so that he does not pester.
-    offered_at: f64,
     rng: Rng,
     out: Vec<Output>,
 }
@@ -333,7 +331,6 @@ impl Sim {
             sit_on_arrival: false,
             inhibited: None,
             hushed_until: 0.0,
-            offered_at: f64::NEG_INFINITY,
             rng,
             out: Vec::new(),
         }
@@ -905,6 +902,9 @@ impl Sim {
             Command::Privacy(on) => {
                 if self.settings.privacy_mode != on {
                     self.settings.privacy_mode = on;
+                    if on {
+                        self.patterns.pause();
+                    }
                     self.out.push(journal("privacy_mode", json!({ "on": on })));
                 }
             }
@@ -1006,6 +1006,9 @@ impl Sim {
             }
             Command::Sense { source, on } => {
                 if self.settings.senses.set(&source, on) {
+                    if source == "desktop" && !on {
+                        self.patterns.pause();
+                    }
                     self.out.push(journal("sense", json!({ "source": source, "on": on })));
                 }
             }
@@ -1147,22 +1150,38 @@ impl Sim {
     }
 
     /// The start of a habit he knows: offer to do the next step. At most one offer
-    /// every ten minutes, and no more than hourly about the same habit; never to an
-    /// empty room, while asleep, or in quiet mode.
+    /// every ten minutes, and no more than hourly about the same habit; never while
+    /// privacy mode is on, the desktop sense is off, to an empty room, while asleep,
+    /// in quiet mode, at night, over a full-screen or overview screen, while typing or
+    /// when he reads you as busy.
     fn maybe_offer_help(&mut self, now: f64) {
+        if self.settings.privacy_mode || !self.settings.senses.desktop {
+            self.patterns.pause();
+            return;
+        }
         if let Some(habit) = self.patterns.settle(now) {
             self.out.push(journal("habit_noticed", json!({ "apps": habit.apps, "times": habit.times, "days": habit.days })));
         }
-        if self.user_away || self.activity == Activity::Sleep || self.settings.quiet || now - self.offered_at < 600.0 {
+        let night = night_pressure(self.hour - self.settings.night_shift_hours) > 0.3;
+        let typing = self.typing.as_ref().is_some_and(|(at, _, _)| now - at < 15.0);
+        if self.user_away
+            || self.activity == Activity::Sleep
+            || self.settings.quiet
+            || self.fullscreen
+            || self.overview
+            || typing
+            || self.busy >= 0.7
+            || night
+            || self.patterns.latest_offer().is_some_and(|last| now - last < 600.0)
+        {
             return;
         }
-        let Some((habit, app)) = self.patterns.anticipate() else { return };
+        let Some((habit, app)) = self.patterns.anticipate(now) else { return };
         let Some(record) = self.patterns.habit_mut(&habit) else { return };
         if now - record.last_offer < 3600.0 {
             return;
         }
         record.last_offer = now;
-        self.offered_at = now;
         let standing = record.standing_yes;
         if !standing {
             self.finish(now);
@@ -1328,6 +1347,9 @@ impl Sim {
     /// Takes in something perceived. Ignored unless that sense is allowed and privacy mode is off.
     pub fn sense(&mut self, stimulus: Stimulus, now: f64) -> Vec<Output> {
         if self.settings.privacy_mode || self.settings.senses.get(stimulus.source()) != Some(true) {
+            if matches!(stimulus, Stimulus::Focus { .. }) {
+                self.patterns.pause();
+            }
             return Vec::new();
         }
         match stimulus {
@@ -1873,9 +1895,8 @@ mod tests {
         assert!(!after.iter().any(|o| matches!(o, Output::Offer { .. })));
     }
 
-    #[test]
-    fn always_means_next_time_he_does_not_ask() {
-        let mut s = sim(0);
+    /// Three days of the same routine make a habit; then two steps of it on day four.
+    fn a_habit_mid_way(s: &mut Sim) -> f64 {
         s.tick(1.0, 12.0);
         for day in 0..3 {
             let start = 100.0 + 86_400.0 * f64::from(day);
@@ -1883,11 +1904,21 @@ mod tests {
                 s.sense(Stimulus::Focus { app: app.to_string() }, start + 30.0 * i as f64);
             }
         }
-        let mut now = 100.0 + 86_400.0 * 4.0;
+        let now = 100.0 + 86_400.0 * 4.0;
         s.tick(now - 1.0, 12.0);
         s.sense(Stimulus::Focus { app: "terminal".into() }, now);
         s.sense(Stimulus::Focus { app: "editor".into() }, now + 30.0);
-        now += 31.0;
+        now + 31.0
+    }
+
+    fn has_offer(outputs: &[Output]) -> bool {
+        outputs.iter().any(|o| matches!(o, Output::Offer { .. }))
+    }
+
+    #[test]
+    fn always_means_next_time_he_does_not_ask() {
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
         let (_, first) = live(&mut s, now, 5.0, 12.0);
         assert!(first.iter().any(|o| matches!(o, Output::Offer { standing: false, .. })));
         s.offer_answered(Some("terminal > editor > browser"), Answer::Always, now + 4.0);
@@ -1905,6 +1936,62 @@ mod tests {
             "a standing yes turns the next offer into an action: {second:?}"
         );
         assert_ne!(s.activity(), Activity::Invite, "he does not wait for an answer");
+    }
+
+    #[test]
+    fn an_offer_never_fires_while_privacy_is_on_or_the_desktop_sense_is_off() {
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        s.apply(Command::Privacy(true), now);
+        let (_, private) = live(&mut s, now, 5.0, 12.0);
+        assert!(!has_offer(&private), "privacy mode stops offers: {private:?}");
+        s.apply(Command::Privacy(false), now + 6.0);
+        let (_, after) = live(&mut s, now + 6.0, 5.0, 12.0);
+        assert!(!has_offer(&after), "a paused sequence does not offer when privacy turns off: {after:?}");
+
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        s.apply(Command::Sense { source: "desktop".into(), on: false }, now);
+        let (_, off) = live(&mut s, now, 5.0, 12.0);
+        assert!(!has_offer(&off), "the desktop sense off stops offers: {off:?}");
+    }
+
+    #[test]
+    fn an_offer_waits_for_daylight_a_free_screen_and_no_typing() {
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        let (_, night) = live(&mut s, now, 5.0, 3.0);
+        assert!(!has_offer(&night), "no offer at night: {night:?}");
+        let (_, day) = live(&mut s, now + 5.0, 5.0, 12.0);
+        assert!(has_offer(&day), "the habit offers by day: {day:?}");
+
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        s.sense(Stimulus::Fullscreen(true), now);
+        let (_, blocked) = live(&mut s, now, 5.0, 12.0);
+        assert!(!has_offer(&blocked), "no offer over a full-screen app: {blocked:?}");
+        s.sense(Stimulus::Fullscreen(false), now + 5.0);
+        let (_, free) = live(&mut s, now + 5.0, 5.0, 12.0);
+        assert!(has_offer(&free), "the offer waits for the full-screen app to close: {free:?}");
+
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        s.apply(Command::Sense { source: "context".into(), on: true }, now);
+        s.sense(Stimulus::Typing { app: "editor".into(), kind: "prose".into(), words: 4, chars: 20 }, now);
+        let (_, typing) = live(&mut s, now, 5.0, 12.0);
+        assert!(!has_offer(&typing), "no offer while typing: {typing:?}");
+    }
+
+    #[test]
+    fn a_long_break_ends_a_sequence_waiting_in_quiet_mode() {
+        let mut s = sim(0);
+        let now = a_habit_mid_way(&mut s);
+        s.apply(Command::Quiet(true), now);
+        let (_, quiet) = live(&mut s, now, 5.0, 12.0);
+        assert!(!has_offer(&quiet));
+        s.apply(Command::Quiet(false), now + 16.0 * 60.0);
+        let (_, after) = live(&mut s, now + 16.0 * 60.0, 5.0, 12.0);
+        assert!(!has_offer(&after), "a 16-minute break ended the sequence: {after:?}");
     }
 
     #[test]

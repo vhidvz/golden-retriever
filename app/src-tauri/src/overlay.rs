@@ -4,9 +4,10 @@
 //! Click-through is whole-window for now: he cannot be petted or dragged on the desktop
 //! until per-pixel hit testing is designed (status.md). The panel offers every interaction.
 //!
-//! Windows is the required platform and places the strip exactly. Wayland lets no client
-//! choose its own position, so on a Wayland session the compositor decides where the strip
-//! goes; the previous project's layer-shell placement is not ported (status.md).
+//! Linux and Windows are both supported platforms, equally (D-043). Windows places the strip
+//! exactly; Wayland lets no client choose its own position, so on a Wayland session the
+//! compositor decides where the strip goes; the previous project's layer-shell placement is
+//! not ported (status.md).
 
 use crate::AppState;
 use anyhow::{Context, Result};
