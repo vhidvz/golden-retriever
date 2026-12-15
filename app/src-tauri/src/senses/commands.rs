@@ -392,6 +392,29 @@ pub async fn supervisor(state: Arc<AppState>) {
     }
 }
 
+/// Watches the focused application for the habit engine, at most once a second.
+///
+/// It reads nothing while privacy mode is on or the desktop sense is off (FR-SENSE-8), and
+/// resets its last app so turning the sense back on reports the current app once.
+pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
+    let mut sensor = super::desktop::FocusSensor::new();
+    loop {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        let settings = state.life.settings();
+        let allowed = !settings.privacy_mode && settings.senses.desktop;
+        let platform = state.senses.platform();
+        let app = if allowed {
+            tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None)
+        } else {
+            None
+        };
+        if let Some(app) = sensor.poll(allowed, || app) {
+            let events = state.life.sense_focus(&app);
+            crate::life::emit_all(&handle, events);
+        }
+    }
+}
+
 fn handle_transcript(state: &Arc<AppState>, text: &str) {
     state.senses.set_last_heard(Some(text.to_string()));
     let settings = state.life.settings();

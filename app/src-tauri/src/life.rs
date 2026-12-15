@@ -13,7 +13,7 @@ use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, Proposal};
 use buddy_core::patterns::HabitAnswer;
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
-use buddy_core::{Body, Command, Heard, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Store};
+use buddy_core::{Body, Command, Heard, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Stimulus, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -81,7 +81,7 @@ pub struct LifeStatus {
 
 /// A one-off for the renderer (a sound, a look), emitted as `buddy-event`.
 #[derive(Clone, Serialize)]
-struct RendererEvent {
+pub(crate) struct RendererEvent {
     name: &'static str,
     args: serde_json::Value,
 }
@@ -364,6 +364,33 @@ impl Life {
         self.status()
     }
 
+    /// Takes one focused-application sample from the desktop sense into the simulation.
+    pub fn sense_focus(&self, app: &str) -> Vec<RendererEvent> {
+        self.sense_focus_at(app, now())
+    }
+
+    fn sense_focus_at(&self, app: &str, at: f64) -> Vec<RendererEvent> {
+        let mut inner = self.lock();
+        let outputs = inner.sim.sense(Stimulus::Focus { app: app.to_string() }, at);
+        let changed = !outputs.is_empty();
+        let events = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        if changed {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    #[cfg(test)]
+    pub fn sense_focus_for_test(&self, app: &str, at: f64) -> Vec<RendererEvent> {
+        self.sense_focus_at(app, at)
+    }
+
+    #[cfg(test)]
+    pub fn tracked_patterns_for_test(&self) -> usize {
+        self.lock().sim.tracked_patterns()
+    }
+
     /// The simulation's settings as they stand. A copy, so no lock outlives the call.
     pub fn settings(&self) -> Settings {
         self.lock().sim.settings.clone()
@@ -612,7 +639,7 @@ fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent
     events
 }
 
-fn emit_all(app: &AppHandle, events: Vec<RendererEvent>) {
+pub(crate) fn emit_all(app: &AppHandle, events: Vec<RendererEvent>) {
     for event in events {
         let _ = app.emit("buddy-event", event);
     }
@@ -718,6 +745,36 @@ mod tests {
             notices.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Error),
             "an error card says the board could not be read: {notices:?}"
         );
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // FR-SENSE-8: the focus path cannot update the pattern record while privacy is on or the
+    // desktop sense is off; with both allowed, the same samples reach the pattern engine.
+    #[test]
+    fn focus_updates_are_gated_by_privacy_and_the_desktop_sense() {
+        let dir = std::env::temp_dir().join(format!("gr-life-focus-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        let base = now();
+        let routine = ["terminal", "editor", "browser", "terminal"];
+        life.apply_for_test(Command::Privacy(true));
+        for (i, app) in routine.iter().enumerate() {
+            life.sense_focus_for_test(app, base + 3.0 * i as f64);
+        }
+        assert_eq!(life.tracked_patterns_for_test(), 0, "privacy refuses the focus path");
+        life.apply_for_test(Command::Privacy(false));
+        life.apply_for_test(Command::Sense { source: "desktop".into(), on: false });
+        for (i, app) in routine.iter().enumerate() {
+            life.sense_focus_for_test(app, base + 20.0 + 3.0 * i as f64);
+        }
+        assert_eq!(life.tracked_patterns_for_test(), 0, "the desktop sense off refuses it");
+        life.apply_for_test(Command::Sense { source: "desktop".into(), on: true });
+        for (i, app) in routine.iter().enumerate() {
+            life.sense_focus_for_test(app, base + 40.0 + 3.0 * i as f64);
+        }
+        assert_eq!(life.tracked_patterns_for_test(), 1, "the focus path reaches the pattern engine");
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }

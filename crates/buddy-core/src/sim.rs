@@ -444,6 +444,11 @@ impl Sim {
         }
     }
 
+    /// How many application sequences the pattern engine is currently tracking.
+    pub fn tracked_patterns(&self) -> usize {
+        self.patterns.tracked()
+    }
+
     /// Every habit the person gave a standing answer about, for the Skills page.
     pub fn habit_answers(&self) -> Vec<crate::patterns::HabitAnswer> {
         self.patterns.answers()
