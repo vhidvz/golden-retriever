@@ -113,9 +113,11 @@ impl McpFile {
             }
             match &server.transport {
                 Transport::Stdio { command, args, env } => {
-                    let command = command.trim();
-                    if command.is_empty() {
+                    if command.trim().is_empty() {
                         return Err(McpError::new("missing_command", format!("server '{}' has no command", server.name)));
+                    }
+                    if command != command.trim() {
+                        return Err(McpError::new("invalid", format!("server '{}' has surrounding whitespace in its command", server.name)));
                     }
                     if command.contains('\0') || args.iter().any(|argument| argument.contains('\0')) {
                         return Err(McpError::new("invalid", format!("server '{}' has a NUL in its command", server.name)));
@@ -129,8 +131,7 @@ impl McpFile {
                 Transport::Http { url } => validate_url(&server.name, url)?,
             }
             for tool in server.tools.keys() {
-                let tool = tool.trim();
-                if tool.is_empty() || tool.chars().count() > 128 || tool.chars().any(char::is_control) {
+                if tool.is_empty() || tool.trim() != tool || tool.chars().count() > 128 || tool.chars().any(char::is_control) {
                     return Err(McpError::new("bad_tool", format!("server '{}' has an invalid tool name", server.name)));
                 }
             }
@@ -140,7 +141,6 @@ impl McpFile {
 }
 
 fn valid_name(name: &str) -> bool {
-    let name = name.trim();
     !name.is_empty() && name.len() <= 60 && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
 }
 
@@ -171,6 +171,20 @@ fn validate_url(server: &str, raw: &str) -> Result<(), McpError> {
     // A credential in the URL would be a secret in the file; the app never keeps one there.
     if !url.username().is_empty() || url.password().is_some() {
         return Err(McpError::new("secret", format!("server '{server}' has a credential in its url")));
+    }
+    // A credential in the query is as much a secret in the file as one in the userinfo.
+    for (key, _) in url.query_pairs() {
+        let key = key.to_ascii_lowercase();
+        if matches!(
+            key.as_str(),
+            "token" | "access_token" | "refresh_token" | "api_key" | "apikey" | "key" | "secret" | "client_secret" | "password" | "credential"
+        ) || key.ends_with("_token")
+            || key.ends_with("_secret")
+            || key.ends_with("_key")
+            || key.ends_with("_password")
+        {
+            return Err(McpError::new("secret", format!("server '{server}' has a credential in its url query")));
+        }
     }
     let Some(host) = url.host_str() else {
         return Err(McpError::new("missing_url", format!("server '{server}' has no host")));
@@ -269,6 +283,25 @@ mod tests {
         assert_eq!(McpFile::parse(&duplicate).unwrap_err().code, "duplicate_name");
         let dotted = file(r#"{"name":"a.b","transport":{"kind":"stdio","command":"node"}}"#);
         assert_eq!(McpFile::parse(&dotted).unwrap_err().code, "bad_name", "a dot would split the tool namespace");
+    }
+
+    #[test]
+    fn spaces_in_names_and_commands_are_refused() {
+        for text in [
+            r#"{"name":"a b","transport":{"kind":"stdio","command":"node"}}"#,
+            r#"{"name":"x","transport":{"kind":"stdio","command":" node"}}"#,
+            r#"{"name":"x","transport":{"kind":"stdio","command":"node"},"tools":{" echo":"allow"}}"#,
+        ] {
+            assert!(McpFile::parse(&file(text)).is_err(), "{text}");
+        }
+    }
+
+    #[test]
+    fn a_url_query_credential_is_refused() {
+        let text = file(r#"{"name":"x","transport":{"kind":"http","url":"https://mcp.acme.dev/mcp?api_key=sk-live"}}"#);
+        assert_eq!(McpFile::parse(&text).unwrap_err().code, "secret");
+        let harmless = file(r#"{"name":"x","transport":{"kind":"http","url":"https://mcp.acme.dev/mcp?page=2"}}"#);
+        assert!(McpFile::parse(&harmless).is_ok());
     }
 
     #[test]

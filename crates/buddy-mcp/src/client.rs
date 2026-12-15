@@ -68,9 +68,9 @@ impl McpClient {
 
     /// The tools the server lists, in its own words.
     pub async fn list_tools(&self) -> Result<Vec<ToolInfo>, McpFailure> {
-        let result = self.running.list_tools(None).await.map_err(|error| self.failure("unreachable", error))?;
-        Ok(result
-            .tools
+        // Every page: a server with more tools than one page must not be silently cut short.
+        let tools = self.running.list_all_tools().await.map_err(|error| self.failure("unreachable", error))?;
+        Ok(tools
             .into_iter()
             .map(|tool| ToolInfo {
                 name: tool.name.to_string(),
