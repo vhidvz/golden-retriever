@@ -27,10 +27,32 @@ fn view(state: &AppState) -> NoticesView {
     NoticesView { notices, unread, quiet }
 }
 
-fn offer_parts(notice: &Notice) -> Option<(String, String)> {
+fn offer_parts(notice: &Notice) -> Option<(String, String, String)> {
     let id = notice.data["id"].as_str()?.to_string();
     let habit = notice.data["habit"].as_str()?.to_string();
-    Some((id, habit))
+    let app = notice.data["app"].as_str()?.to_string();
+    Some((id, habit, app))
+}
+
+/// Runs the offered app through the `open_app` skill. The card answer or a standing yes is the
+/// approval; a failed run leaves a result card with its code so the person sees it.
+pub(crate) fn open_offered_app(state: &AppState, app: &str, opener: &dyn crate::ports::Opener) -> bool {
+    let arguments = json!({ "name": app });
+    let permissions = state.life.permissions();
+    let result = match state.skills.run_approved("open_app", &arguments, &permissions, opener) {
+        Ok(result) => result,
+        Err(failure) => {
+            warning!("offer open_app {app}: {}", failure.code);
+            state.life.journal_skill("open_app", false);
+            state.life.notice_record_result("open_app", &arguments, false, failure.code);
+            return false;
+        }
+    };
+    state.life.journal_skill("open_app", result.ok);
+    if !result.ok {
+        state.life.notice_record_result("open_app", &arguments, false, &result.code);
+    }
+    result.ok
 }
 
 fn notices_action_with(
@@ -81,24 +103,26 @@ fn notices_action_with(
             }
         }
         "not_now" if notice.kind == NoticeKind::Offer => {
-            if let Some((id, habit)) = offer_parts(&notice) {
-                state.life.offer_answered(Some(&habit), Answer::No);
+            if let Some((id, habit, _app)) = offer_parts(&notice) {
                 state.life.answer_offer(&id, false);
+                state.life.offer_answered(Some(&habit), Answer::No);
             }
         }
         "not_now" if notice.kind == NoticeKind::Proposal => {
             state.life.notice_remove(key);
         }
-        "yes" if notice.kind == NoticeKind::Offer => {
-            if let Some((id, habit)) = offer_parts(&notice) {
-                state.life.offer_answered(Some(&habit), Answer::Yes);
+        "yes" | "always" if notice.kind == NoticeKind::Offer => {
+            if let Some((id, habit, app)) = offer_parts(&notice) {
+                let answer = if action == "always" { Answer::Always } else { Answer::Yes };
                 state.life.answer_offer(&id, false);
+                state.life.offer_answered(Some(&habit), answer);
+                open_offered_app(state, &app, opener);
             }
         }
         "never" if notice.kind == NoticeKind::Offer => {
-            if let Some((id, habit)) = offer_parts(&notice) {
-                state.life.offer_answered(Some(&habit), Answer::Never);
+            if let Some((id, habit, _app)) = offer_parts(&notice) {
                 state.life.answer_offer(&id, true);
+                state.life.offer_answered(Some(&habit), Answer::Never);
             }
         }
         _ => return Err(CmdError::new("unknown_action")),
@@ -245,5 +269,68 @@ mod tests {
         let error = notices_action_with(&state, &key, "run", &opener, None).unwrap_err();
         assert_eq!(error.code, "unknown_notice");
         assert!(!state.paths.data_dir.join("notes.md").exists(), "nothing ran");
+    }
+
+    fn seed_offer(state: &AppState, app: &str) -> String {
+        state.life.push_output_for_test(buddy_core::Output::Offer {
+            habit: "terminal > editor > browser".into(),
+            app: app.into(),
+            standing: false,
+        });
+        let (notices, _, _) = state.life.notices();
+        notices.iter().find(|notice| notice.kind == NoticeKind::Offer).expect("an offer card").key.clone()
+    }
+
+    #[test]
+    fn an_offer_yes_records_the_answer_and_runs_open_app() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        let key = seed_offer(&state, &format!("no-such-app-{}", uuid::Uuid::new_v4()));
+        let view = notices_action_with(&state, &key, "yes", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::Offer), "the card is answered");
+        assert!(
+            view.notices.iter().any(|notice| notice.kind == NoticeKind::Result
+                && notice.data["skill"] == "open_app"
+                && notice.data["ok"] == false
+                && notice.data["code"] == "not_an_application"),
+            "a failed open_app is visible: {:?}",
+            view.notices
+        );
+        let journal = state.life.recent_journal(20).unwrap();
+        assert!(
+            journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "yes"),
+            "the answer is journaled: {journal:?}"
+        );
+    }
+
+    #[test]
+    fn an_offer_always_records_the_standing_answer() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        let key = seed_offer(&state, &format!("no-such-app-{}", uuid::Uuid::new_v4()));
+        let view = notices_action_with(&state, &key, "always", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::Offer), "the card is answered");
+        let journal = state.life.recent_journal(20).unwrap();
+        assert!(
+            journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "always"),
+            "always is recorded as its own answer: {journal:?}"
+        );
+    }
+
+    #[test]
+    fn an_offer_not_now_and_never_remove_the_card() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        let key = seed_offer(&state, "browser");
+        let view = notices_action_with(&state, &key, "not_now", &opener, None).unwrap();
+        assert!(view.notices.is_empty(), "not now removes the card");
+        let key = seed_offer(&state, "browser");
+        let view = notices_action_with(&state, &key, "never", &opener, None).unwrap();
+        assert!(view.notices.is_empty(), "never removes the card");
+        let journal = state.life.recent_journal(20).unwrap();
+        assert!(journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "never"), "{journal:?}");
     }
 }

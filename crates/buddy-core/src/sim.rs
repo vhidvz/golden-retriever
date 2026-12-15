@@ -1874,6 +1874,40 @@ mod tests {
     }
 
     #[test]
+    fn always_means_next_time_he_does_not_ask() {
+        let mut s = sim(0);
+        s.tick(1.0, 12.0);
+        for day in 0..3 {
+            let start = 100.0 + 86_400.0 * f64::from(day);
+            for (i, app) in ["terminal", "editor", "browser", "terminal", "editor", "browser", "files"].iter().enumerate() {
+                s.sense(Stimulus::Focus { app: app.to_string() }, start + 30.0 * i as f64);
+            }
+        }
+        let mut now = 100.0 + 86_400.0 * 4.0;
+        s.tick(now - 1.0, 12.0);
+        s.sense(Stimulus::Focus { app: "terminal".into() }, now);
+        s.sense(Stimulus::Focus { app: "editor".into() }, now + 30.0);
+        now += 31.0;
+        let (_, first) = live(&mut s, now, 5.0, 12.0);
+        assert!(first.iter().any(|o| matches!(o, Output::Offer { standing: false, .. })));
+        s.offer_answered(Some("terminal > editor > browser"), Answer::Always, now + 4.0);
+        assert!(s.habit_answers().iter().any(|answer| answer.standing_yes && answer.key == "terminal > editor > browser"));
+
+        // The next day he offers the same step without asking.
+        let mut later = 100.0 + 86_400.0 * 5.0;
+        s.tick(later - 1.0, 12.0);
+        s.sense(Stimulus::Focus { app: "terminal".into() }, later);
+        s.sense(Stimulus::Focus { app: "editor".into() }, later + 30.0);
+        later += 31.0;
+        let (_, second) = live(&mut s, later, 5.0, 12.0);
+        assert!(
+            second.iter().any(|o| matches!(o, Output::Offer { standing: true, app, .. } if app == "browser")),
+            "a standing yes turns the next offer into an action: {second:?}"
+        );
+        assert_ne!(s.activity(), Activity::Invite, "he does not wait for an answer");
+    }
+
+    #[test]
     fn where_he_is_petted_becomes_his_spot() {
         let mut s = sim(0);
         s.tick(1.0, 12.0);

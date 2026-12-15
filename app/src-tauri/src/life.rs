@@ -9,7 +9,7 @@ use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::skills::Permissions;
 use anyhow::Result;
-use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, Proposal};
+use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal};
 use buddy_core::patterns::HabitAnswer;
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
@@ -28,6 +28,8 @@ const SAVE_EVERY: Duration = Duration::from_secs(30);
 const NOTICE_EVERY: Duration = Duration::from_secs(30);
 /// A launch after at least this long away earns a welcome-back card.
 const WELCOME_BACK_AFTER: i64 = 30 * 60;
+/// His own offer lapses this long after it is made (D-023, FR-PAT-2).
+const OFFER_LAPSE_SECS: f64 = 90.0;
 
 /// The simulation's wall clock, for the life loop that runs without an `AppState` clock.
 pub fn now() -> f64 {
@@ -60,6 +62,18 @@ struct Inner {
     last_notices: Instant,
     /// Consumed by the first board update after a long absence.
     welcome_back_once: bool,
+    /// An offer he just made and the person has not answered yet.
+    pending_offer: Option<PendingOffer>,
+}
+
+/// One waiting offer: the card's id, the habit and app, and when it lapses.
+#[derive(Clone, Debug)]
+struct PendingOffer {
+    id: String,
+    habit: String,
+    app: String,
+    standing: bool,
+    expires_at: f64,
 }
 
 pub struct Life {
@@ -140,6 +154,7 @@ impl Life {
             notices,
             last_notices: Instant::now(),
             welcome_back_once: away_secs >= WELCOME_BACK_AFTER,
+            pending_offer: None,
         };
         let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
         life.persist()?;
@@ -263,6 +278,10 @@ impl Life {
     pub fn notice_remove(&self, key: &str) -> bool {
         let mut inner = self.lock();
         let at = now();
+        let removes_offer = inner.pending_offer.as_ref().is_some_and(|offer| format!("offer-{}", offer.id) == key);
+        if removes_offer {
+            drop_pending_offer(&mut inner, at);
+        }
         let changed = inner.notices.remove(key);
         if changed {
             save_notices(&inner, at);
@@ -273,6 +292,7 @@ impl Life {
     pub fn notice_clear(&self) -> bool {
         let mut inner = self.lock();
         let at = now();
+        drop_pending_offer(&mut inner, at);
         let changed = inner.notices.clear(at);
         if changed {
             save_notices(&inner, at);
@@ -305,9 +325,24 @@ impl Life {
     pub fn offer_answered(&self, habit: Option<&str>, answer: Answer) {
         let mut inner = self.lock();
         let at = now();
+        if inner.pending_offer.as_ref().is_some_and(|offer| habit.is_none_or(|key| key == offer.habit)) {
+            inner.pending_offer = None;
+        }
         let outputs = inner.sim.offer_answered(habit, answer, at);
         let _ = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
         save_mind(&inner);
+    }
+
+    /// Takes a standing offer (the person already said "always"): the loop runs it without a card.
+    pub fn take_standing_offer(&self) -> Option<(String, String)> {
+        let mut inner = self.lock();
+        if !inner.pending_offer.as_ref().is_some_and(|offer| offer.standing) {
+            return None;
+        }
+        let offer = inner.pending_offer.take()?;
+        refresh_notices(&mut inner, now());
+        Some((offer.habit, offer.app))
     }
 
     pub fn permissions(&self) -> Permissions {
@@ -389,6 +424,24 @@ impl Life {
     #[cfg(test)]
     pub fn tracked_patterns_for_test(&self) -> usize {
         self.lock().sim.tracked_patterns()
+    }
+
+    #[cfg(test)]
+    pub fn push_output_for_test(&self, output: Output) {
+        let mut inner = self.lock();
+        let at = now();
+        let _ = absorb(&mut inner, vec![output], at);
+        refresh_notices(&mut inner, at);
+    }
+
+    #[cfg(test)]
+    pub fn expire_offer_for_test(&self) {
+        let mut inner = self.lock();
+        let at = now();
+        if let Some(offer) = inner.pending_offer.as_mut() {
+            offer.expires_at = at - 1.0;
+        }
+        refresh_notices(&mut inner, at);
     }
 
     /// The simulation's settings as they stand. A copy, so no lock outlives the call.
@@ -530,7 +583,7 @@ impl Life {
         let at = now();
         let outputs = inner.sim.tick(at, local_hour());
         let events = absorb(&mut inner, outputs, at);
-        if inner.last_notices.elapsed() >= NOTICE_EVERY {
+        if inner.pending_offer.is_some() || inner.last_notices.elapsed() >= NOTICE_EVERY {
             refresh_notices(&mut inner, at);
             inner.last_notices = Instant::now();
         }
@@ -583,6 +636,14 @@ fn persist(inner: &Inner, at: f64) -> Result<()> {
 
 /// Reads the simulation into the board. The one-shot welcome-back flag is spent here.
 fn refresh_notices(inner: &mut Inner, at: f64) {
+    if inner.pending_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
+        drop_pending_offer(inner, at);
+    }
+    let offer = inner
+        .pending_offer
+        .as_ref()
+        .filter(|offer| !offer.standing)
+        .map(|offer| OfferInput { id: offer.id.clone(), habit: offer.habit.clone(), app: offer.app.clone(), his_idea: true });
     let state = inner.sim.snapshot(at);
     let mind = inner.sim.mind();
     let input = NoticeInput {
@@ -593,10 +654,19 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
         food_out: mind.food_out,
         water_out: mind.water_out,
         welcome_back: std::mem::take(&mut inner.welcome_back_once),
-        offer: None,
+        offer,
     };
     if inner.notices.update(&input, at) {
         save_notices(inner, at);
+    }
+}
+
+/// An unanswered offer went away (lapse, clear all, or its card was removed): the simulation
+/// records it as ignored and the pending offer is dropped.
+fn drop_pending_offer(inner: &mut Inner, at: f64) {
+    if let Some(offer) = inner.pending_offer.take() {
+        let outputs = inner.sim.offer_answered(Some(&offer.habit), Answer::Ignored, at);
+        let _ = absorb(inner, outputs, at);
     }
 }
 
@@ -629,8 +699,11 @@ fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent
                 events.push(RendererEvent { name: "look", args: json!({ "at": target, "secs": secs }) });
                 Ok(())
             }
-            // Habit offers need the desktop senses, which are not ported yet (status.md).
-            Output::Offer { habit, app, .. } => inner.store.journal(at as i64, "offer_unavailable", &json!({ "habit": habit, "app": app })),
+            Output::Offer { habit, app, standing } => {
+                let id = format!("{:.0}", at * 1000.0);
+                inner.pending_offer = Some(PendingOffer { id, habit: habit.clone(), app: app.clone(), standing, expires_at: at + OFFER_LAPSE_SECS });
+                inner.store.journal(at as i64, "offer_made", &json!({ "habit": habit, "app": app }))
+            }
         };
         if let Err(e) = stored {
             warning!("could not record an output: {e:#}");
@@ -775,6 +848,85 @@ mod tests {
             life.sense_focus_for_test(app, base + 40.0 + 3.0 * i as f64);
         }
         assert_eq!(life.tracked_patterns_for_test(), 1, "the focus path reaches the pattern engine");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn offer_life(name: &str) -> (std::path::PathBuf, Life) {
+        let dir = std::env::temp_dir().join(format!("gr-life-{name}-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let life = Life::open(&dir.join("buddy.db"), dir.display().to_string()).unwrap();
+        (dir, life)
+    }
+
+    #[test]
+    fn an_offer_output_becomes_a_notice_card() {
+        let (dir, life) = offer_life("offer-card");
+        life.push_output_for_test(Output::Offer {
+            habit: "terminal > editor > browser".into(),
+            app: "browser".into(),
+            standing: false,
+        });
+        let (notices, unread, _) = life.notices();
+        let card = notices.iter().find(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer).expect("an offer card");
+        assert!(card.key.starts_with("offer-"));
+        assert_eq!(card.data["habit"], "terminal > editor > browser");
+        assert_eq!(card.data["app"], "browser");
+        assert_eq!(card.data["his_idea"], true);
+        assert_eq!(unread, 1, "the new card is unread");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_offer_lapses_after_ninety_seconds() {
+        let (dir, life) = offer_life("offer-lapse");
+        life.push_output_for_test(Output::Offer {
+            habit: "terminal > editor > browser".into(),
+            app: "browser".into(),
+            standing: false,
+        });
+        assert!(life.notices().0.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer));
+        life.expire_offer_for_test();
+        let (notices, _, _) = life.notices();
+        assert!(notices.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer), "the lapsed card is gone");
+        assert!(life.take_standing_offer().is_none(), "nothing is waiting after the lapse");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_standing_offer_is_handed_to_the_loop_instead_of_a_card() {
+        let (dir, life) = offer_life("offer-standing");
+        life.push_output_for_test(Output::Offer {
+            habit: "terminal > editor > browser".into(),
+            app: "browser".into(),
+            standing: true,
+        });
+        assert!(
+            life.notices().0.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer),
+            "a standing yes does not ask again"
+        );
+        assert_eq!(life.take_standing_offer(), Some(("terminal > editor > browser".into(), "browser".into())));
+        assert_eq!(life.take_standing_offer(), None, "taken once");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clearing_notices_clears_a_waiting_offer() {
+        let (dir, life) = offer_life("offer-clear");
+        life.push_output_for_test(Output::Offer {
+            habit: "terminal > editor > browser".into(),
+            app: "browser".into(),
+            standing: false,
+        });
+        assert!(life.notices().0.iter().any(|notice| notice.kind == buddy_core::notices::NoticeKind::Offer));
+        life.notice_clear();
+        assert!(
+            life.notices().0.iter().all(|notice| notice.kind != buddy_core::notices::NoticeKind::Offer),
+            "clear all does not bring a cleared offer back"
+        );
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }

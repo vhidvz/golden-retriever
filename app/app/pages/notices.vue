@@ -79,6 +79,7 @@ function noticeBody(notice: Notice): string {
     case "offer":
       return fill(notice.data.his_idea ? t.value.notices.offer.hisIdea : t.value.notices.offer.yourRequest, {
         habit: String(notice.data.habit ?? ""),
+        app: String(notice.data.app ?? ""),
       });
     case "welcome_back":
       return t.value.notices.welcome.body;
@@ -187,6 +188,7 @@ async function clearAll(): Promise<void> {
         </template>
         <template v-else-if="notice.kind === 'offer'">
           <button :disabled="busy" @click="act(notice, 'yes')">{{ t.notices.offer.yes }}</button>
+          <button :disabled="busy" @click="act(notice, 'always')">{{ t.notices.offer.always }}</button>
           <button class="link" :disabled="busy" @click="act(notice, 'not_now')">{{ t.notices.offer.notNow }}</button>
           <button class="link" :disabled="busy" @click="act(notice, 'never')">{{ t.notices.offer.never }}</button>
         </template>

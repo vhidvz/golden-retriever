@@ -412,6 +412,10 @@ pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
             let events = state.life.sense_focus(&app);
             crate::life::emit_all(&handle, events);
         }
+        if let Some((_habit, offered)) = state.life.take_standing_offer() {
+            let opener = crate::ports::AppOpener::new(handle.clone());
+            crate::notices::open_offered_app(&state, &offered, &opener);
+        }
     }
 }
 

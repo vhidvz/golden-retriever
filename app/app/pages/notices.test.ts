@@ -70,6 +70,15 @@ const RESULT = {
   data: { skill: "make_note", arguments: { text: "buy milk" }, ok: true, code: "noted" },
 };
 
+const OFFER = {
+  key: "offer-9",
+  kind: "offer",
+  created: NOW - 10,
+  read: false,
+  quiet: false,
+  data: { id: "9", habit: "terminal > editor > browser", app: "browser", his_idea: true },
+};
+
 function view(notices: unknown[]) {
   return { notices, unread: 0, quiet: false };
 }
@@ -142,6 +151,22 @@ describe("Notices", () => {
     await flushPromises();
     expect(apiMock.noticesAction).toHaveBeenCalledWith("proposal-1", "run");
     expect(notice(wrapper, "He did it.").text()).toContain("Make a note");
+    wrapper.unmount();
+  });
+
+  it("shows an offer with all four answers and posts always", async () => {
+    apiMock.noticesList.mockResolvedValue(view([OFFER]));
+    apiMock.noticesSeen.mockResolvedValue(view([OFFER]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "I have an idea");
+    expect(card.text()).toContain("terminal > editor > browser");
+    expect(card.text()).toContain("browser");
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Yes, go ahead", "Always", "Not now", "Don't ask again"]);
+    await card.findAll("button").find((button) => button.text() === "Always")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("offer-9", "always");
     wrapper.unmount();
   });
 
