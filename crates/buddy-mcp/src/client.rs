@@ -66,6 +66,9 @@ impl McpFailure {
 pub struct McpClient {
     pub name: String,
     running: RunningService<RoleClient, ClientConfig>,
+    /// Bounds the tool list as well as the handshake; a server that completes the probe and then
+    /// never answers `tools/list` must not wedge the page.
+    timeout: Duration,
 }
 
 impl std::fmt::Debug for McpClient {
@@ -78,6 +81,18 @@ impl McpClient {
     /// Launches a configured command over stdio and completes the protocol probe. The child
     /// gets only the configured environment, never the app's own tokens.
     pub async fn connect_stdio(name: &str, command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<McpClient, McpFailure> {
+        Self::connect_stdio_with_timeout(name, command, args, env, CONNECT_TIMEOUT).await
+    }
+
+    /// The same connection with an explicit bound, so a test can prove the timeout without
+    /// waiting fifteen seconds.
+    async fn connect_stdio_with_timeout(
+        name: &str,
+        command: &str,
+        args: &[String],
+        env: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<McpClient, McpFailure> {
         // Resolve the program on the app's PATH first, then give the child only its configured
         // environment. A bare `node` or `npx` is found where the person installed it, including
         // the `.cmd`/`.exe` shims on Windows.
@@ -88,17 +103,21 @@ impl McpClient {
         let transport = TokioChildProcess::new(command).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
         let config = ClientConfig::new(Default::default(), Implementation::new("Golden Retriever", env!("CARGO_PKG_VERSION")));
         let lifecycle = ClientLifecycleMode::Auto { preferred_versions: PREFERRED.to_vec(), legacy_version: Some(LEGACY) };
-        let running = tokio::time::timeout(CONNECT_TIMEOUT, config.serve_with_lifecycle(transport, lifecycle))
+        let running = tokio::time::timeout(timeout, config.serve_with_lifecycle(transport, lifecycle))
             .await
             .map_err(|_| McpFailure::new("timeout", name))?
             .map_err(|error| McpFailure::new(connect_code(&error), format!("{name}: {error}")))?;
-        Ok(McpClient { name: name.to_string(), running })
+        Ok(McpClient { name: name.to_string(), running, timeout })
     }
 
-    /// The tools the server lists, in its own words.
+    /// The tools the server lists, in its own words. Bounded by the connect timeout: a server
+    /// that answers the probe and then hangs is a `timeout`, never a page that never loads.
     pub async fn list_tools(&self) -> Result<Vec<ToolInfo>, McpFailure> {
         // Every page: a server with more tools than one page must not be silently cut short.
-        let tools = self.running.list_all_tools().await.map_err(|error| self.failure(service_code(&error), error))?;
+        let tools = tokio::time::timeout(self.timeout, self.running.list_all_tools())
+            .await
+            .map_err(|_| McpFailure::new("timeout", format!("{}: the tool list did not answer in time", self.name)))?
+            .map_err(|error| self.failure(service_code(&error), error))?;
         Ok(tools
             .into_iter()
             .map(|tool| ToolInfo {
@@ -201,5 +220,16 @@ mod tests {
         let error = McpClient::connect_stdio("mismatch", "node", &args("mismatch"), &BTreeMap::new()).await.expect_err("the versions do not meet");
         assert_eq!(error.code, "protocol");
         assert!(error.detail.contains("mismatch"), "the server is named: {}", error.detail);
+    }
+
+    #[tokio::test]
+    async fn a_hung_tool_list_is_a_timeout_not_a_wait_forever() {
+        let client = McpClient::connect_stdio_with_timeout("hung", "node", &args("hang-list"), &BTreeMap::new(), Duration::from_secs(2))
+            .await
+            .expect("the probe answers");
+        let error = client.list_tools().await.expect_err("the list never answers");
+        assert_eq!(error.code, "timeout");
+        assert!(error.detail.contains("hung"));
+        client.close().await;
     }
 }

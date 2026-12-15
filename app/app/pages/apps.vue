@@ -65,6 +65,10 @@ function toggle(server: McpServerView): void {
   }
 }
 
+function turnOff(server: McpServerView): void {
+  void apply(api.mcpSetEnabled(server.name, false));
+}
+
 function toggleLabel(server: McpServerView): string {
   if (server.state === "connected") return t.value.apps.disconnect;
   if (server.enabled) return t.value.common.retry;
@@ -88,6 +92,10 @@ function setTool(server: string, tool: string, event: Event): void {
 
   <template v-else>
     <p v-if="error" role="alert" class="warn">{{ error }}</p>
+    <template v-if="view.error">
+      <p role="alert" class="warn">{{ fill(t.apps.invalidFile, { path: view.file }) }}</p>
+      <p class="muted small">{{ serverError(view.error) }}</p>
+    </template>
     <div class="actions">
       <button :disabled="busy" @click="refresh">{{ t.apps.refresh }}</button>
     </div>
@@ -105,8 +113,12 @@ function setTool(server: string, tool: string, event: Event): void {
             <h2 dir="auto">{{ server.name }}</h2>
             <p class="muted small">{{ transportWords(server) }} · {{ stateWords(server) }}</p>
           </div>
-          <button :disabled="busy" @click="toggle(server)">{{ toggleLabel(server) }}</button>
+          <template v-if="server.transport === 'local'">
+            <button v-if="server.enabled && server.state !== 'connected'" :disabled="busy" @click="turnOff(server)">{{ t.apps.turnOff }}</button>
+            <button :disabled="busy" @click="toggle(server)">{{ toggleLabel(server) }}</button>
+          </template>
         </div>
+        <p v-if="server.transport === 'remote'" class="muted small">{{ t.apps.remoteNotBuilt }}</p>
         <p v-if="server.error" role="alert" class="warn small">{{ serverError(server.error) }}</p>
 
         <h3>{{ t.apps.tools }}</h3>

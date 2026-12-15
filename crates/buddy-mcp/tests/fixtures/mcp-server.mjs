@@ -74,8 +74,12 @@ lines.on("line", (line) => {
         serverInfo: { name: "legacy-test", version: "0.1.0" },
       });
     case "tools/list":
+      // A server that completes the probe and then never answers the list.
+      if (mode === "hang-list") return;
       return result({ tools });
     case "tools/call": {
+      // A server that dies while a tool runs, as a crashed process does.
+      if (mode === "crash-call") process.exit(0);
       if (params && params.name === "big") {
         return result({ content: [{ type: "text", text: "x".repeat(10000) }], isError: false });
       }

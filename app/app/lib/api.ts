@@ -272,7 +272,8 @@ export interface McpServerView {
   name: string;
   enabled: boolean;
   transport: "local" | "remote";
-  state: "not set up" | "unreachable" | "connected";
+  /** "not available" is a transport this version does not carry, not an outage. */
+  state: "not set up" | "unreachable" | "connected" | "not available";
   error: string | null;
   tools: McpToolView[];
 }
@@ -282,7 +283,7 @@ export interface McpCallRecord {
   server: string;
   tool: string;
   at: number;
-  outcome: "done" | "failed" | "timed out";
+  outcome: "done" | "failed" | "timed out" | "blocked" | "stopped" | "unreachable";
 }
 
 export interface McpView {
@@ -290,6 +291,8 @@ export interface McpView {
   file: string;
   servers: McpServerView[];
   calls: McpCallRecord[];
+  /** The saved file's own error code when it could not be read. */
+  error: string | null;
 }
 
 export interface NoticesView {

@@ -4,26 +4,38 @@
 //! The host is a cache of live stdio clients. It never writes `mcp.json` here; the Connected
 //! apps page's own commands read and write the file, and the host follows a refresh. A failure
 //! is a state and a code, never an error that reaches the panel raw.
+//!
+//! A refresh reconciles: a server whose saved definition changed is restarted, and a client that
+//! stopped answering is dropped and started again, so a hand-edited permission (or a crashed
+//! process) is never left looking applied when it is not.
 
 use crate::AppState;
 use crate::log::{info, warning};
 use buddy_ai::ToolHandler;
-use buddy_mcp::{McpClient, McpFailure, ServerConfig, ToolInfo, Transport};
+use buddy_mcp::{McpClient, McpFailure, Permission, ServerConfig, ToolInfo, Transport};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use tokio::sync::watch;
 
 struct Connected {
     server: ServerConfig,
     client: Arc<McpClient>,
     tools: Vec<ToolInfo>,
+    /// Set when the server is disconnected or a tool stops being allowed; an in-flight call
+    /// stops waiting and the protocol request is cancelled.
+    cancel: watch::Sender<bool>,
 }
+
+/// One live server as `handlers` snapshots it: its saved definition, client, tools and
+/// cancellation signal.
+type Offered = (ServerConfig, Arc<McpClient>, Vec<ToolInfo>, watch::Receiver<bool>);
 
 /// The live clients, by server name.
 #[derive(Default)]
 pub struct McpHost {
-    connected: Mutex<BTreeMap<String, Connected>>,
-    last_error: Mutex<BTreeMap<String, String>>,
+    connected: Arc<Mutex<BTreeMap<String, Connected>>>,
+    last_error: Arc<Mutex<BTreeMap<String, String>>>,
     calls: Arc<Mutex<Vec<CallRecord>>>,
 }
 
@@ -40,7 +52,7 @@ pub struct CallRecord {
 pub struct ToolView {
     pub name: String,
     pub description: Option<String>,
-    pub permission: buddy_mcp::Permission,
+    pub permission: Permission,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -49,7 +61,8 @@ pub struct ServerView {
     pub enabled: bool,
     /// "local" or "remote", in plain words for the page.
     pub transport: &'static str,
-    /// "not set up", "unreachable" or "connected".
+    /// "not set up", "unreachable", "connected", or "not available" for a transport this
+    /// version does not carry.
     pub state: &'static str,
     pub error: Option<String>,
     pub tools: Vec<ToolView>,
@@ -61,6 +74,9 @@ pub struct McpView {
     pub file: String,
     pub servers: Vec<ServerView>,
     pub calls: Vec<CallRecord>,
+    /// The saved file's own code when it could not be read; the page words it and names the
+    /// file. `None` when the file was read.
+    pub error: Option<String>,
 }
 
 impl McpHost {
@@ -70,50 +86,110 @@ impl McpHost {
 
     /// The allowed tools of every connected server, for the model's registry. A call is
     /// recorded for the Connected apps page: the server, the tool, the time and the outcome,
-    /// never the arguments or the output.
+    /// never the arguments or the output. A call that finds the server gone drops it, so the
+    /// next refresh starts it again instead of keeping a dead client looking connected.
     pub fn handlers(&self) -> Vec<Arc<dyn ToolHandler>> {
-        let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let calls = Arc::clone(&self.calls);
+        let connected = Arc::clone(&self.connected);
+        let errors = Arc::clone(&self.last_error);
         let recorder: crate::tools::mcp::Recorder = Arc::new(move |server, tool, outcome| {
-            let mut calls = calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            calls.push(CallRecord { server: server.to_string(), tool: tool.to_string(), at: crate::life::now() as i64, outcome });
-            if calls.len() > 50 {
-                calls.remove(0);
+            {
+                let mut log = calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                log.push(CallRecord { server: server.to_string(), tool: tool.to_string(), at: crate::life::now() as i64, outcome });
+                if log.len() > 50 {
+                    log.remove(0);
+                }
+            }
+            if outcome == "unreachable" {
+                let entry = connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server);
+                if let Some(entry) = entry {
+                    entry.cancel.send_replace(true);
+                }
+                errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.to_string(), "unreachable".to_string());
             }
         });
-        connected
-            .values()
-            .flat_map(|entry| crate::tools::mcp::allowed_tools(&entry.server, Arc::clone(&entry.client), &entry.tools, Some(Arc::clone(&recorder))))
+        let allowed: crate::tools::mcp::Allowed = {
+            let connected = Arc::clone(&self.connected);
+            Arc::new(move |server, tool| {
+                connected
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .get(server)
+                    .is_some_and(|entry| entry.server.tools.get(tool) == Some(&Permission::Allow))
+            })
+        };
+        let live: Vec<Offered> = {
+            let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            connected.values().map(|entry| (entry.server.clone(), Arc::clone(&entry.client), entry.tools.clone(), entry.cancel.subscribe())).collect()
+        };
+        live.into_iter()
+            .flat_map(|(server, client, tools, cancel)| {
+                let live = crate::tools::mcp::Live { allowed: Arc::clone(&allowed), cancel, recorder: Some(Arc::clone(&recorder)) };
+                crate::tools::mcp::allowed_tools(&server, client, &tools, live)
+            })
             .collect()
     }
 
-    /// Connects one enabled server if it is not already connected; a disabled one is dropped.
+    /// Connects one enabled server. A live client whose saved definition still matches is
+    /// asked for its tool list again — a client that no longer answers is restarted once; a
+    /// changed definition restarts it too, so a hand-edited permission is never kept stale.
     pub async fn connect(&self, server: &ServerConfig) -> Result<(), McpFailure> {
         if !server.enabled {
             self.disconnect(&server.name);
             return Ok(());
         }
-        if self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key(&server.name) {
-            return Ok(());
+        if matches!(server.transport, Transport::Http { .. }) {
+            self.disconnect(&server.name);
+            // The remote transport is T9.5: a saved one is a state, not an outage.
+            return Err(McpFailure::new("not_available", "the remote transport is not built"));
+        }
+        let same = {
+            let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            connected.get(&server.name).filter(|entry| &entry.server == server).map(|entry| Arc::clone(&entry.client))
+        };
+        match same {
+            Some(client) => match client.list_tools().await {
+                Ok(tools) => {
+                    if let Some(entry) = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(&server.name) {
+                        entry.tools = tools;
+                    }
+                    self.clear_error(&server.name);
+                    return Ok(());
+                }
+                Err(error) => {
+                    warning!("MCP server '{}' stopped answering ({}: {}); reconnecting", server.name, error.code, error.detail);
+                    self.disconnect(&server.name);
+                }
+            },
+            None => self.disconnect(&server.name),
         }
         let client = match &server.transport {
             Transport::Stdio { command, args, env } => McpClient::connect_stdio(&server.name, command, args, env).await,
-            // The remote transport is T9.5; a configured remote server reads unreachable.
-            Transport::Http { .. } => Err(McpFailure::new("unreachable", "the remote transport is not built")),
+            Transport::Http { .. } => unreachable!("a remote server was refused above"),
         }?;
-        let tools = client.list_tools().await?;
+        let tools = match client.list_tools().await {
+            Ok(tools) => tools,
+            Err(error) => {
+                client.close().await;
+                return Err(error);
+            }
+        };
         info!("MCP server '{}' connected with {} tool(s)", server.name, tools.len());
-        self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&server.name);
+        self.clear_error(&server.name);
+        let (cancel, _) = watch::channel(false);
         self.connected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(server.name.clone(), Connected { server: server.clone(), client: Arc::new(client), tools });
+            .insert(server.name.clone(), Connected { server: server.clone(), client: Arc::new(client), tools, cancel });
         Ok(())
     }
 
-    /// Drops a server's client; a later call reconnects on the next refresh.
+    /// Drops a server's client and stops its in-flight calls; a later call reconnects on the
+    /// next refresh.
     pub fn disconnect(&self, name: &str) {
-        if self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name).is_some() {
+        let entry = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name);
+        if let Some(entry) = entry {
+            entry.cancel.send_replace(true);
             info!("MCP server '{name}' disconnected");
         }
     }
@@ -131,7 +207,7 @@ impl McpHost {
         for server in wanted {
             if let Err(error) = self.connect(server).await {
                 warning!("MCP server '{}' cannot connect: {}: {}", server.name, error.code, error.detail);
-                self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.name.clone(), error.code.to_string());
+                self.note_error(&server.name, error.code);
             }
         }
     }
@@ -141,23 +217,35 @@ impl McpHost {
         self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(name.to_string(), code.to_string());
     }
 
-    /// Updates the live client's permissions without reconnecting.
+    /// Forgets a server's last failure; a later failure records a new one.
+    pub fn clear_error(&self, name: &str) {
+        self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name);
+    }
+
+    /// Updates the live client's permissions without reconnecting; a tool that stops being
+    /// allowed stops the server's in-flight call.
     pub fn set_permission(&self, server: &str, tool: &str, permission: Permission) {
         if let Some(entry) = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(server) {
-            entry.server.tools.insert(tool.to_string(), permission);
+            let before = entry.server.tools.insert(tool.to_string(), permission);
+            if permission != Permission::Allow && before != Some(permission) {
+                entry.cancel.send_replace(true);
+            }
         }
     }
 
     /// The page's view: every configured server, its runtime state and its tools.
     pub fn view(&self, servers: &[ServerConfig], configured: bool, file: &std::path::Path) -> McpView {
+        let calls = self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let errors = self.last_error.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let calls = self.calls.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone();
         let servers = servers
             .iter()
             .map(|server| {
                 let live = connected.get(&server.name);
-                let state = if live.is_some() {
+                let remote = matches!(server.transport, Transport::Http { .. });
+                let state = if remote {
+                    "not available"
+                } else if live.is_some() {
                     "connected"
                 } else if server.enabled && errors.contains_key(&server.name) {
                     "unreachable"
@@ -171,7 +259,7 @@ impl McpHost {
                         .map(|tool| ToolView {
                             name: tool.name.clone(),
                             description: tool.description.clone(),
-                            permission: server.tools.get(&tool.name).copied().unwrap_or(buddy_mcp::Permission::Deny),
+                            permission: server.tools.get(&tool.name).copied().unwrap_or(Permission::Deny),
                         })
                         .collect(),
                     None => server
@@ -183,17 +271,14 @@ impl McpHost {
                 ServerView {
                     name: server.name.clone(),
                     enabled: server.enabled,
-                    transport: match server.transport {
-                        Transport::Stdio { .. } => "local",
-                        Transport::Http { .. } => "remote",
-                    },
+                    transport: if remote { "remote" } else { "local" },
                     state,
-                    error: errors.get(&server.name).cloned(),
+                    error: if server.enabled && !remote { errors.get(&server.name).cloned() } else { None },
                     tools,
                 }
             })
             .collect();
-        McpView { configured, file: file.display().to_string(), servers, calls }
+        McpView { configured, file: file.display().to_string(), servers, calls, error: None }
     }
 }
 
@@ -201,6 +286,7 @@ impl McpHost {
 mod tests {
     use super::*;
     use buddy_mcp::{Permission, Transport};
+    use serde_json::Map;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -217,12 +303,16 @@ mod tests {
     }
 
     fn server(name: &str, enabled: bool, echo: Permission) -> ServerConfig {
+        server_with(name, enabled, echo, "modern")
+    }
+
+    fn server_with(name: &str, enabled: bool, echo: Permission, mode: &str) -> ServerConfig {
         let mut tools = BTreeMap::new();
         tools.insert("echo".into(), echo);
         ServerConfig {
             name: name.into(),
             enabled,
-            transport: Transport::Stdio { command: "node".into(), args: vec![fixture(), "modern".into()], env: BTreeMap::new() },
+            transport: Transport::Stdio { command: "node".into(), args: vec![fixture(), mode.into()], env: BTreeMap::new() },
             tools,
         }
     }
@@ -259,6 +349,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_permission_restarts_the_live_client() {
+        let host = McpHost::new();
+        let mut saved = server("test", true, Permission::Allow);
+        host.connect(&saved).await.expect("the test server connects");
+        assert_eq!(host.handlers().len(), 1);
+
+        // What Refresh sees after the person edits mcp.json by hand.
+        saved.tools.insert("echo".into(), Permission::Deny);
+        host.connect(&saved).await.expect("the changed definition connects");
+        assert!(host.handlers().is_empty(), "the revoked permission is applied to the model");
+        assert_eq!(view(&host, &[saved]).servers[0].tools[0].permission, Permission::Deny);
+        host.disconnect("test");
+    }
+
+    #[tokio::test]
+    async fn a_permission_revoked_while_offered_is_refused_at_call_time() {
+        let host = McpHost::new();
+        let server = server("test", true, Permission::Allow);
+        host.connect(&server).await.expect("the test server connects");
+        let handlers = host.handlers();
+        host.set_permission("test", "echo", Permission::Deny);
+        let error = handlers[0].call(&Map::new()).await.expect_err("the tool is no longer allowed");
+        assert!(matches!(error, buddy_ai::ToolError::Failed(code) if code == "denied"));
+        assert_eq!(view(&host, &[server]).calls.last().map(|call| call.outcome), Some("blocked"));
+        host.disconnect("test");
+    }
+
+    #[tokio::test]
     async fn a_failed_server_reads_unreachable_with_its_code() {
         let host = McpHost::new();
         let mut broken = server("broken", true, Permission::Allow);
@@ -270,13 +388,33 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_remote_server_reads_unreachable_until_its_transport_exists() {
+    async fn a_crashed_server_is_dropped_and_starts_again_on_refresh() {
+        let host = McpHost::new();
+        let server = server_with("crash", true, Permission::Allow, "crash-call");
+        host.connect(&server).await.expect("the test server connects");
+        let handlers = host.handlers();
+        let error = handlers[0].call(&Map::new()).await.expect_err("the child is gone");
+        assert!(matches!(error, buddy_ai::ToolError::Failed(code) if code == "unreachable"));
+
+        let shown = view(&host, std::slice::from_ref(&server));
+        assert_eq!(shown.servers[0].state, "unreachable", "a dead client is not left looking connected");
+        assert!(host.handlers().is_empty());
+        host.refresh(std::slice::from_ref(&server)).await;
+        assert_eq!(view(&host, &[server]).servers[0].state, "connected", "refresh starts it again");
+        host.disconnect("crash");
+    }
+
+    #[tokio::test]
+    async fn a_remote_server_is_not_available_rather_than_unreachable() {
         let host = McpHost::new();
         let mut remote = server("remote", true, Permission::Allow);
         remote.transport = Transport::Http { url: "https://mcp.acme.dev/mcp".into() };
-        assert_eq!(host.connect(&remote).await.unwrap_err().code, "unreachable");
+        assert_eq!(host.connect(&remote).await.unwrap_err().code, "not_available");
         host.refresh(&[remote.clone()]).await;
-        assert_eq!(view(&host, &[remote]).servers[0].state, "unreachable");
+        let shown = view(&host, &[remote]);
+        assert_eq!(shown.servers[0].state, "not available");
+        assert_eq!(shown.servers[0].error, None, "an unbuilt transport is not an outage");
+        assert_eq!(shown.servers[0].transport, "remote");
     }
 }
 
@@ -284,7 +422,7 @@ mod tests {
 
 use crate::error::CmdError;
 use crate::paths::write_atomically;
-use buddy_mcp::{McpFile as File, Permission};
+use buddy_mcp::McpFile as File;
 use std::path::Path;
 use tauri::State;
 
@@ -293,7 +431,7 @@ fn load(path: &Path) -> Result<File, CmdError> {
         Ok(Some(file)) => Ok(file),
         Ok(None) => Err(CmdError::new("not_configured")),
         Err(error) => {
-            warning!("the MCP settings are invalid (code {})", error.code);
+            warning!("the MCP settings are invalid: {}: {}", error.code, error.detail);
             Err(CmdError::new("invalid"))
         }
     }
@@ -310,20 +448,24 @@ fn save(path: &Path, file: &File) -> Result<(), CmdError> {
     })
 }
 
-fn view(state: &AppState) -> Result<McpView, CmdError> {
+/// The page's view. An unreadable file is a view with its code, so the page can name the file;
+/// the reason itself (with its line) stays in the log.
+fn view(state: &AppState) -> McpView {
     let path = state.paths.mcp_file();
     match File::load(&path) {
-        Ok(Some(file)) => Ok(state.mcp.view(&file.servers, true, &path)),
-        Ok(None) => Ok(state.mcp.view(&[], false, &path)),
+        Ok(Some(file)) => state.mcp.view(&file.servers, true, &path),
+        Ok(None) => state.mcp.view(&[], false, &path),
         Err(error) => {
-            warning!("the MCP settings are invalid (code {})", error.code);
-            Err(CmdError::new("invalid"))
+            warning!("the MCP settings are invalid: {}: {}", error.code, error.detail);
+            let mut shown = state.mcp.view(&[], true, &path);
+            shown.error = Some(error.code.to_string());
+            shown
         }
     }
 }
 
 #[tauri::command]
-pub fn mcp_state(state: State<'_, Arc<AppState>>) -> Result<McpView, CmdError> {
+pub fn mcp_state(state: State<'_, Arc<AppState>>) -> McpView {
     view(&state)
 }
 
@@ -332,13 +474,25 @@ pub fn mcp_state(state: State<'_, Arc<AppState>>) -> Result<McpView, CmdError> {
 #[tauri::command]
 pub async fn mcp_refresh(state: State<'_, Arc<AppState>>) -> Result<McpView, CmdError> {
     let path = state.paths.mcp_file();
-    let file = load(&path)?;
-    state.mcp.refresh(&file.servers).await;
-    Ok(state.mcp.view(&file.servers, true, &path))
+    let shown = match File::load(&path) {
+        Ok(Some(file)) => {
+            state.mcp.refresh(&file.servers).await;
+            state.mcp.view(&file.servers, true, &path)
+        }
+        Ok(None) => state.mcp.view(&[], false, &path),
+        Err(error) => {
+            warning!("the MCP settings are invalid: {}: {}", error.code, error.detail);
+            let mut shown = state.mcp.view(&[], true, &path);
+            shown.error = Some(error.code.to_string());
+            shown
+        }
+    };
+    Ok(shown)
 }
 
 /// Enables or disables one server. Saved and connected stay different states: a failed
-/// connection leaves the server saved, enabled and unreachable.
+/// connection leaves the server saved, enabled and unreachable. A remote server cannot be
+/// enabled: this version does not carry its transport.
 #[tauri::command]
 pub async fn mcp_set_enabled(state: State<'_, Arc<AppState>>, name: String, enabled: bool) -> Result<McpView, CmdError> {
     let path = state.paths.mcp_file();
@@ -346,16 +500,21 @@ pub async fn mcp_set_enabled(state: State<'_, Arc<AppState>>, name: String, enab
     let Some(server) = file.servers.iter_mut().find(|server| server.name == name) else {
         return Err(CmdError::new("unknown_server"));
     };
+    if enabled && matches!(server.transport, Transport::Http { .. }) {
+        return Err(CmdError::new("not_available"));
+    }
     server.enabled = enabled;
     let updated = server.clone();
     save(&path, &file)?;
     if enabled {
+        state.mcp.clear_error(&updated.name);
         if let Err(error) = state.mcp.connect(&updated).await {
             warning!("MCP server '{}' cannot connect: {}: {}", updated.name, error.code, error.detail);
             state.mcp.note_error(&updated.name, error.code);
         }
     } else {
         state.mcp.disconnect(&updated.name);
+        state.mcp.clear_error(&updated.name);
     }
     Ok(state.mcp.view(&file.servers, true, &path))
 }
@@ -376,7 +535,7 @@ pub fn mcp_set_tool(state: State<'_, Arc<AppState>>, server: String, tool: Strin
 
 /// Drops a live connection without changing the saved server; the next refresh reconnects it.
 #[tauri::command]
-pub fn mcp_disconnect(state: State<'_, Arc<AppState>>, name: String) -> Result<McpView, CmdError> {
+pub fn mcp_disconnect(state: State<'_, Arc<AppState>>, name: String) -> McpView {
     state.mcp.disconnect(&name);
     view(&state)
 }

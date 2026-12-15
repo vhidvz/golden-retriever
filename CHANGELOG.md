@@ -30,6 +30,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - The MCP client crate connects to a local server over stdio and lists and calls its tools. @vhidvz
 - `mcp.json` is validated: unknown transports, documentation hosts, plain HTTP and URL credentials are refused. @vhidvz
 - Settings tell the other applications' server file as set up or invalid, never connected. @vhidvz
+- A Connected apps page shows each server's tools; one you allow joins the model in chat and Talk. @vhidvz
+- A connected app's calls are logged by server, tool, time and outcome; disconnecting stops a call at once. @vhidvz
+- A remote server in the server file reads not available in this version, never as a passing outage. @vhidvz
 
 ### Changed
 

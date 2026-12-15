@@ -42,6 +42,7 @@ const SETUP = {
 const VIEW = {
   configured: true,
   file: "/tmp/config/mcp.json",
+  error: null,
   servers: [
     {
       name: "calendar",
@@ -55,8 +56,8 @@ const VIEW = {
       name: "remote-one",
       enabled: true,
       transport: "remote",
-      state: "unreachable",
-      error: "unreachable",
+      state: "not available",
+      error: null,
       tools: [],
     },
   ],
@@ -102,8 +103,9 @@ describe("Connected apps", () => {
     expect((calendar.find("select").element as HTMLSelectElement).value).toBe("allow");
 
     const remote = serverCard(wrapper, "remote-one");
-    expect(remote.text()).toContain("Remote · Unreachable");
-    expect(remote.text()).toContain("That server cannot be reached right now.");
+    expect(remote.text()).toContain("Remote · Not available");
+    expect(remote.text()).toContain("Remote servers are not available in this version.");
+    expect(remote.findAll("button")).toHaveLength(0);
 
     expect(wrapper.text()).toContain("calendar · list_events");
     expect(wrapper.text()).toContain("done");
@@ -117,10 +119,41 @@ describe("Connected apps", () => {
     await serverCard(wrapper, "calendar").find("button").trigger("click");
     await flushPromises();
     expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("calendar", false);
+    wrapper.unmount();
+  });
 
-    await serverCard(wrapper, "remote-one").find("button").trigger("click");
+  it("offers Retry and Turn off for a saved server that is not connected", async () => {
+    const saved = {
+      ...VIEW,
+      servers: [{ name: "saved-one", enabled: true, transport: "local", state: "unreachable", error: "timeout", tools: [] }],
+    };
+    apiMock.mcpState.mockResolvedValue(saved);
+    apiMock.mcpSetEnabled.mockResolvedValue(saved);
+    const wrapper = await mountSuspended(App, { route: "/apps" });
     await flushPromises();
-    expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("remote-one", true);
+
+    const card = serverCard(wrapper, "saved-one");
+    expect(card.text()).toContain("That server did not answer in time.");
+    const buttons = card.findAll("button");
+    expect(buttons.map((button) => button.text())).toEqual(["Turn off", "Try again"]);
+
+    await buttons[1]!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("saved-one", true);
+
+    await serverCard(wrapper, "saved-one").findAll("button")[0]!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("saved-one", false);
+    wrapper.unmount();
+  });
+
+  it("names the file when it cannot be used", async () => {
+    apiMock.mcpState.mockResolvedValue({ configured: true, file: "/tmp/config/mcp.json", servers: [], calls: [], error: "invalid" });
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    expect(wrapper.text()).toContain("The server file /tmp/config/mcp.json could not be used.");
+    expect(wrapper.text()).toContain("The server file is invalid. The line is in the log.");
     wrapper.unmount();
   });
 

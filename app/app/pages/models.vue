@@ -151,7 +151,7 @@ function send(): void {
           break;
         }
         case "tool_used":
-          toolLines.value.push(t.value.models.toolUsed);
+          toolLines.value.push(event.name.startsWith("mcp_") ? t.value.models.toolUsedApp : t.value.models.toolUsed);
           break;
         case "failed":
           failure.value = event.code;
