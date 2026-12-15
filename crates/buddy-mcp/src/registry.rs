@@ -76,7 +76,10 @@ impl McpFile {
     pub fn parse(text: &str) -> Result<McpFile, McpError> {
         let file: McpFile = serde_json::from_str(text).map_err(|error| {
             let message = error.to_string();
-            let code = if message.contains("unknown variant") { "unknown_transport" } else { "invalid" };
+            // A bad transport names the transport variants; an unknown tool permission is just
+            // another invalid document, not a transport problem.
+            let transport = message.contains("unknown variant") && (message.contains("`stdio`") || message.contains("`http`"));
+            let code = if transport { "unknown_transport" } else { "invalid" };
             McpError::new(code, message)
         })?;
         file.validate()?;
@@ -210,6 +213,12 @@ mod tests {
         let text = file(r#"{"name":"x","transport":{"kind":"websocket","url":"wss://mcp.acme.dev"}}"#);
         let error = McpFile::parse(&text).unwrap_err();
         assert_eq!(error.code, "unknown_transport");
+    }
+
+    #[test]
+    fn an_unknown_tool_permission_is_invalid_not_a_transport_problem() {
+        let text = file(r#"{"name":"x","transport":{"kind":"stdio","command":"node"},"tools":{"echo":"sometimes"}}"#);
+        assert_eq!(McpFile::parse(&text).unwrap_err().code, "invalid");
     }
 
     #[test]
