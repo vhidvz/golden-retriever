@@ -42,6 +42,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Voice: local VAD and transcription through the selected audio model; nothing is stored. @vhidvz
 - Camera frames join a desktop task only when camera vision is enabled. @vhidvz
 - A tray Stop item and Escape twice on the Senses page cancel a running desktop task. @vhidvz
+- He notices the apps you switch between and offers to open the one that usually comes next. @vhidvz
+- An offer card has Yes, Always, Not now and Don't ask again, and can open the suggested app. @vhidvz
+- The Senses page notes that the desktop focus sense is unavailable on Wayland-native sessions. @vhidvz
 
 ### Changed
 

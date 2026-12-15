@@ -5,7 +5,7 @@ gateway contracts are in the superrepo, under `docs/golden-retriever/`.
 
 ## Prerequisites
 
-| | Windows 10/11 (required platform) | Linux |
+| | Windows 10/11 | Linux |
 | --- | --- | --- |
 | C/C++ toolchain | Visual Studio Build Tools with **Desktop development with C++** (MSVC and a Windows SDK) | `build-essential` |
 | Webview | WebView2: preinstalled on Windows 11 and current Windows 10. The installer fetches it where missing | `libwebkit2gtk-4.1-dev` |
@@ -14,6 +14,7 @@ gateway contracts are in the superrepo, under `docs/golden-retriever/`.
 | Node | 22.22.3 or newer (Nuxt 4.7.1's engine floor; `app/package.json` states it) | same |
 | pnpm | `corepack enable` installs the version `app/package.json` names (11.21.0) | same |
 
+Linux and Windows are both supported platforms, equally and with no priority between them.
 The Linux package names are for Debian and Ubuntu, and match the Tauri prerequisites guide;
 other distributions name them differently.
 

@@ -1,4 +1,4 @@
-# Checks every push and pull request on Windows (the required platform) and Linux.
+# Checks every push and pull request on Windows and Linux, both supported equally.
 # Actions are pinned to full commit SHAs; the comment names the release each SHA is.
 name: ci
 
