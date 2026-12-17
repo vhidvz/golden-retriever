@@ -10,8 +10,11 @@ pub mod audio;
 pub mod capture;
 pub mod commands;
 pub mod desktop;
+pub mod glance;
 pub mod input;
 pub mod plan;
+pub mod presence;
+pub mod system;
 pub mod voice;
 
 use crate::life::Life;
@@ -67,9 +70,33 @@ pub struct SensesCapabilities {
     pub microphone: bool,
 }
 
+/// The system sense as the Senses page shows it: a short reading, never content.
+#[derive(Clone, Debug, Default, PartialEq, Serialize)]
+pub struct SystemView {
+    pub idle_secs: Option<u64>,
+    pub locked: Option<bool>,
+    pub load_percent: Option<u8>,
+}
+
+impl From<&system::SystemReading> for SystemView {
+    fn from(reading: &system::SystemReading) -> SystemView {
+        SystemView {
+            idle_secs: reading.idle_secs.filter(|value| value.is_finite()).map(|value| value.max(0.0).round() as u64),
+            locked: reading.locked,
+            load_percent: reading.load.map(|value| (value.clamp(0.0, 1.0) * 100.0).round() as u8),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct SensesView {
     pub senses: buddy_core::Senses,
+    /// The last system reading while the system sense is on; all unknown otherwise.
+    pub system: SystemView,
+    /// The last screen glance summary while it is fresh (five minutes at most).
+    pub last_glance: Option<String>,
+    /// Movement-only camera presence while the camera sense is on; unknown otherwise.
+    pub presence: Option<bool>,
     pub privacy: bool,
     pub desktop_control: bool,
     pub desktop_listen: bool,
@@ -106,6 +133,19 @@ pub trait Platform: Send + Sync {
     fn release(&self);
     fn screen_available(&self) -> bool;
     fn camera_available(&self) -> bool;
+    /// Idle time, lock state and load; no content. A fake platform overrides this.
+    fn system_reading(&self) -> system::SystemReading {
+        system::read_platform()
+    }
+    /// Whether the focused application is full-screen; `None` when no reading is possible.
+    fn fullscreen(&self) -> Option<bool> {
+        None
+    }
+    /// A coarse luminance grid from the camera for movement-only presence; a fake platform
+    /// overrides this.
+    fn presence_grid(&self) -> Result<Vec<f32>, String> {
+        Err("camera unavailable".into())
+    }
 }
 
 pub struct RealPlatform;
@@ -122,6 +162,12 @@ impl Platform for RealPlatform {
     }
     fn focus_app(&self) -> Option<String> {
         capture::focus_app()
+    }
+    fn fullscreen(&self) -> Option<bool> {
+        capture::fullscreen()
+    }
+    fn presence_grid(&self) -> Result<Vec<f32>, String> {
+        capture::capture_camera_grid()
     }
     fn execute(&self, action: &DesktopAction, cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
         input::execute(action, cancel)
@@ -240,6 +286,8 @@ pub struct SensesHost {
     caps: Mutex<HashMap<String, Vec<String>>>,
     caps_fetched: Mutex<Option<Instant>>,
     hardware: Mutex<Option<(Instant, SensesCapabilities)>>,
+    system: Mutex<system::SystemReading>,
+    presence: Mutex<Option<bool>>,
     next_task: AtomicU64,
 }
 
@@ -254,12 +302,36 @@ impl SensesHost {
             caps: Mutex::new(HashMap::new()),
             caps_fetched: Mutex::new(None),
             hardware: Mutex::new(None),
+            system: Mutex::new(system::SystemReading::unavailable()),
+            presence: Mutex::new(None),
             next_task: AtomicU64::new(1),
         })
     }
 
     pub fn platform(&self) -> Arc<dyn Platform> {
         Arc::clone(&self.platform.read().unwrap_or_else(|p| p.into_inner()))
+    }
+
+    /// The latest system reading for the Senses page; unknown while the sense is off.
+    pub fn system_reading(&self) -> system::SystemReading {
+        self.system.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_system_reading(&self, reading: system::SystemReading) {
+        *self.system.lock().unwrap_or_else(|p| p.into_inner()) = reading;
+    }
+
+    pub fn clear_system_reading(&self) {
+        *self.system.lock().unwrap_or_else(|p| p.into_inner()) = system::SystemReading::unavailable();
+    }
+
+    /// The latest movement-only presence reading while the camera sense is on; unknown otherwise.
+    pub fn presence(&self) -> Option<bool> {
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn set_presence(&self, present: Option<bool>) {
+        *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = present;
     }
 
     #[cfg(test)]
@@ -555,6 +627,9 @@ impl SensesHost {
     /// by the supervisor and right after a settings change through a command.
     pub fn sync(self: &Arc<Self>) {
         let settings = self.life.settings();
+        if settings.privacy_mode || !settings.senses.system {
+            self.clear_system_reading();
+        }
         if settings.privacy_mode || !settings.desktop_control {
             let has_task = {
                 let r = self.runtime();

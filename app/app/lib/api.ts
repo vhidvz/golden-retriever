@@ -163,6 +163,7 @@ export interface ChatLine {
 export type TaskOutcome =
   | { state: "ran"; result: SkillResult }
   | { state: "waiting"; proposal: string }
+  | { state: "helper_waiting"; helper: string; arguments: Record<string, string>; preview: HelperPreview }
   | { state: "denied" };
 
 /** What the core understood, the model's answer when one was asked for, and what a request did. */
@@ -205,8 +206,20 @@ export interface SensesCapabilities {
 }
 
 /** The Senses page's whole view of the shell's senses and desktop agent (D-042). */
+export interface SystemReadingView {
+  idle_secs: number | null;
+  locked: boolean | null;
+  load_percent: number | null;
+}
+
 export interface SensesView {
   senses: SensesSettings;
+  /** The last system reading while the system sense is on; all unknown otherwise. */
+  system: SystemReadingView;
+  /** The fresh automatic screen-glance summary, kept for five minutes at most. */
+  last_glance: string | null;
+  /** Movement-only camera presence while the camera sense is on; null when unknown or off. */
+  presence: boolean | null;
   privacy: boolean;
   desktop_control: boolean;
   desktop_listen: boolean;
@@ -287,15 +300,91 @@ export type SkillOutcome =
       can_remember: boolean;
     };
 
+/** A skill the person wrote for their own use; private, local, never sent to the marketplace. */
+export interface PrivateSkill {
+  id: number;
+  title: string;
+  description: string;
+  body: string;
+  created_at: number;
+  updated_at: number;
+}
+
 export interface SkillsState {
   skills: SkillView[];
   folders: string[];
   commands: string[];
   standing: HabitAnswerView[];
   helpers: HelperView[];
+  private_skills: PrivateSkill[];
   last: SkillResult | null;
   /** Whether a change can still be taken back, even when the last result was a look. */
   can_undo: boolean;
+}
+
+/** One typed step of a routine; the Rust enum is adjacently tagged by `kind`. */
+export type WorkflowStep =
+  | { kind: "open_app"; app: string }
+  | { kind: "activate"; app: string; frame: string; role: string; name: string }
+  | { kind: "type_text"; app: string; frame: string; role: string; name: string; text: string }
+  | { kind: "manual"; app: string; note: string };
+
+export interface WorkflowContext {
+  start_app: string | null;
+  apps: string[];
+}
+
+export interface WorkflowOutcome {
+  app: string;
+  check_foreground: boolean;
+}
+
+export interface WorkflowRun {
+  ts: number;
+  ok: boolean;
+  error: string | null;
+}
+
+/** A saved routine and how its replays have gone. */
+export interface Workflow {
+  id: number;
+  name: string;
+  apps: string[];
+  steps: WorkflowStep[];
+  created_at: number;
+  last_run: number | null;
+  runs: number;
+  successes: number;
+  failures: number;
+  standing_yes: boolean;
+  never: boolean;
+  context: WorkflowContext;
+  outcome: WorkflowOutcome | null;
+  history: WorkflowRun[];
+}
+
+export interface RecordingView {
+  name: string;
+  apps: number;
+}
+
+export type ReplayStatus = "idle" | "running" | "waiting_manual" | "done" | "failed" | "stopped";
+
+export interface ReplayView {
+  active: boolean;
+  status: ReplayStatus;
+  workflow_id: number | null;
+  workflow_name: string | null;
+  step_index: number;
+  total_steps: number;
+  current: WorkflowStep | null;
+  error: string | null;
+}
+
+export interface WorkflowsView {
+  workflows: Workflow[];
+  recording: RecordingView | null;
+  replay: ReplayView;
 }
 
 /** Exactly what a dry run would execute. */
@@ -327,6 +416,8 @@ export interface McpToolView {
   name: string;
   description: string | null;
   permission: McpPermission;
+  /** True when the server's annotations mark the tool destructive (or leave them off). */
+  destructive: boolean;
 }
 
 /** One configured MCP server, with its runtime state and its tools. */
@@ -345,7 +436,17 @@ export interface McpCallRecord {
   server: string;
   tool: string;
   at: number;
-  outcome: "done" | "failed" | "timed out" | "blocked" | "stopped" | "unreachable";
+  outcome: "done" | "failed" | "timed out" | "blocked" | "stopped" | "unreachable" | "denied";
+}
+
+/** One call waiting for the person's approval; arguments are shown once, never logged. */
+export interface PendingMcpCall {
+  id: string;
+  server: string;
+  tool: string;
+  description: string | null;
+  arguments: Record<string, unknown>;
+  destructive: boolean;
 }
 
 export interface McpView {
@@ -566,6 +667,7 @@ export interface SetupInfo {
   mcp_file?: string;
   mcp_file_exists?: boolean;
   language: Language;
+  show_desktop_dog: boolean;
 }
 
 export type Language = "en" | "fa";
@@ -624,6 +726,9 @@ export const api = {
   },
 
   skillsState: () => invoke<SkillsState>("skills_state"),
+  privateSkillSave: (skill: { id: number | null; title: string; description: string; body: string }) =>
+    invoke<SkillsState>("private_skill_save", skill),
+  privateSkillDelete: (id: number) => invoke<SkillsState>("private_skill_delete", { id }),
   skillPolicy: (name: string, policy: SkillPolicy) => invoke<SkillsState>("skill_policy", { name, policy }),
   /** The official dialog plugin, kept here so a page still imports only `~/lib/api`. */
   async pickFolder(): Promise<string | null> {
@@ -641,6 +746,18 @@ export const api = {
   helperDryRun: (name: string, args: Record<string, string>) => invoke<HelperPreview>("helper_dry_run", { name, arguments: args }),
   helperRun: (name: string, args: Record<string, string>, confirmed: boolean) =>
     invoke<SkillOutcome>("helper_run", { name, arguments: args, confirmed }),
+  workflowsState: () => invoke<WorkflowsView>("workflows_state"),
+  workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
+  workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),
+  workflowRecordCancel: () => invoke<WorkflowsView>("workflow_record_cancel"),
+  workflowSave: (name: string, steps: WorkflowStep[]) => invoke<WorkflowsView>("workflow_save", { name, steps }),
+  workflowUpdate: (id: number, name: string, steps: WorkflowStep[]) =>
+    invoke<WorkflowsView>("workflow_update", { id, name, steps }),
+  workflowDelete: (id: number) => invoke<WorkflowsView>("workflow_delete", { id }),
+  workflowReplay: (id: number) => invoke<WorkflowsView>("workflow_replay", { id }),
+  workflowReplayContinue: () => invoke<WorkflowsView>("workflow_replay_continue"),
+  workflowReplayAbort: () => invoke<WorkflowsView>("workflow_replay_abort"),
+
   mcpState: () => invoke<McpView>("mcp_state"),
   mcpRefresh: () => invoke<McpView>("mcp_refresh"),
   mcpSetEnabled: (name: string, enabled: boolean) => invoke<McpView>("mcp_set_enabled", { name, enabled }),
@@ -648,6 +765,8 @@ export const api = {
   mcpAddServer: (server: NewMcpServer) => invoke<McpView>("mcp_add_server", { server }),
   mcpRemoveServer: (name: string) => invoke<McpView>("mcp_remove_server", { name }),
   mcpDisconnect: (name: string) => invoke<McpView>("mcp_disconnect", { name }),
+  mcpPendingCalls: () => invoke<PendingMcpCall[]>("mcp_pending_calls"),
+  mcpAnswerCall: (id: string, allow: boolean) => invoke<PendingMcpCall[]>("mcp_answer_call", { id, allow }),
 
   sensesState: () => invoke<SensesView>("senses_state"),
   sensesRefresh: () => invoke<SensesView>("senses_refresh"),
@@ -657,6 +776,7 @@ export const api = {
   sensesSetControl: (on: boolean) => invoke<SensesView>("senses_set_control", { on }),
   sensesSetListen: (on: boolean) => invoke<SensesView>("senses_set_listen", { on }),
   sensesSetCameraVision: (on: boolean) => invoke<SensesView>("senses_set_camera_vision", { on }),
+  sensesClearObservations: () => invoke<SensesView>("senses_clear_observations"),
   sensesLookScreen: () => invoke<LookResult>("senses_look_screen"),
   sensesLookCamera: () => invoke<LookResult>("senses_look_camera"),
   desktopCommand: (text: string) => invoke<SensesView>("desktop_command", { text }),
@@ -684,4 +804,5 @@ export const api = {
 
   setupInfo: () => invoke<SetupInfo>("setup_info"),
   setLanguage: (language: Language) => invoke<void>("set_language", { language }),
+  setShowDesktopDog: (on: boolean) => invoke<boolean>("set_show_desktop_dog", { on }),
 };

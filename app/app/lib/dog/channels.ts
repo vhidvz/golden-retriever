@@ -8,8 +8,10 @@
 import { CLIPS, type ClipSpec } from "./catalog";
 import type { Gaze, Posture } from "./types";
 
-/** The 20 pose channels (dog-motion.md section 2). A channel not supplied by a posture or
- * activity stays at its neutral value. */
+/** The 30 pose channels (dog-motion.md section 2): the 20 whole-body channels and the ten
+ * lower-joint channels. A channel not supplied by a posture or activity stays at its neutral
+ * value; an absent lower-joint channel is neutral 0. The standing clips omit the lower-joint
+ * channels, so their frames and pose hashes stay unchanged. */
 export interface Channels {
   /** Body height as a multiplier on the hip pivot's rest height (0.44 at adult). */
   hip: number;
@@ -26,9 +28,25 @@ export interface Channels {
   /** Foreleg swing at the shoulder; positive forward. */
   frontL: number;
   frontR: number;
+  /** Front lower joint (the elbow); positive swings the lower leg forward. Optional: an
+   * absent channel is neutral 0, and the standing clips leave it absent. */
+  frontLLower?: number;
+  frontRLower?: number;
+  /** Front paw; positive tips the paw forward. Optional: absent is 0. */
+  frontLPaw?: number;
+  frontRPaw?: number;
   /** Hind-leg swing at the hip; positive forward. */
   hindL: number;
   hindR: number;
+  /** Hind knee (the stifle); positive swings the shin forward. Optional: absent is 0. */
+  hindLLower?: number;
+  hindRLower?: number;
+  /** Hind hock; positive swings the metatarsus forward. Optional: absent is 0. */
+  hindLFoot?: number;
+  hindRFoot?: number;
+  /** Hind paw; positive tips the paw forward. Optional: absent is 0. */
+  hindLPaw?: number;
+  hindRPaw?: number;
   /** Neck angle; positive raises the neck and lifts the nose. */
   neck: number;
   /** Head pitch at the neck joint; positive lifts the nose. */
@@ -124,11 +142,21 @@ const STAND: Channels = { ...NEUTRAL };
 const SIT: Channels = {
   ...NEUTRAL,
   hip: 0.45,
-  pitch: 28.0,
+  pitch: 21.0,
   frontL: -28.0,
   frontR: -28.0,
-  hindL: 57.0,
-  hindR: 57.0,
+  frontLLower: 0.0,
+  frontRLower: -15.0,
+  frontLPaw: 0.0,
+  frontRPaw: 25.0,
+  hindL: 12.0,
+  hindR: 18.0,
+  hindLLower: -85.0,
+  hindRLower: -95.0,
+  hindLFoot: 130.0,
+  hindRFoot: 150.0,
+  hindLPaw: 0.0,
+  hindRPaw: 0.0,
   neck: -8.0,
   head: -20.0,
   tail: 10.0,
@@ -137,11 +165,21 @@ const SIT: Channels = {
 /** The sphinx (the lie dictionary), section 3. */
 const SPHINX: Channels = {
   ...NEUTRAL,
-  hip: 0.24,
+  hip: 0.28,
   frontL: 80.0,
   frontR: 80.0,
+  frontLLower: -18.0,
+  frontRLower: -15.0,
+  frontLPaw: -76.0,
+  frontRPaw: -80.0,
   hindL: 75.0,
   hindR: 75.0,
+  hindLLower: -115.0,
+  hindRLower: -115.0,
+  hindLFoot: 140.0,
+  hindRFoot: 140.0,
+  hindLPaw: 0.0,
+  hindRPaw: 0.0,
   neck: 6.0,
   head: -4.0,
   tail: 15.0,
@@ -150,12 +188,22 @@ const SPHINX: Channels = {
 /** Lying on the side, section 3: the lower legs are more bent than the upper ones. */
 const SIDE: Channels = {
   ...NEUTRAL,
-  hip: 0.4,
+  hip: 0.27,
   roll: -80.0,
   frontL: 55.0,
   frontR: 38.0,
+  frontLLower: -70.0,
+  frontRLower: -70.0,
+  frontLPaw: 30.0,
+  frontRPaw: 30.0,
   hindL: 50.0,
   hindR: 32.0,
+  hindLLower: -90.0,
+  hindRLower: -90.0,
+  hindLFoot: 115.0,
+  hindRFoot: 115.0,
+  hindLPaw: -25.0,
+  hindRPaw: -25.0,
   neck: 4.0,
   head: 12.0,
   tail: 5.0,
@@ -164,8 +212,8 @@ const SIDE: Channels = {
 // The sleep dictionaries add to the sphinx; sleep closes the eyes in every variant (section 3).
 const SLEEP_CURL: Channels = {
   ...SPHINX,
-  spineYaw: 50.0,
-  headYaw: 55.0,
+  spineYaw: 20.0,
+  headYaw: 45.0,
   neck: SPHINX.neck - 34.0,
   head: SPHINX.head - 10.0,
   tailYaw: 70.0,
@@ -249,18 +297,52 @@ function stride(spec: ClipSpec, clip: string, t: number) {
   return { gait, stepping, galloping, phase, swing, beat };
 }
 
+function legSwing(phase: number, offset: number): number {
+  return Math.sin(phase + offset);
+}
+
+/** Positive part of a swing: the leg is lifting or reaching forward, so its joints flex. */
+function liftPart(value: number): number {
+  return Math.max(0, value);
+}
+
 function applyGait(pose: Channels, spec: ClipSpec, clip: string, t: number): void {
   const { gait, stepping, galloping, phase, swing, beat } = stride(spec, clip, t);
   if (stepping === 0) return;
-  pose.frontL += swing * Math.sin(phase + beat[0]);
-  pose.frontR += swing * Math.sin(phase + beat[1]);
-  pose.hindL += swing * Math.sin(phase + beat[2]);
-  pose.hindR += swing * Math.sin(phase + beat[3]);
-  // Bounce peaks twice per cycle; the gallop adds one nod; the neck bobs at twice the stride.
-  pose.lift +=
-    (0.012 + 0.03 * clamp(gait - 1, 0, 1)) * stepping * Math.abs(Math.sin(phase));
-  pose.pitch += 6 * galloping * Math.sin(phase);
-  pose.neck += 3 * Math.min(gait, 1) * Math.sin(2 * phase);
+  const lift = clamp(gait, 0.4, 1.8);
+  const frontL = legSwing(phase, beat[0]);
+  const frontR = legSwing(phase, beat[1]);
+  const hindL = legSwing(phase, beat[2]);
+  const hindR = legSwing(phase, beat[3]);
+  pose.frontL += swing * frontL;
+  pose.frontR += swing * frontR;
+  pose.hindL += swing * hindL;
+  pose.hindR += swing * hindR;
+
+  // Articulate the lower chains with the same cycle: the elbow, knee, hock and paw flex while
+  // a leg is lifted through its swing and extend again as it reaches for the ground. The
+  // phases lead the hip slightly, so the leg folds before it swings forward instead of moving
+  // as one straight stick.
+  pose.frontLLower = (pose.frontLLower ?? 0) - 16 * lift * liftPart(legSwing(phase, beat[0] - 0.45));
+  pose.frontRLower = (pose.frontRLower ?? 0) - 16 * lift * liftPart(legSwing(phase, beat[1] - 0.45));
+  pose.frontLPaw = (pose.frontLPaw ?? 0) + 10 * lift * liftPart(legSwing(phase, beat[0] - 0.9));
+  pose.frontRPaw = (pose.frontRPaw ?? 0) + 10 * lift * liftPart(legSwing(phase, beat[1] - 0.9));
+  pose.hindLLower = (pose.hindLLower ?? 0) - 24 * lift * liftPart(legSwing(phase, beat[2] - 0.5));
+  pose.hindRLower = (pose.hindRLower ?? 0) - 24 * lift * liftPart(legSwing(phase, beat[3] - 0.5));
+  pose.hindLFoot = (pose.hindLFoot ?? 0) + 28 * lift * liftPart(legSwing(phase, beat[2] - 0.95));
+  pose.hindRFoot = (pose.hindRFoot ?? 0) + 28 * lift * liftPart(legSwing(phase, beat[3] - 0.95));
+  pose.hindLPaw = (pose.hindLPaw ?? 0) + 10 * lift * liftPart(legSwing(phase, beat[2] - 1.3));
+  pose.hindRPaw = (pose.hindRPaw ?? 0) + 10 * lift * liftPart(legSwing(phase, beat[3] - 1.3));
+
+  // Weight transfer: the body rises a little at each push, sways over the supporting side and
+  // the spine/neck counter it so the head stays level. The gallop adds one longer nose nod.
+  const bounce = 0.5 - 0.5 * Math.cos(2 * phase);
+  pose.lift += (0.010 + 0.025 * clamp(gait - 1, 0, 1)) * stepping * bounce;
+  pose.pitch += 5 * galloping * Math.sin(phase) + 1.2 * Math.min(gait, 1) * Math.sin(2 * phase + 0.4);
+  pose.roll += 1.8 * Math.min(gait, 1.5) * Math.sin(phase + 0.3);
+  pose.spineYaw += 2.6 * Math.min(gait, 1.2) * Math.sin(phase + 0.2);
+  pose.neck += 2.8 * Math.min(gait, 1) * Math.sin(2 * phase + 0.7);
+  pose.head += -1.8 * Math.min(gait, 1) * Math.sin(2 * phase + 0.4);
 }
 
 /**
@@ -363,8 +445,8 @@ function applyClipRecipe(
       break;
     case "play_bow":
       pose.pitch += -26;
-      pose.frontL += 104;
-      pose.frontR += 104;
+      pose.frontL += 62;
+      pose.frontR += 62;
       pose.hindL += 26;
       pose.hindR += 26;
       pose.neck += 14;
@@ -378,8 +460,8 @@ function applyClipRecipe(
     case "stretch": {
       const reach = smoothstep(0, 0.25, progress) * (1 - smoothstep(0.8, 1, progress));
       pose.pitch += -24;
-      pose.frontL += 100;
-      pose.frontR += 100;
+      pose.frontL += 70;
+      pose.frontR += 70;
       pose.hindL += 24;
       pose.hindR += 24;
       pose.neck += 10;
@@ -417,16 +499,42 @@ function applyClipRecipe(
     case "scratch_l":
     case "scratch_r": {
       const left = clip === "scratch_l";
-      pose.roll += left ? 9 : -9;
-      pose.neck += -15;
+      const wave = TAU * progress;
+      const stroke = Math.sin(wave);
+      const follow = Math.sin(wave + 0.85);
+      // The supporting side braces while the other leg lifts and scratches: the torso leans
+      // away from the working leg and rolls back with each stroke; the head tilts toward it.
+      pose.roll += (left ? 7 : -7) + (left ? 2.4 : -2.4) * stroke;
+      pose.spineYaw += (left ? -5 : 5) + (left ? 2.2 : -2.2) * follow;
+      pose.pitch += 2.2 * Math.sin(wave + 0.5);
+      pose.neck += -15 + 2.2 * follow;
       pose.headTilt += left ? 24 : -24;
+      pose.head += 2.5 * Math.sin(wave + 1.1);
       pose.eyes = Math.min(pose.eyes, 0.5);
       pose.jaw += 0.12;
-      const scratch = 15 * Math.sin(36 * t);
-      // The document says the leg is *at* 150 degrees, not 150 on top of the sit dictionary.
-      if (left) pose.hindL = 150 + scratch;
-      else pose.hindR = 150 + scratch;
-      pose.head += 2 * Math.sin(36 * t);
+      // Hip lifts the leg beside the chest; the knee and hock open and close in sequence so
+      // the paw scrapes instead of the whole leg rotating as one piece.
+      // Geometry from the rig: hip about 108 degrees brings the stifle to the flank, with the
+      // hock and paw reaching the shoulder; the knee and hock flex in sequence for the scrape.
+      const hip = 108 + 7 * stroke;
+      const knee = -25 + 12 * Math.sin(wave + 0.75);
+      const hock = 62 - 18 * Math.sin(wave + 1.45);
+      const paw = 22 * Math.sin(wave + 0.25);
+      if (left) {
+        pose.hindL = hip;
+        pose.hindLLower = knee;
+        pose.hindLFoot = hock;
+        pose.hindLPaw = paw;
+        pose.frontL -= 4 * Math.abs(stroke);
+        pose.frontR += 2.5 * Math.abs(stroke);
+      } else {
+        pose.hindR = hip;
+        pose.hindRLower = knee;
+        pose.hindRFoot = hock;
+        pose.hindRPaw = paw;
+        pose.frontR -= 4 * Math.abs(stroke);
+        pose.frontL += 2.5 * Math.abs(stroke);
+      }
       break;
     }
     case "groom_paw":
@@ -696,12 +804,156 @@ function applyQuickLayers(
   pose.faceViewer = clamp(pose.faceViewer, 0, 1);
 }
 
+/** Blend two poses. The union of their keys is kept, so a transition into a posture with
+ * lower-joint channels carries them in: a key absent from one side lerps from its neutral 0. */
 function blendPose(a: Channels, b: Channels, weight: number): Channels {
   const out = {} as Channels;
-  for (const key of Object.keys(a) as (keyof Channels)[]) {
-    out[key] = lerp(a[key], b[key], weight);
+  const keys = new Set([...Object.keys(a), ...Object.keys(b)]) as Set<keyof Channels>;
+  for (const key of keys) {
+    out[key] = lerp(a[key] ?? 0, b[key] ?? 0, weight);
   }
   return out;
+}
+
+function poseWith(overrides: Partial<Channels>): Channels {
+  return { ...NEUTRAL, ...overrides };
+}
+
+/** A crouch between standing and sitting: weight moves forward, hocks and knees start folding
+ * while the front paws stay planted. */
+const CROUCH = poseWith({
+  hip: 0.78,
+  pitch: 12,
+  frontL: -14,
+  frontR: -14,
+  frontLLower: -8,
+  frontRLower: -8,
+  frontLPaw: 4,
+  frontRPaw: 8,
+  hindL: 10,
+  hindR: 14,
+  hindLLower: -45,
+  hindRLower: -50,
+  hindLFoot: 75,
+  hindRFoot: 85,
+  neck: -3,
+  head: -8,
+  tail: 12,
+});
+
+/** Between sitting and lying: the chest lowers while the front legs stretch forward to meet
+ * the floor and the hindquarters settle under the body. */
+const LOWER_FRONT = poseWith({
+  hip: 0.34,
+  pitch: 8,
+  frontL: 30,
+  frontR: 30,
+  frontLLower: -4,
+  frontRLower: -6,
+  frontLPaw: -20,
+  frontRPaw: -22,
+  hindL: 35,
+  hindR: 40,
+  hindLLower: -105,
+  hindRLower: -110,
+  hindLFoot: 138,
+  hindRFoot: 142,
+  neck: 0,
+  head: -8,
+  tail: 14,
+});
+
+/** Between the sphinx and the side: the legs tuck before the torso rolls over. */
+const SIDE_PREP = poseWith({
+  hip: 0.30,
+  roll: -35,
+  frontL: 60,
+  frontR: 46,
+  frontLLower: -45,
+  frontRLower: -45,
+  frontLPaw: -20,
+  frontRPaw: -20,
+  hindL: 60,
+  hindR: 46,
+  hindLLower: -95,
+  hindRLower: -95,
+  hindLFoot: 125,
+  hindRFoot: 125,
+  neck: 3,
+  head: 4,
+  tail: 10,
+});
+
+interface KeyPose {
+  at: number;
+  pose: Channels;
+}
+
+/** Staged key poses for the drawn transitions. Each starts and ends exactly at its posture
+ * dictionary; the intermediate poses carry the weight shift and the limb support that a single
+ * linear blend of the two dictionaries loses. */
+const TRANSITION_KEYS: Record<string, KeyPose[]> = {
+  stand_to_sit: [
+    { at: 0, pose: STAND },
+    { at: 0.35, pose: CROUCH },
+    { at: 1, pose: SIT },
+  ],
+  sit_to_stand: [
+    { at: 0, pose: SIT },
+    { at: 0.55, pose: CROUCH },
+    { at: 1, pose: STAND },
+  ],
+  stand_to_lie: [
+    { at: 0, pose: STAND },
+    { at: 0.24, pose: CROUCH },
+    { at: 0.52, pose: SIT },
+    { at: 0.80, pose: LOWER_FRONT },
+    { at: 1, pose: SPHINX },
+  ],
+  lie_to_stand: [
+    { at: 0, pose: SPHINX },
+    { at: 0.20, pose: LOWER_FRONT },
+    { at: 0.48, pose: SIT },
+    { at: 0.76, pose: CROUCH },
+    { at: 1, pose: STAND },
+  ],
+  sit_to_lie: [
+    { at: 0, pose: SIT },
+    { at: 0.42, pose: LOWER_FRONT },
+    { at: 1, pose: SPHINX },
+  ],
+  lie_to_sit: [
+    { at: 0, pose: SPHINX },
+    { at: 0.58, pose: LOWER_FRONT },
+    { at: 1, pose: SIT },
+  ],
+  lie_to_sleep_side: [
+    { at: 0, pose: SPHINX },
+    { at: 0.36, pose: SIDE_PREP },
+    { at: 1, pose: SIDE },
+  ],
+  sleep_side_to_lie: [
+    { at: 0, pose: SIDE },
+    { at: 0.64, pose: SIDE_PREP },
+    { at: 1, pose: SPHINX },
+  ],
+};
+
+function transitionPose(from: Posture, to: Posture, clip: string, progress: number): Channels {
+  const endPose = posturePose(to);
+  const keys = TRANSITION_KEYS[clip];
+  if (!keys) return blendPose(posturePose(from), endPose, smoothstep(0, 1, progress));
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    const a = keys[i]!;
+    const b = keys[i + 1]!;
+    if (progress <= b.at) {
+      const local = smoothstep(0, 1, (progress - a.at) / Math.max(1e-6, b.at - a.at));
+      // Keep the full lower-joint key set present from the very first frame (the postures it
+      // blends toward have those keys), with an absent side at zero.
+      return blendPose(blendPose(a.pose, b.pose, local), endPose, 0);
+    }
+  }
+  return { ...keys[keys.length - 1]!.pose };
 }
 
 /**
@@ -727,11 +979,7 @@ export function applyActivity(
   let pose: Channels;
   if (transition) {
     const progress = clamp(t / spec.seconds, 0, 1);
-    pose = blendPose(
-      posturePose(transition[1] as Posture),
-      posturePose(transition[2] as Posture),
-      smoothstep(0, 1, progress),
-    );
+    pose = transitionPose(transition[1] as Posture, transition[2] as Posture, clip, progress);
   } else if (look) {
     pose = posturePose(spec.posture);
   } else if (clip === "lie_side" || clip === "roll") {

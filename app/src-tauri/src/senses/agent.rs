@@ -150,7 +150,19 @@ async fn ask_model(
 /// One image-description request through the same route, usage recording and cancellation
 /// path as a plan round. Used by the screen and camera look commands.
 pub(crate) async fn describe(state: &AppState, route: Route, model: &str, prompt: &str, images: Vec<String>) -> Result<String, String> {
-    let cancel = Arc::new(tokio::sync::Notify::new());
+    describe_with_cancel(state, route, model, prompt, images, Arc::new(tokio::sync::Notify::new())).await
+}
+
+/// The same description request with the caller's cancellation signal, so a background glance
+/// stops at once when privacy turns on or its sense is switched off mid-call.
+pub(crate) async fn describe_with_cancel(
+    state: &AppState,
+    route: Route,
+    model: &str,
+    prompt: &str,
+    images: Vec<String>,
+    cancel: Arc<tokio::sync::Notify>,
+) -> Result<String, String> {
     let id = uuid::Uuid::new_v4().to_string();
     ask_model(state, route, model, prompt, images, cancel, &id).await.map_err(|failure| failure.code)
 }

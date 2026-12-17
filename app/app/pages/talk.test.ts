@@ -12,6 +12,7 @@ const apiMock = vi.hoisted(() => ({
   aiCancel: vi.fn(),
   trainingFeedback: vi.fn(),
   memoryForget: vi.fn(),
+  helperRun: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -23,6 +24,7 @@ vi.mock("~/lib/api", () => ({
     aiCancel: apiMock.aiCancel,
     trainingFeedback: apiMock.trainingFeedback,
     memoryForget: apiMock.memoryForget,
+    helperRun: apiMock.helperRun,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -289,6 +291,48 @@ describe("Talk", () => {
     wrapper.unmount();
   });
 
+  it("shows why no answer came when the chosen model is no longer offered, and drops it", async () => {
+    const stale = {
+      ...OVERVIEW,
+      local: { ...OVERVIEW.local, models: OVERVIEW.local.models.filter((m) => m.name !== "llama3:8b") },
+    };
+    apiMock.talk.mockImplementation((_text, _history, _target, _id, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "model_gone", required_micro_usd: null });
+      return Promise.resolve({ heard: heard("unknown"), answer: null });
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    expect((wrapper.find("select").element as HTMLSelectElement).value).toBe("local:llama3:8b");
+
+    apiMock.aiOverview.mockResolvedValue(stale);
+    await send(wrapper, "tell me something");
+    await flushPromises();
+    await flushPromises();
+
+    expect(apiMock.aiOverview).toHaveBeenCalledTimes(2);
+    expect(wrapper.find("[role='alert']").text()).toContain("This model is no longer offered");
+    expect((wrapper.find("select").element as HTMLSelectElement).value).toBe("");
+    wrapper.unmount();
+  });
+
+  it("clears the polite region once the answer has been announced", async () => {
+    apiMock.talk.mockResolvedValue({ heard: heard("unknown"), answer: "Arrived whole." });
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    vi.useFakeTimers();
+    try {
+      await send(wrapper, "hello there");
+      expect(wrapper.find("[aria-live='polite']").text()).toContain("Arrived whole.");
+      vi.advanceTimersByTime(1600);
+      await flushPromises();
+      expect(wrapper.find("[aria-live='polite']").text()).toBe("");
+    } finally {
+      vi.useRealTimers();
+      wrapper.unmount();
+    }
+  });
+
   it("announces an answer that arrives whole, without streaming", async () => {
     apiMock.talk.mockResolvedValue({ heard: heard("unknown"), answer: "Arrived whole." });
 
@@ -409,6 +453,67 @@ describe("Talk", () => {
     expect(text).toContain("See it in Notices.");
     const link = wrapper.findAll("a").find((anchor) => anchor.text() === "See it in Notices.");
     expect(link?.attributes("href")).toContain("notices");
+    wrapper.unmount();
+  });
+
+  it("shows a helper's exact command, waits for approval, and runs it on yes", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("task_waiting", { heard: { kind: "task", detail: { request: "run my echo helper", skill: "run_helper", argument: "echo" } } }),
+      answer: null,
+      task: {
+        state: "helper_waiting",
+        helper: "echo",
+        arguments: { word: "hello" },
+        preview: { helper: "echo", argv: ["/usr/bin/echo", "hello"], cwd: "/home/person/.local/share/buddy", sandbox: false, risk: "changes", verify: null },
+      },
+    });
+    apiMock.helperRun.mockResolvedValue({
+      state: "done",
+      result: { skill: "run_helper", ok: true, code: "helper_ran", data: {}, detail: "hello", can_undo: false },
+    });
+
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "run my echo helper to say hello");
+
+    expect(wrapper.text()).toContain("He is waiting for your answer.");
+    expect(wrapper.text()).toContain("Run this helper?");
+    expect(wrapper.text()).toContain("/usr/bin/echo hello");
+    expect(wrapper.text()).toContain("Risk: Changes things");
+    expect(apiMock.helperRun).not.toHaveBeenCalled();
+
+    const run = wrapper.findAll("button").find((button) => button.text() === "Run helper");
+    expect(run).toBeDefined();
+    await run!.trigger("click");
+    await flushPromises();
+    expect(apiMock.helperRun).toHaveBeenCalledWith("echo", { word: "hello" }, true);
+    expect(wrapper.find(".confirm").exists()).toBe(false);
+    expect(wrapper.text()).toContain("hello");
+    wrapper.unmount();
+  });
+
+  it("lets the person cancel a helper proposal without running it", async () => {
+    apiMock.talk.mockResolvedValue({
+      heard: heard("task_waiting", { heard: { kind: "task", detail: { request: "run my echo helper", skill: "run_helper", argument: "echo" } } }),
+      answer: null,
+      task: {
+        state: "helper_waiting",
+        helper: "echo",
+        arguments: { word: "hello" },
+        preview: { helper: "echo", argv: ["/usr/bin/echo", "hello"], cwd: "/home/person/.local/share/buddy", sandbox: false, risk: "changes", verify: null },
+      },
+    });
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+    await send(wrapper, "run my echo helper to say hello");
+
+    const cancel = wrapper.findAll("button").find((button) => button.text() === "Cancel");
+    expect(cancel).toBeDefined();
+    await cancel!.trigger("click");
+    await flushPromises();
+    expect(apiMock.helperRun).not.toHaveBeenCalled();
+    expect(wrapper.find(".confirm").exists()).toBe(false);
+    expect(wrapper.text()).toContain("Cancelled. Nothing ran.");
     wrapper.unmount();
   });
 

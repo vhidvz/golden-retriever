@@ -1,8 +1,11 @@
 //! The overlay: a transparent strip along the bottom of the primary screen's work area (above
 //! the Windows taskbar), always on top and click-through, where he lives.
 //!
-//! Click-through is whole-window for now: he cannot be petted or dragged on the desktop
-//! until per-pixel hit testing is designed (status.md). The panel offers every interaction.
+//! He can be petted (a click), dragged (a drag) and right-clicked on the desktop. The window
+//! stays click-through everywhere except a hit box around his visible body: on Linux the GTK
+//! window input shape is that box (which works on X11 and Wayland alike), and on Windows the
+//! pointer is polled and ignore-cursor-events is toggled over the same box. The panel still
+//! offers every interaction and works if the platform cannot report the pointer position.
 //!
 //! Linux and Windows are both supported platforms, equally (D-043). Windows places the strip
 //! exactly; Wayland lets no client choose its own position, so on a Wayland session the
@@ -10,13 +13,205 @@
 //! not ported (status.md).
 
 use crate::AppState;
+use crate::error::CmdError;
+use crate::log::info;
 use anyhow::{Context, Result};
-use buddy_core::Settings;
+use buddy_core::{Activity, Command, Settings, StateMsg};
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, WebviewWindowBuilder};
+use std::time::Duration;
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindowBuilder};
 
 /// Room above his standing height, in logical pixels, for ears, jumps and a raised tail.
 const HEADROOM: f64 = 80.0;
+/// How often the Windows interaction loop checks whether the pointer is over him.
+#[cfg(not(target_os = "linux"))]
+const POINTER_POLL: Duration = Duration::from_millis(50);
+
+/// The body hit box in window-local CSS pixels: `(left, top, right, bottom)`, or `None` when
+/// the dog is hidden or ducked. Shared by the Windows pointer test and the Linux input shape,
+/// so both interaction paths agree.
+pub fn hit_box(width_css: f64, height_css: f64, state: &StateMsg) -> Option<(f64, f64, f64, f64)> {
+    if state.hidden || state.ducked || width_css <= 0.0 || height_css <= 0.0 {
+        return None;
+    }
+    let body = (state.size_px * state.scale).max(24.0);
+    let length = body * 1.35;
+    let margin = length * 0.6;
+    let center = margin + state.x_frac * (width_css - 2.0 * margin).max(1.0);
+    let ground = height_css - 4.0;
+    let (top, half_width) = match state.activity {
+        Activity::Sleep | Activity::Lie => (ground - body * 0.62, body * 0.72),
+        Activity::Sit => (ground - body * 0.88, body * 0.62),
+        _ => (ground - body * 1.08, body * 0.64),
+    };
+    Some((center - half_width, top, center + half_width, ground + 6.0))
+}
+
+/// Whether a pointer at `(cursor_x, cursor_y)` in physical screen coordinates is over the dog.
+/// The window's top-left is `(window_x, window_y)` in the same coordinates; `scale` converts
+/// physical pixels to the window's logical/CSS pixels. A hidden or ducked dog is never hit.
+#[cfg(any(not(target_os = "linux"), test))]
+#[allow(clippy::too_many_arguments)]
+pub fn screen_hit(cursor_x: f64, cursor_y: f64, window_x: f64, window_y: f64, scale: f64, width_css: f64, height_css: f64, state: &StateMsg) -> bool {
+    if scale <= 0.0 {
+        return false;
+    }
+    let Some((left, top, right, bottom)) = hit_box(width_css, height_css, state) else {
+        return false;
+    };
+    let local_x = (cursor_x - window_x) / scale;
+    let local_y = (cursor_y - window_y) / scale;
+    if local_x < 0.0 || local_y < 0.0 || local_x > width_css || local_y > height_css {
+        return false;
+    }
+    local_x >= left && local_x <= right && local_y >= top && local_y <= bottom
+}
+
+/// The input region rectangle for the Linux GTK window, in widget-local pixels. While a drag
+/// is active the whole strip accepts moves so a fast pointer cannot leave the shaped region;
+/// otherwise only the body box does, and a hidden or ducked dog leaves a 1×1 empty region.
+fn input_region(rect: Option<(f64, f64, f64, f64)>, width_css: f64, height_css: f64, dragging: bool) -> (i32, i32, i32, i32) {
+    if dragging {
+        return (0, 0, width_css.ceil().max(1.0) as i32, height_css.ceil().max(1.0) as i32);
+    }
+    let Some((left, top, right, bottom)) = rect else {
+        return (0, 0, 1, 1);
+    };
+    let pad = 4.0;
+    let x = (left - pad).max(0.0).floor() as i32;
+    let y = (top - pad).max(0.0).floor() as i32;
+    let w = ((right - left) + 2.0 * pad).ceil().max(1.0) as i32;
+    let h = ((bottom - top) + 2.0 * pad).ceil().max(1.0) as i32;
+    (x, y, w, h)
+}
+
+/// Keeps the overlay click-through everywhere except over the dog.
+///
+/// On Linux the window's own input shape is a rectangle around the rendered body (GTK input
+/// shapes work on both X11 and Wayland): pointer events arrive only inside that region and the
+/// rest of the strip stays click-through, without needing a global pointer position — which
+/// Wayland does not expose. On Windows, and any platform without GTK shapes, the pointer is
+/// polled and ignore-cursor-events toggled over the same hit box.
+pub async fn interaction_loop(app: AppHandle) {
+    #[cfg(target_os = "linux")]
+    {
+        let mut last_region: Option<(i32, i32, i32, i32)> = None;
+        loop {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let Some(window) = app.get_webview_window("overlay") else {
+                last_region = None;
+                continue;
+            };
+            let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+            let status = state.life.status();
+            let Ok(size) = window.inner_size() else { continue };
+            let scale = window.scale_factor().unwrap_or(1.0);
+            let width_css = f64::from(size.width) / scale;
+            let height_css = f64::from(size.height) / scale;
+            let rect = hit_box(width_css, height_css, &status.state);
+            let region = input_region(rect, width_css, height_css, status.state.being_dragged);
+            if last_region == Some(region) {
+                continue;
+            }
+            let was_empty = last_region.is_none_or(|r| r.2 <= 1 && r.3 <= 1);
+            let now_empty = region.2 <= 1 && region.3 <= 1;
+            if was_empty != now_empty {
+                info!(
+                    "overlay input region {} at {:?} (window {}x{} css, scale {})",
+                    if now_empty { "empty" } else { "dog" },
+                    region,
+                    width_css,
+                    height_css,
+                    scale
+                );
+            }
+            last_region = Some(region);
+            let (x, y, w, h) = region;
+            let target = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                use gtk::prelude::WidgetExt;
+                if let Ok(gtk_window) = target.gtk_window() {
+                    let area = gtk::cairo::RectangleInt::new(x, y, w, h);
+                    let clip = gtk::cairo::Region::create_rectangle(&area);
+                    gtk_window.input_shape_combine_region(Some(&clip));
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let mut ignoring = true;
+        loop {
+            tokio::time::sleep(POINTER_POLL).await;
+            let Some(window) = app.get_webview_window("overlay") else {
+                ignoring = true;
+                continue;
+            };
+            let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+            let status = state.life.status();
+            let over = (|| -> Option<bool> {
+                let position = window.outer_position().ok()?;
+                let scale = window.scale_factor().ok()?;
+                let size = window.inner_size().ok()?;
+                let cursor = window.cursor_position().ok()?;
+                Some(screen_hit(
+                    cursor.x,
+                    cursor.y,
+                    f64::from(position.x),
+                    f64::from(position.y),
+                    scale,
+                    f64::from(size.width) / scale,
+                    f64::from(size.height) / scale,
+                    &status.state,
+                ))
+            })()
+            .unwrap_or(false);
+            let want_ignore = !over;
+            if want_ignore != ignoring && window.set_ignore_cursor_events(want_ignore).is_ok() {
+                ignoring = want_ignore;
+            }
+        }
+    }
+}
+
+/// A click on the desktop dog: the same pet action as the Home page and the tray.
+#[tauri::command]
+pub fn overlay_pet(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), CmdError> {
+    info!("overlay pet");
+    state.life.apply(&app, Command::Pet);
+    Ok(())
+}
+
+/// Moves him with the pointer while dragging; the value is his position on the strip (0..1).
+#[tauri::command]
+pub fn overlay_drag(app: AppHandle, state: State<'_, Arc<AppState>>, x_frac: f64) -> Result<(), CmdError> {
+    if !x_frac.is_finite() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    state.life.apply(&app, Command::DragTo { x_frac: x_frac.clamp(0.0, 1.0) });
+    Ok(())
+}
+
+/// Opens the desktop dog's right-click menu at the pointer.
+#[tauri::command]
+pub fn overlay_context_menu(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), CmdError> {
+    let window = app.get_webview_window("overlay").ok_or_else(|| CmdError::new("internal"))?;
+    let menu = crate::tray::context_menu(&app, &state).map_err(|error| {
+        crate::log::warning!("could not build the dog menu: {error}");
+        CmdError::new("internal")
+    })?;
+    window.popup_menu(&menu).map_err(|error| {
+        crate::log::warning!("could not open the dog menu: {error}");
+        CmdError::new("internal")
+    })
+}
+
+/// Ends a drag on the desktop, letting him settle where he was put.
+#[tauri::command]
+pub fn overlay_drop(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), CmdError> {
+    state.life.apply(&app, Command::DragEnd);
+    Ok(())
+}
 
 /// Whether the desktop dog exists this run (D-039). The setting is the only input; it is
 /// read at launch, so a change takes effect on the next start.
@@ -28,10 +223,20 @@ pub fn wanted(settings: &Settings) -> bool {
 /// `"create": false`, so Tauri does not build it at startup; when the desktop dog is off
 /// this is never called and no window, page or drawing loop exists at all.
 pub fn spawn(app: &AppHandle) -> Result<()> {
+    if app.get_webview_window("overlay").is_some() {
+        return place(app);
+    }
     let config = app.config().app.windows.iter().find(|w| w.label == "overlay").cloned().context("the overlay window is not configured")?;
     let builder = WebviewWindowBuilder::from_config(app, &config).context("the overlay window could not be created")?;
     builder.build().context("the overlay window could not be created")?;
     place(app)
+}
+
+/// Removes the overlay window (the settings switch turned the desktop dog off).
+pub fn remove(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("overlay") {
+        let _ = window.destroy();
+    }
 }
 
 pub fn place(app: &AppHandle) -> Result<()> {
@@ -49,13 +254,21 @@ pub fn place(app: &AppHandle) -> Result<()> {
     let scale = monitor.scale_factor();
     let size_px = state.life.status().state.size_px;
     let height = (((size_px + HEADROOM) * scale).round() as u32).min(area.size.height);
+    // On Wayland a non-resizable toplevel carries fixed min/max hints, so the compositor
+    // ignores set_size; lift them for the placement, then restore the fixed strip size.
+    let _ = window.set_resizable(true);
     window.set_size(PhysicalSize::new(area.size.width, height))?;
     let top = area.position.y + i32::try_from(area.size.height - height).unwrap_or(0);
     window.set_position(PhysicalPosition::new(area.position.x, top))?;
+    let _ = window.set_resizable(false);
     // Shown first: on Linux a window that was never shown has no surface to make
     // click-through, and the windowing layer panics (found by the smoke run).
     window.show()?;
     window.set_ignore_cursor_events(true)?;
+    info!(
+        "overlay placed at ({}, {}) {}x{} on monitor {}x{} scale {}",
+        area.position.x, top, area.size.width, height, area.size.width, area.size.height, scale
+    );
     state.life.set_walk_width(f64::from(area.size.width) / scale);
     Ok(())
 }
@@ -64,11 +277,87 @@ pub fn place(app: &AppHandle) -> Result<()> {
 mod tests {
     use super::*;
 
-    // D-039: the only decision behind the overlay window is the setting, and its default
-    // (asserted in `buddy-core`) keeps the dog off the desktop.
+    // The only decision behind the overlay window is the setting; the new body is shown by
+    // default (D-046) and an explicit false keeps him in the panel only.
     #[test]
     fn the_overlay_is_wanted_only_when_the_setting_is_on() {
-        assert!(!wanted(&Settings::default()), "off by default (D-039)");
-        assert!(wanted(&Settings { show_desktop_dog: true, ..Settings::default() }), "the setting restores him");
+        assert!(wanted(&Settings::default()), "shown by default (D-046)");
+        assert!(!wanted(&Settings { show_desktop_dog: false, ..Settings::default() }), "the setting hides him");
+    }
+
+    fn state(activity: Activity, x_frac: f64) -> StateMsg {
+        let mut s = StateMsg {
+            name: "Rex".into(),
+            activity,
+            variant: 0,
+            intensity: 0.0,
+            started: 0.0,
+            planned_secs: 0.0,
+            seed: 1,
+            x_frac,
+            speed_px: 0.0,
+            facing: 1,
+            hidden: false,
+            privacy: false,
+            quiet: false,
+            growth: 1.0,
+            scale: 1.0,
+            stage: buddy_core::Stage::Mature,
+            age_days: 100.0,
+            size_px: 200.0,
+            valence: 0.0,
+            arousal: 0.0,
+            sleepiness: 0.0,
+            confusion: 0.0,
+            being_dragged: false,
+            ducked: false,
+            user_here: true,
+            food_out: false,
+            water_out: false,
+            load: 0.0,
+        };
+        s.x_frac = x_frac;
+        s
+    }
+
+    #[test]
+    fn the_hit_box_follows_the_dog_and_stays_click_through_around_it() {
+        let s = state(Activity::Stand, 0.5);
+        let width = 1000.0;
+        let height = 300.0;
+        // At x_frac 0.5 the body is centred at 500 CSS px, standing on the ground at 296.
+        assert!(screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &s));
+        assert!(!screen_hit(20.0, 200.0, 0.0, 0.0, 1.0, width, height, &s), "far to the side is click-through");
+        assert!(!screen_hit(500.0, 20.0, 0.0, 0.0, 1.0, width, height, &s), "above his head is click-through");
+        // The same window at 2x display scale uses physical pointer coordinates.
+        assert!(screen_hit(1000.0, 400.0, 0.0, 0.0, 2.0, width, height, &s));
+        assert!(!screen_hit(1700.0, 400.0, 0.0, 0.0, 2.0, width, height, &s));
+        // A hidden or ducked dog never takes a click.
+        let mut hidden = state(Activity::Stand, 0.5);
+        hidden.hidden = true;
+        assert!(!screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &hidden));
+        let mut ducked = state(Activity::Stand, 0.5);
+        ducked.ducked = true;
+        assert!(!screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &ducked));
+        // A lying dog's transparent upper frame is not hit, but his body near the ground is.
+        let lying = state(Activity::Lie, 0.5);
+        assert!(!screen_hit(500.0, 150.0, 0.0, 0.0, 1.0, width, height, &lying));
+        assert!(screen_hit(500.0, 270.0, 0.0, 0.0, 1.0, width, height, &lying));
+        // The box moves with his x_frac.
+        let left = state(Activity::Stand, 0.1);
+        assert!(screen_hit(150.0, 200.0, 0.0, 0.0, 1.0, width, height, &left));
+        assert!(!screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &left));
+    }
+
+    #[test]
+    fn the_input_region_is_the_body_box_or_empty_and_full_while_dragging() {
+        let s = state(Activity::Stand, 0.5);
+        let (left, top, right, bottom) = hit_box(1000.0, 300.0, &s).unwrap();
+        let (x, y, w, h) = input_region(Some((left, top, right, bottom)), 1000.0, 300.0, false);
+        assert!(x >= 0 && y >= 0 && w > 0 && h > 0);
+        assert!(f64::from(x) <= left && f64::from(y) <= top);
+        assert!(f64::from(x + w) >= right && f64::from(y + h) >= bottom);
+        assert_eq!(input_region(None, 1000.0, 300.0, false), (0, 0, 1, 1), "hidden/ducked leaves a click-through 1x1 region");
+        assert_eq!(input_region(Some((left, top, right, bottom)), 1000.0, 300.0, true), (0, 0, 1000, 300), "a drag keeps events even at the edge");
     }
 }

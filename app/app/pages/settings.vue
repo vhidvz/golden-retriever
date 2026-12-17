@@ -11,6 +11,7 @@ const LANGUAGES: Array<{ code: Language; label: string }> = [
 
 const { lang, t, setLanguage } = useI18n();
 const info = ref<SetupInfo | null>(null);
+const dogError = ref(false);
 
 /** The sentence for a known invalid reason; the raw reason code never reaches the person. */
 const paymentSetupDetail = computed(() => {
@@ -18,6 +19,19 @@ const paymentSetupDetail = computed(() => {
   if (setup?.state !== "invalid") return null;
   return t.value.settings.setupReason[setup.reason] ?? null;
 });
+
+async function toggleDog(event: Event): Promise<void> {
+  const input = event.target as HTMLInputElement;
+  const wanted = input.checked;
+  dogError.value = false;
+  try {
+    const saved = await api.setShowDesktopDog(wanted);
+    if (info.value) info.value.show_desktop_dog = saved;
+  } catch {
+    dogError.value = true;
+    input.checked = info.value?.show_desktop_dog ?? !wanted;
+  }
+}
 
 onMounted(() => {
   api
@@ -48,6 +62,17 @@ onMounted(() => {
         {{ language.label }}
       </button>
     </div>
+  </section>
+
+  <section v-if="info" class="card">
+    <h2>{{ t.settings.desktopDog }}</h2>
+    <label class="inline">
+      <input type="checkbox" :checked="info.show_desktop_dog" @change="toggleDog" />
+      {{ t.settings.desktopDogShow }}
+    </label>
+    <p class="muted small">{{ t.settings.desktopDogHint }}</p>
+    <p v-if="dogError" role="alert" class="warn small">{{ t.settings.desktopDogError }}</p>
+    <p class="muted small">{{ t.settings.credits }}</p>
   </section>
 
   <section v-if="info" class="card">

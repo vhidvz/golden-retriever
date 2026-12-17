@@ -12,7 +12,7 @@ import type { DrawFrame } from "~/lib/dog/plan";
 import type { AssetSet, DogEvent, Manifest, Shot } from "~/lib/dog/types";
 import { drawVectorDog } from "~/lib/dog/vector";
 import { createSoundLoader, DogVoice } from "~/lib/dog/voice";
-import { easeX, targetX } from "~/lib/frame";
+import { easeX, groundY, targetX } from "~/lib/frame";
 
 /**
  * `devFixture` lets a development build fall back to `app/public/dog-fixture` while the
@@ -77,6 +77,96 @@ let voice: DogVoice | null = null;
 let audio: AudioContext | null = null;
 /** A refused or absent context is warned about once, then he is simply silent. */
 let audioUnavailable = false;
+
+/** The pointer gesture on the dog: a click pets him, a drag moves him along the strip. */
+type Pointer = { id: number; startX: number; startY: number; dragging: boolean; lastX: number; started: number; sent: number };
+let pointer: Pointer | null = null;
+/** A click that reaches the webview twice through the shaped window still pets him once. */
+let lastPetAt = 0;
+let lastMenuAt = 0;
+
+/** The strip fraction under a client x, the inverse of `targetX`'s margin. */
+function dragFraction(clientX: number): number {
+  const s = state;
+  if (s === null) return 0.5;
+  const body = Math.max(24, s.size_px * s.scale);
+  const margin = body * 1.35 * 0.6;
+  const width = window.innerWidth;
+  return Math.min(1, Math.max(0, (clientX - margin) / Math.max(1, width - 2 * margin)));
+}
+
+function onPointerDown(event: PointerEvent): void {
+  const s = state;
+  if (event.button !== 0 || s === null || s.hidden || s.ducked || pointer !== null) return;
+  pointer = {
+    id: event.pointerId,
+    startX: event.clientX,
+    startY: event.clientY,
+    dragging: false,
+    lastX: dragFraction(event.clientX),
+    started: performance.now(),
+    sent: 0,
+  };
+  try {
+    stage.value?.setPointerCapture?.(event.pointerId);
+  } catch {
+    // Pointer capture is an optimization; moves still reach the canvas within the window.
+  }
+  event.preventDefault();
+}
+
+function onPointerMove(event: PointerEvent): void {
+  const p = pointer;
+  const s = state;
+  if (p === null || s === null) return;
+  if (!p.dragging && Math.hypot(event.clientX - p.startX, event.clientY - p.startY) > 4) {
+    p.dragging = true;
+  }
+  if (!p.dragging) return;
+  p.lastX = dragFraction(event.clientX);
+  const sentAt = performance.now();
+  if (sentAt - p.sent >= 40) {
+    p.sent = sentAt;
+    void invoke("overlay_drag", { xFrac: p.lastX }).catch(() => {});
+  }
+}
+
+function onPointerUp(event: PointerEvent): void {
+  const p = pointer;
+  pointer = null;
+  if (p === null) return;
+  try {
+    stage.value?.releasePointerCapture?.(event.pointerId);
+  } catch {
+    // Already released or never captured.
+  }
+  if (p.dragging) {
+    p.lastX = dragFraction(event.clientX);
+    void invoke("overlay_drag", { xFrac: p.lastX }).catch(() => {});
+    void invoke("overlay_drop").catch(() => {});
+  } else if (performance.now() - p.started < 600) {
+    const now = performance.now();
+    if (now - lastPetAt >= 250) {
+      lastPetAt = now;
+      void invoke("overlay_pet").catch(() => {});
+    }
+  }
+}
+
+function onContextMenu(event: MouseEvent): void {
+  event.preventDefault();
+  const now = performance.now();
+  if (now - lastMenuAt < 300) return;
+  lastMenuAt = now;
+  void invoke("overlay_context_menu").catch(() => {});
+}
+
+function onPointerCancel(): void {
+  if (pointer?.dragging) {
+    void invoke("overlay_drop").catch(() => {});
+  }
+  pointer = null;
+}
 
 /**
  * The audio context is created on the first sound, never at mount: a browser may refuse to
@@ -163,6 +253,26 @@ function minInterval(s: StateMsg): number {
   if (s.activity === "sleep") return 1000 / SLEEP_FPS;
   if (s.load > BUSY_LOAD) return 1000 / BUSY_FPS;
   return 0;
+}
+
+/**
+ * A soft contact shadow under him. The EEVEE-baked frames keep a transparent background with
+ * no shadow plane, so drawing it here (a few nested translucent ellipses) grounds the body on
+ * the desktop without baking it into every picture.
+ */
+function drawShadow(context: CanvasRenderingContext2D, s: StateMsg, x: number, height: number): void {
+  const bodyHeight = Math.max(24, s.size_px * s.scale);
+  const ground = groundY(height);
+  context.save();
+  context.fillStyle = "#1c1208";
+  for (let i = 0; i < 5; i += 1) {
+    const t = i / 4;
+    context.globalAlpha = 0.05 + 0.05 * t;
+    context.beginPath();
+    context.ellipse(x, ground + 1, bodyHeight * 0.42 * (1 - t * 0.18), bodyHeight * 0.055 * (1 - t * 0.2), 0, 0, Math.PI * 2);
+    context.fill();
+  }
+  context.restore();
 }
 
 /** Draw one decoded frame, mirrored around its own centre when the dog faces left. */
@@ -279,6 +389,7 @@ function draw(now: number): void {
   lastTick = now;
   lastDraw = now;
   const width = window.innerWidth;
+  const height = window.innerHeight;
   const target = targetX(s, width);
   shownX = shownX < 0 ? target : easeX(shownX, target, dt);
 
@@ -307,6 +418,7 @@ function draw(now: number): void {
     previousShot = null;
   }
   clear();
+  drawShadow(ctx, s, shownX, height);
   drawShot(s, shot, now);
 }
 
@@ -424,6 +536,12 @@ onMounted(() => {
   lastDraw = 0;
   resize();
   window.addEventListener("resize", resize);
+  const canvas = stage.value;
+  canvas?.addEventListener("pointerdown", onPointerDown);
+  canvas?.addEventListener("pointermove", onPointerMove);
+  canvas?.addEventListener("pointerup", onPointerUp);
+  canvas?.addEventListener("pointercancel", onPointerCancel);
+  canvas?.addEventListener("contextmenu", onContextMenu);
   void initialize();
 });
 
@@ -441,6 +559,13 @@ onUnmounted(() => {
   for (const stop of stops) stop();
   stops = [];
   window.removeEventListener("resize", resize);
+  const canvas = stage.value;
+  canvas?.removeEventListener("pointerdown", onPointerDown);
+  canvas?.removeEventListener("pointermove", onPointerMove);
+  canvas?.removeEventListener("pointerup", onPointerUp);
+  canvas?.removeEventListener("pointercancel", onPointerCancel);
+  canvas?.removeEventListener("contextmenu", onContextMenu);
+  pointer = null;
 });
 </script>
 

@@ -115,7 +115,7 @@ beforeEach(() => {
 });
 
 describe("The sidebar", () => {
-  it("lists the eleven pages in order, each pointing at its route", async () => {
+  it("lists the twelve pages in order, each pointing at its route", async () => {
     const wrapper = await mountSuspended(App, { route: "/" });
     await flushPromises();
 
@@ -128,12 +128,13 @@ describe("The sidebar", () => {
       "Journal",
       "Senses",
       "Skills",
+      "Workflows",
       "Connected apps",
       "Models",
       "Account",
       "Settings",
     ]);
-    expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/senses", "/skills", "/apps", "/models", "/account", "/settings"]);
+    expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/senses", "/skills", "/workflows", "/apps", "/models", "/account", "/settings"]);
 
     wrapper.unmount();
   });
@@ -167,6 +168,7 @@ describe("The sidebar", () => {
       "دفترچه",
       "حس‌ها",
       "مهارت‌ها",
+      "روال‌ها",
       "برنامه‌های متصل",
       "مدل‌ها",
       "حساب",

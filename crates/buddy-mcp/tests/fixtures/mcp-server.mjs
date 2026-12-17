@@ -19,11 +19,23 @@ const tools = [
       properties: { text: { type: "string" } },
       required: ["text"],
     },
+    annotations: { readOnlyHint: true },
   },
   {
     name: "big",
     description: "A large answer",
     inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true },
+  },
+  {
+    name: "delete",
+    description: "Delete something",
+    inputSchema: {
+      type: "object",
+      properties: { name: { type: "string" } },
+      required: ["name"],
+    },
+    annotations: { destructiveHint: true },
   },
 ];
 
@@ -95,6 +107,10 @@ lines.on("line", (line) => {
       if (mode === "crash-call") process.exit(0);
       if (params && params.name === "big") {
         return result({ content: [{ type: "text", text: "x".repeat(10000) }], isError: false });
+      }
+      if (params && params.name === "delete") {
+        const name = params.arguments ? params.arguments.name : "";
+        return result({ content: [{ type: "text", text: `deleted: ${name}` }], isError: false });
       }
       const text = params && params.arguments ? params.arguments.text : "";
       return result({ content: [{ type: "text", text: `echo: ${text}` }], isError: false });

@@ -2116,10 +2116,13 @@ dependencies = [
  "buddy-usage",
  "chrono",
  "cpal",
+ "dbus",
  "enigo",
+ "futures-util",
  "gateway-models",
  "gateway-payments",
  "gateway-sim",
+ "gtk",
  "http-stub",
  "image",
  "nokhwa",
@@ -2134,6 +2137,8 @@ dependencies = [
  "tokio",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
+ "x11rb",
  "xcap",
 ]
 

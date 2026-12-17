@@ -1,11 +1,12 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, reactive, ref } from "vue";
 import {
   api,
   errorCode,
   type HabitAnswerView,
   type HelperPreview,
   type HelperView,
+  type PrivateSkill,
   type SkillOutcome,
   type SkillPolicy,
   type SkillResult,
@@ -32,6 +33,11 @@ const remember = ref(false);
 const helperFields = ref<Record<string, Record<string, string>>>({});
 const previews = ref<Record<string, HelperPreview>>({});
 const helperApproval = ref<{ name: string; values: Record<string, string>; argv: string[]; cwd: string; sandbox: boolean } | null>(null);
+
+const privateSkills = computed(() => state.value?.private_skills ?? []);
+const skillForm = reactive({ id: null as number | null, title: "", description: "", body: "" });
+const deletingSkill = ref<number | null>(null);
+const skillFormReady = computed(() => skillForm.title.trim().length > 0 && skillForm.body.trim().length > 0);
 
 /** The eight skills the Try card runs; helpers run from their own section. */
 const runnable = computed(() => (state.value?.skills ?? []).filter((skill) => skill.name !== "run_helper"));
@@ -209,6 +215,59 @@ async function undo(): Promise<void> {
   }
 }
 
+function resetSkillForm(): void {
+  skillForm.id = null;
+  skillForm.title = "";
+  skillForm.description = "";
+  skillForm.body = "";
+  deletingSkill.value = null;
+}
+
+function editPrivateSkill(skill: PrivateSkill): void {
+  deletingSkill.value = null;
+  skillForm.id = skill.id;
+  skillForm.title = skill.title;
+  skillForm.description = skill.description;
+  skillForm.body = skill.body;
+}
+
+async function savePrivateSkill(): Promise<void> {
+  if (!skillFormReady.value) return;
+  busy.value = true;
+  error.value = null;
+  try {
+    state.value = await api.privateSkillSave({
+      id: skillForm.id,
+      title: skillForm.title,
+      description: skillForm.description,
+      body: skillForm.body,
+    });
+    resetSkillForm();
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function deletePrivateSkill(skill: PrivateSkill): Promise<void> {
+  if (deletingSkill.value !== skill.id) {
+    deletingSkill.value = skill.id;
+    return;
+  }
+  deletingSkill.value = null;
+  busy.value = true;
+  error.value = null;
+  try {
+    state.value = await api.privateSkillDelete(skill.id);
+    if (skillForm.id === skill.id) resetSkillForm();
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  } finally {
+    busy.value = false;
+  }
+}
+
 async function dryRun(helper: HelperView): Promise<void> {
   busy.value = true;
   error.value = null;
@@ -296,6 +355,49 @@ async function confirmHelper(): Promise<void> {
           </select>
         </li>
       </ul>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.skills.private.title }}</h2>
+      <p class="muted">{{ t.skills.private.intro }}</p>
+      <p class="muted small">{{ t.skills.private.warning }}</p>
+      <p v-if="privateSkills.length === 0" class="muted">{{ t.skills.private.empty }}</p>
+      <ul v-else class="known">
+        <li v-for="skill in privateSkills" :key="skill.id">
+          <div class="grow">
+            <strong dir="auto">{{ skill.title }}</strong>
+            <span class="muted small"> · {{ t.skills.private.badge }}</span>
+            <p v-if="skill.description" class="muted" dir="auto">{{ skill.description }}</p>
+            <details>
+              <summary class="small muted">{{ t.skills.private.showBody }}</summary>
+              <pre class="detail" dir="auto">{{ skill.body }}</pre>
+            </details>
+          </div>
+          <button :disabled="busy" @click="editPrivateSkill(skill)">{{ t.skills.private.edit }}</button>
+          <button :disabled="busy" @click="deletePrivateSkill(skill)">
+            {{ deletingSkill === skill.id ? t.skills.private.confirmDelete : t.skills.private.delete }}
+          </button>
+        </li>
+      </ul>
+      <form class="skill-form" @submit.prevent="savePrivateSkill">
+        <h3>{{ skillForm.id === null ? t.skills.private.formNew : t.skills.private.formEdit }}</h3>
+        <label class="arg-field">
+          <span>{{ t.skills.private.titleLabel }}</span>
+          <input v-model="skillForm.title" name="title" dir="auto" maxlength="120" />
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.private.descriptionLabel }}</span>
+          <textarea v-model="skillForm.description" name="description" dir="auto" rows="2" maxlength="500"></textarea>
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.private.bodyLabel }}</span>
+          <textarea v-model="skillForm.body" name="body" dir="auto" rows="6"></textarea>
+        </label>
+        <div class="actions">
+          <button type="submit" :disabled="busy || !skillFormReady">{{ t.skills.private.save }}</button>
+          <button type="button" class="link" :disabled="busy" @click="resetSkillForm">{{ t.skills.private.cancel }}</button>
+        </div>
+      </form>
     </section>
 
     <section class="card">

@@ -5,7 +5,7 @@
 //! sends a name, arguments and the person's answers.
 
 use super::helpers::{self, HelperPreview, HelperView};
-use super::{Permissions, Policy, Risk, SKILLS, SkillFailure, SkillResult, Undo, execute, skill, undo};
+use super::{Permissions, Policy, PrivateSkill, Risk, SKILLS, SkillFailure, SkillResult, Undo, execute, skill, undo};
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::warning;
@@ -45,6 +45,8 @@ pub struct SkillsState {
     pub commands: Vec<String>,
     pub standing: Vec<HabitAnswerView>,
     pub helpers: Vec<HelperView>,
+    /// The person's own private skills (FR-SKILL-12), newest first.
+    pub private_skills: Vec<PrivateSkill>,
     pub last: Option<SkillResult>,
     /// Whether a change can still be taken back, even when the last result was a look.
     pub can_undo: bool,
@@ -101,6 +103,36 @@ impl Skills {
 
     fn remember_last(&self, result: SkillResult) {
         *self.last.lock().unwrap_or_else(|p| p.into_inner()) = Some(result);
+    }
+
+    /// Records a result produced by a skill routed through another host (the workflow replay).
+    pub fn record_external(&self, result: SkillResult) {
+        self.remember_last(result);
+    }
+
+    /// Stores a shell-routed skill's approval exactly as the person will see it.
+    fn offer_pending(&self, name: &str, arguments: &Value) -> SkillOutcome {
+        *self.pending.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(Pending { skill: name.to_string(), arguments: arguments.clone(), expires: crate::life::now() + PENDING_SECS });
+        SkillOutcome::NeedsApproval {
+            skill: name.to_string(),
+            arguments: arguments.clone(),
+            code: format!("would_{name}"),
+            command: None,
+            details: Value::Null,
+            can_remember: false,
+        }
+    }
+
+    /// Consumes an approval bound to these exact arguments, once.
+    fn take_pending(&self, name: &str, arguments: &Value) -> Result<(), SkillFailure> {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = pending.as_ref().is_some_and(|p| p.skill == name && p.arguments == *arguments && crate::life::now() <= p.expires);
+        if !matched {
+            return Err(SkillFailure::new("no_pending_approval", name));
+        }
+        pending.take();
+        Ok(())
     }
 
     fn run_now(&self, name: &str, args: &Value, permissions: &Permissions, opener: &dyn Opener) -> Result<SkillOutcome, SkillFailure> {
@@ -305,6 +337,11 @@ fn state_of(state: &AppState) -> SkillsState {
         commands: permissions.commands.clone(),
         standing: state.life.habit_answers().into_iter().map(standing_view).collect(),
         helpers: state.skills.helpers(),
+        private_skills: {
+            let mut skills = state.life.private_skills().unwrap_or_default();
+            skills.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(b.id.cmp(&a.id)));
+            skills
+        },
         last,
         can_undo: state.skills.can_undo(),
     }
@@ -312,6 +349,51 @@ fn state_of(state: &AppState) -> SkillsState {
 
 fn standing_view(answer: HabitAnswer) -> HabitAnswerView {
     HabitAnswerView { key: answer.key, apps: answer.apps, answer: if answer.standing_yes { "always" } else { "never" } }
+}
+
+const PRIVATE_TITLE_MAX: usize = 120;
+const PRIVATE_DESCRIPTION_MAX: usize = 500;
+const PRIVATE_BODY_MAX: usize = 20_000;
+
+/// Validates one private skill's fields. The body stays the person's own text; it is never
+/// parsed or executed here, and it cannot widen the read-only tool scope.
+fn clean_private_skill(title: &str, description: &str, body: &str) -> Result<(String, String, String), SkillFailure> {
+    let title = title.trim().to_string();
+    let description = description.trim().to_string();
+    let body = body.trim().to_string();
+    if title.is_empty() || title.chars().count() > PRIVATE_TITLE_MAX || title.chars().any(char::is_control) {
+        return Err(SkillFailure::new("invalid_request", "title"));
+    }
+    if description.chars().count() > PRIVATE_DESCRIPTION_MAX || description.contains('\0') {
+        return Err(SkillFailure::new("invalid_request", "description"));
+    }
+    if body.is_empty() || body.chars().count() > PRIVATE_BODY_MAX || body.contains('\0') {
+        return Err(SkillFailure::new("invalid_request", "body"));
+    }
+    Ok((title, description, body))
+}
+
+fn private_skill_save_in(state: &AppState, id: Option<i64>, title: String, description: String, body: String) -> Result<SkillsState, CmdError> {
+    let (title, description, body) = clean_private_skill(&title, &description, &body).map_err(cmd)?;
+    let saved = state.life.save_private_skill(id, &title, &description, &body).map_err(|error| {
+        warning!("could not save a private skill: {error:#}");
+        CmdError::new("internal")
+    })?;
+    if saved.is_none() {
+        return Err(CmdError::new("unknown_private_skill"));
+    }
+    Ok(state_of(state))
+}
+
+fn private_skill_delete_in(state: &AppState, id: i64) -> Result<SkillsState, CmdError> {
+    let deleted = state.life.delete_private_skill(id).map_err(|error| {
+        warning!("could not delete a private skill: {error:#}");
+        CmdError::new("internal")
+    })?;
+    if !deleted {
+        return Err(CmdError::new("unknown_private_skill"));
+    }
+    Ok(state_of(state))
 }
 
 fn cmd(error: SkillFailure) -> CmdError {
@@ -362,6 +444,100 @@ fn command_revoke_in(state: &AppState, command: &str) -> Result<SkillsState, Cmd
     Ok(state_of(state))
 }
 
+/// Resolves the routine a `replay_workflow` call names, by id, by name, or both; a mismatched
+/// pair is refused rather than silently picking one.
+fn replay_target(state: &AppState, arguments: &Value) -> Result<buddy_core::workflow::Workflow, SkillFailure> {
+    let id = match arguments.get("id") {
+        Some(Value::Number(number)) => number.as_u64(),
+        Some(Value::String(text)) => text.trim().parse::<u64>().ok(),
+        Some(Value::Null) | None => None,
+        Some(_) => return Err(SkillFailure::new("invalid_request", "id")),
+    };
+    let name = arguments.get("workflow").and_then(Value::as_str).map(str::trim).filter(|value| !value.is_empty());
+    let workflows = state.life.workflows();
+    if let Some(id) = id {
+        let found = workflows.into_iter().find(|workflow| workflow.id == id).ok_or_else(|| SkillFailure::new("unknown_workflow", "id"))?;
+        if let Some(name) = name
+            && !found.name.eq_ignore_ascii_case(name)
+        {
+            return Err(SkillFailure::new("unknown_workflow", "name does not match id"));
+        }
+        return Ok(found);
+    }
+    if let Some(name) = name {
+        return workflows
+            .into_iter()
+            .find(|workflow| workflow.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| SkillFailure::new("unknown_workflow", "name"));
+    }
+    Err(SkillFailure::new("invalid_request", "workflow or id"))
+}
+
+fn replay_start(state: &Arc<AppState>, workflow: &buddy_core::workflow::Workflow) -> Result<SkillResult, SkillFailure> {
+    match crate::workflows::start_replay_for_skill(state, workflow.id) {
+        Ok(started) => {
+            let result = SkillResult {
+                skill: "replay_workflow".to_string(),
+                ok: true,
+                code: "workflow_started".to_string(),
+                data: json!({ "id": started.id, "name": started.name }),
+                detail: String::new(),
+                can_undo: false,
+            };
+            state.skills.record_external(result.clone());
+            Ok(result)
+        }
+        Err(code) => Err(SkillFailure::new(code, workflow.name.clone())),
+    }
+}
+
+/// The `replay_workflow` skill's security path: deny is final, Allow starts at once, Ask stores
+/// an approval bound to the routine's id, name and a fingerprint of its steps.
+fn replay_request_in(state: &Arc<AppState>, arguments: &Value) -> Result<SkillOutcome, CmdError> {
+    let permissions = state.life.permissions();
+    if permissions.policy("replay_workflow") == Policy::Deny {
+        return Err(cmd(SkillFailure::new("denied", "replay_workflow")));
+    }
+    let workflow = replay_target(state, arguments).map_err(cmd)?;
+    if permissions.policy("replay_workflow") == Policy::Allow {
+        return replay_start(state, &workflow).map(|result| SkillOutcome::Done { result }).map_err(cmd);
+    }
+    let normalized = json!({
+        "workflow": workflow.name,
+        "id": workflow.id,
+        "fingerprint": crate::workflows::workflow_fingerprint(&workflow),
+    });
+    Ok(state.skills.offer_pending("replay_workflow", &normalized))
+}
+
+fn replay_confirm_in(state: &Arc<AppState>, arguments: &Value) -> Result<SkillOutcome, CmdError> {
+    let permissions = state.life.permissions();
+    if permissions.policy("replay_workflow") == Policy::Deny {
+        return Err(cmd(SkillFailure::new("denied", "replay_workflow")));
+    }
+    state.skills.take_pending("replay_workflow", arguments).map_err(cmd)?;
+    let workflow = replay_target(state, arguments).map_err(cmd)?;
+    let expected = arguments.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
+    if expected.is_empty() || expected != crate::workflows::workflow_fingerprint(&workflow) {
+        return Err(cmd(SkillFailure::new("workflow_changed", workflow.name)));
+    }
+    replay_start(state, &workflow).map(|result| SkillOutcome::Done { result }).map_err(cmd)
+}
+
+fn run_shared(state: &Arc<AppState>, name: &str, arguments: &Value, opener: &dyn Opener) -> Result<SkillOutcome, CmdError> {
+    if name == "replay_workflow" {
+        return replay_request_in(state, arguments);
+    }
+    run_in(state, name, arguments, opener)
+}
+
+fn confirm_shared(state: &Arc<AppState>, name: &str, arguments: &Value, remember: bool, opener: &dyn Opener) -> Result<SkillOutcome, CmdError> {
+    if name == "replay_workflow" {
+        return replay_confirm_in(state, arguments);
+    }
+    confirm_in(state, name, arguments, remember, opener)
+}
+
 fn run_in(state: &AppState, name: &str, arguments: &Value, opener: &dyn Opener) -> Result<SkillOutcome, CmdError> {
     let permissions = state.life.permissions();
     let outcome = state.skills.request(name, arguments, &permissions, opener).map_err(cmd)?;
@@ -386,6 +562,22 @@ fn undo_in(state: &AppState) -> Result<SkillResult, CmdError> {
 #[tauri::command]
 pub fn skills_state(state: State<'_, Arc<AppState>>) -> SkillsState {
     state_of(&state)
+}
+
+#[tauri::command]
+pub fn private_skill_save(
+    state: State<'_, Arc<AppState>>,
+    id: Option<i64>,
+    title: String,
+    description: String,
+    body: String,
+) -> Result<SkillsState, CmdError> {
+    private_skill_save_in(&state, id, title, description, body)
+}
+
+#[tauri::command]
+pub fn private_skill_delete(state: State<'_, Arc<AppState>>, id: i64) -> Result<SkillsState, CmdError> {
+    private_skill_delete_in(&state, id)
 }
 
 #[tauri::command]
@@ -416,7 +608,7 @@ pub fn habit_revoke(state: State<'_, Arc<AppState>>, key: String) -> Result<Skil
 
 #[tauri::command]
 pub fn skill_run(app: AppHandle, state: State<'_, Arc<AppState>>, name: String, arguments: Value) -> Result<SkillOutcome, CmdError> {
-    run_in(&state, &name, &arguments, &AppOpener::new(app))
+    run_shared(&state, &name, &arguments, &AppOpener::new(app))
 }
 
 #[tauri::command]
@@ -427,7 +619,7 @@ pub fn skill_confirm(
     arguments: Value,
     remember: bool,
 ) -> Result<SkillOutcome, CmdError> {
-    confirm_in(&state, &name, &arguments, remember, &AppOpener::new(app))
+    confirm_shared(&state, &name, &arguments, remember, &AppOpener::new(app))
 }
 
 #[tauri::command]
@@ -493,6 +685,51 @@ mod tests {
     }
 
     #[test]
+    fn private_skills_are_created_updated_listed_deleted_and_exported() {
+        let (_dir, state) = state();
+        assert!(state_of(&state).private_skills.is_empty());
+        let created =
+            private_skill_save_in(&state, None, "  Morning notes ".into(), "A short checklist".into(), "Check the calendar\nOpen mail".into())
+                .unwrap();
+        assert_eq!(created.private_skills.len(), 1);
+        let first = created.private_skills[0].clone();
+        assert_eq!(first.id, 1);
+        assert_eq!(first.title, "Morning notes", "trimmed");
+        assert_eq!(first.description, "A short checklist");
+
+        let updated = private_skill_save_in(&state, Some(first.id), "Evening notes".into(), "".into(), "Check the calendar".into()).unwrap();
+        assert_eq!(updated.private_skills.len(), 1, "an update does not add a row");
+        assert_eq!(updated.private_skills[0].title, "Evening notes");
+        assert_eq!(updated.private_skills[0].created_at, first.created_at);
+
+        let second = private_skill_save_in(&state, None, "Second".into(), "".into(), "Body".into()).unwrap();
+        assert_eq!(second.private_skills.len(), 2);
+        assert_eq!(second.private_skills.iter().map(|skill| skill.id).max(), Some(2));
+
+        // The export carries the private skills inside the state document, and no server is involved.
+        let export = state.life.export(state.now_unix()).unwrap();
+        let exported = export["state"]["private_skills"].as_array().expect("exported private skills");
+        assert!(exported.iter().any(|skill| skill["title"] == "Second"));
+        assert!(export.to_string().contains("Check the calendar"));
+
+        let after = private_skill_delete_in(&state, first.id).unwrap();
+        assert_eq!(after.private_skills.len(), 1);
+        assert_eq!(private_skill_delete_in(&state, first.id).unwrap_err().code, "unknown_private_skill");
+        assert_eq!(private_skill_save_in(&state, Some(99), "T".into(), "".into(), "B".into()).unwrap_err().code, "unknown_private_skill");
+    }
+
+    #[test]
+    fn a_private_skill_refuses_empty_or_oversized_fields() {
+        let (_dir, state) = state();
+        assert_eq!(private_skill_save_in(&state, None, "  ".into(), "".into(), "Body".into()).unwrap_err().code, "invalid_request");
+        assert_eq!(private_skill_save_in(&state, None, "Title".into(), "".into(), "  ".into()).unwrap_err().code, "invalid_request");
+        assert_eq!(private_skill_save_in(&state, None, "x".repeat(121), "".into(), "Body".into()).unwrap_err().code, "invalid_request");
+        assert_eq!(private_skill_save_in(&state, None, "Title".into(), "d".repeat(501), "Body".into()).unwrap_err().code, "invalid_request");
+        assert_eq!(private_skill_save_in(&state, None, "Title".into(), "".into(), "b".repeat(20_001)).unwrap_err().code, "invalid_request");
+        assert!(state_of(&state).private_skills.is_empty(), "nothing invalid was stored");
+    }
+
+    #[test]
     fn skills_state_lists_nine_skills_and_their_defaults() {
         let (_dir, state) = state();
         let view = state_of(&state);
@@ -502,7 +739,7 @@ mod tests {
         let command = view.skills.iter().find(|skill| skill.name == "run_command").unwrap();
         assert_eq!(command.policy, Policy::Ask);
         let workflow = view.skills.iter().find(|skill| skill.name == "replay_workflow").unwrap();
-        assert!(!workflow.available);
+        assert!(workflow.available, "the shell routes replay_workflow to the workflows host");
     }
 
     #[test]
@@ -690,5 +927,108 @@ mod tests {
         assert!(denied.skills.iter().find(|skill| skill.name == "run_helper").unwrap().policy == Policy::Deny);
         let error = state.skills.helper_run("echo", &values, false, &state.life.permissions()).unwrap_err();
         assert_eq!(error.code, "denied");
+    }
+
+    #[tokio::test]
+    async fn replay_skill_asks_once_binds_the_routine_steps_and_starts_the_replay() {
+        let (_dir, app_state) = state();
+        let app_state = Arc::new(app_state);
+        let saved = app_state
+            .life
+            .record_workflow_steps(
+                "Manual",
+                vec![
+                    buddy_core::workflow::WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                    buddy_core::workflow::WorkflowStep::Manual { app: "browser".into(), note: "Do B".into() },
+                ],
+            )
+            .unwrap();
+        let opener = TestOpener::new();
+        let args = json!({ "workflow": "Manual", "id": saved.id.to_string() });
+        let offered = run_shared(&app_state, "replay_workflow", &args, &opener).unwrap();
+        let approval_args = match offered {
+            SkillOutcome::NeedsApproval { skill, arguments, .. } => {
+                assert_eq!(skill, "replay_workflow");
+                assert_eq!(arguments["id"], json!(saved.id));
+                assert!(arguments["fingerprint"].as_str().is_some_and(|value| !value.is_empty()));
+                arguments
+            }
+            other => panic!("expected approval, got {other:?}"),
+        };
+        // Editing the routine between ask and yes changes its fingerprint, so the yes is refused.
+        app_state
+            .life
+            .update_workflow_steps(
+                saved.id,
+                "Manual",
+                vec![
+                    buddy_core::workflow::WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                    buddy_core::workflow::WorkflowStep::Manual { app: "terminal".into(), note: "Changed".into() },
+                ],
+            )
+            .unwrap();
+        let error = confirm_shared(&app_state, "replay_workflow", &approval_args, false, &opener).unwrap_err();
+        assert_eq!(error.code, "workflow_changed");
+        assert!(!app_state.workflows.is_active());
+
+        // Ask again on the current routine, confirm, and the host starts the replay.
+        let offered = run_shared(&app_state, "replay_workflow", &args, &opener).unwrap();
+        let approval_args = match offered {
+            SkillOutcome::NeedsApproval { arguments, .. } => arguments,
+            other => panic!("expected approval, got {other:?}"),
+        };
+        let done = confirm_shared(&app_state, "replay_workflow", &approval_args, false, &opener).unwrap();
+        match done {
+            SkillOutcome::Done { result } => {
+                assert!(result.ok);
+                assert_eq!(result.code, "workflow_started");
+                assert_eq!(result.data["name"], "Manual");
+            }
+            other => panic!("expected done, got {other:?}"),
+        }
+        for _ in 0..100 {
+            if app_state.workflows.replay().status == crate::workflows::ReplayStatus::WaitingManual {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(app_state.workflows.replay().status, crate::workflows::ReplayStatus::WaitingManual);
+        assert!(app_state.workflows.stop());
+        for _ in 0..100 {
+            if !app_state.workflows.is_active() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(app_state.workflows.replay().status, crate::workflows::ReplayStatus::Stopped);
+    }
+
+    #[test]
+    fn replay_skill_refuses_a_denied_policy_unknown_routine_and_mismatched_id() {
+        let (_dir, app_state) = state();
+        let app_state = Arc::new(app_state);
+        let opener = TestOpener::new();
+        let saved = app_state
+            .life
+            .record_workflow_steps(
+                "Manual",
+                vec![
+                    buddy_core::workflow::WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                    buddy_core::workflow::WorkflowStep::Manual { app: "terminal".into(), note: "Do B".into() },
+                ],
+            )
+            .unwrap();
+        assert_eq!(
+            run_shared(&app_state, "replay_workflow", &json!({ "workflow": "Nope", "id": saved.id }), &opener).unwrap_err().code,
+            "unknown_workflow"
+        );
+        assert_eq!(
+            run_shared(&app_state, "replay_workflow", &json!({ "workflow": "Other", "id": saved.id }), &opener).unwrap_err().code,
+            "unknown_workflow"
+        );
+        let mut permissions = app_state.life.permissions();
+        permissions.set_policy("replay_workflow", Policy::Deny).unwrap();
+        app_state.life.save_permissions(&permissions).unwrap();
+        assert_eq!(run_shared(&app_state, "replay_workflow", &json!({ "workflow": "Manual", "id": saved.id }), &opener).unwrap_err().code, "denied");
     }
 }

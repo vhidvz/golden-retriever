@@ -241,7 +241,8 @@ function removeServer(server: McpServerView): void {
             <div class="grow">
               <strong dir="auto">{{ tool.name }}</strong>
               <p v-if="tool.description" class="muted small" dir="auto">{{ tool.description }}</p>
-              <p v-if="tool.permission === 'ask'" class="warn small">{{ t.apps.askNotBuilt }}</p>
+              <p v-if="tool.permission === 'ask'" class="muted small">{{ t.apps.askHint }}</p>
+              <p v-if="tool.destructive" class="warn small">{{ t.apps.destructiveHint }}</p>
             </div>
             <select :value="tool.permission" :disabled="busy" :aria-label="tool.name" @change="setTool(server.name, tool.name, $event)">
               <option value="allow">{{ t.apps.permissions.allow }}</option>

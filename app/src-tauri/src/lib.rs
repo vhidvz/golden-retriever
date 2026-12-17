@@ -21,12 +21,14 @@ mod paths;
 mod ports;
 mod purchase;
 mod reconcile;
+mod roles;
 mod senses;
 mod settings;
 pub mod skills;
 mod talk;
 mod tools;
 mod tray;
+mod workflows;
 
 use buddy_account::AccountSession;
 use buddy_ai::SignInState;
@@ -65,6 +67,8 @@ pub struct AppState {
     pub skills: skills::Skills,
     /// Desktop senses, voice capture and the vision-guided desktop agent (D-042).
     pub senses: Arc<senses::SensesHost>,
+    /// Workflow recording and replay state (FR-WORK).
+    pub workflows: workflows::WorkflowsHost,
     clock: Arc<dyn Clock>,
 }
 
@@ -120,6 +124,7 @@ impl AppState {
             usage,
             skills,
             senses,
+            workflows: workflows::WorkflowsHost::new(),
             clock,
         })
     }
@@ -195,6 +200,16 @@ pub fn show_panel(app: &AppHandle) {
     }
 }
 
+/// Brings the panel forward on one of its own pages, for a tray item such as Settings. The
+/// route is always one of this app's fixed paths; the hash keeps the bundled document.
+pub fn show_panel_at(app: &AppHandle, route: &str) {
+    show_panel(app);
+    if let Some(panel) = app.get_webview_window("panel") {
+        let safe: String = route.chars().filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_')).collect();
+        let _ = panel.eval(format!("window.location.hash = '#{safe}'"));
+    }
+}
+
 #[tauri::command]
 fn life_status(state: State<'_, Arc<AppState>>) -> LifeStatus {
     state.life.status()
@@ -225,6 +240,7 @@ struct SetupInfo {
     mcp_file: String,
     mcp_file_exists: bool,
     language: String,
+    show_desktop_dog: bool,
 }
 
 #[tauri::command]
@@ -241,7 +257,28 @@ fn setup_info(state: State<'_, Arc<AppState>>) -> SetupInfo {
         mcp_file: mcp.file.display().to_string(),
         mcp_file_exists: mcp.file_exists,
         language: state.life.language().filter(|l| l == "fa" || l == "en").unwrap_or_else(|| "en".into()),
+        show_desktop_dog: state.life.settings().show_desktop_dog,
     }
+}
+
+/// Turns the desktop dog on or off now, creating or removing the overlay window. The setting
+/// is saved first so a failed window creation is visible and the next launch tries again.
+#[tauri::command]
+fn set_show_desktop_dog(app: AppHandle, state: State<'_, Arc<AppState>>, on: bool) -> Result<bool, CmdError> {
+    state.life.update_settings(|settings| settings.show_desktop_dog = on).map_err(|error| {
+        warning!("could not save the desktop dog setting: {error:#}");
+        CmdError::new("internal")
+    })?;
+    if on {
+        if let Err(error) = overlay::spawn(&app) {
+            warning!("overlay unavailable: {error:#}");
+            return Err(CmdError::new("internal"));
+        }
+    } else {
+        overlay::remove(&app);
+    }
+    tray::refresh(&app);
+    Ok(on)
 }
 
 /// Signs in through the system browser and answers the account as it now stands. A refused,
@@ -298,6 +335,9 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state)));
     tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state)));
     tauri::async_runtime::spawn(senses::commands::focus_loop(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::system_loop(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::glance_loop(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::presence_loop(Arc::clone(&state), handle.clone()));
     // Connect the enabled MCP servers in the background; a server that is down never delays
     // the panel, his life or a local answer.
     let mcp_state = Arc::clone(&state);
@@ -325,6 +365,20 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // never built; his life, the panel and the tray continue without a body on screen.
     let show_desktop_dog = overlay::wanted(&state.life.settings());
     app.manage(state);
+    handle.on_menu_event(|app, event| {
+        let id = event.id().as_ref();
+        let Some(action) = id.strip_prefix("ctx_") else { return };
+        if action == "quit" {
+            app.exit(0);
+            return;
+        }
+        let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+        if let Ok(command) = life::command_for(action) {
+            state.life.apply(app, command);
+            tray::refresh(app);
+        }
+    });
+    tauri::async_runtime::spawn(overlay::interaction_loop(handle.clone()));
     tauri::async_runtime::spawn(async move {
         let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
         every_minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -372,10 +426,15 @@ pub fn run() {
             life_rename,
             setup_info,
             set_language,
+            set_show_desktop_dog,
             sign_in,
             sign_in_cancel,
             sign_out,
             assets::dog_assets_base,
+            overlay::overlay_pet,
+            overlay::overlay_drag,
+            overlay::overlay_drop,
+            overlay::overlay_context_menu,
             models::ai_overview,
             models::ai_refresh,
             models::ai_chat,
@@ -392,6 +451,8 @@ pub fn run() {
             mind::export_data,
             talk::talk,
             skills::commands::skills_state,
+            skills::commands::private_skill_save,
+            skills::commands::private_skill_delete,
             skills::commands::skill_policy,
             skills::commands::skill_folder_add,
             skills::commands::skill_folder_remove,
@@ -402,6 +463,16 @@ pub fn run() {
             skills::commands::skill_undo,
             skills::commands::helper_dry_run,
             skills::commands::helper_run,
+            workflows::workflows_state,
+            workflows::workflow_record_start,
+            workflows::workflow_record_stop,
+            workflows::workflow_record_cancel,
+            workflows::workflow_save,
+            workflows::workflow_update,
+            workflows::workflow_delete,
+            workflows::workflow_replay,
+            workflows::workflow_replay_continue,
+            workflows::workflow_replay_abort,
             mcp::mcp_state,
             mcp::mcp_refresh,
             mcp::mcp_set_enabled,
@@ -409,6 +480,8 @@ pub fn run() {
             mcp::mcp_add_server,
             mcp::mcp_remove_server,
             mcp::mcp_disconnect,
+            mcp::mcp_pending_calls,
+            mcp::mcp_answer_call,
             notices::notices_list,
             notices::notices_action,
             notices::notices_seen,
@@ -419,6 +492,7 @@ pub fn run() {
             senses::commands::senses_set_control,
             senses::commands::senses_set_listen,
             senses::commands::senses_set_camera_vision,
+            senses::commands::senses_clear_observations,
             senses::commands::senses_look_screen,
             senses::commands::senses_look_camera,
             senses::commands::desktop_command,

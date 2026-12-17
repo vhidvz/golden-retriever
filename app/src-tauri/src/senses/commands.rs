@@ -1,8 +1,10 @@
 //! The Senses page's commands, the voice transcription loop and the background supervisor.
 
 use super::agent;
+use super::glance::{GlanceDecision, GlanceScheduler};
 use super::plan::{self, Sensitivity};
-use super::{AgentState, ModelChoice, SensesView};
+use super::system::SystemSensor;
+use super::{AgentState, ModelChoice, SensesView, SystemView};
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::warning;
@@ -81,10 +83,16 @@ async fn refresh_capabilities(state: &AppState, force: bool) {
     if force || state.senses.capabilities_stale() {
         let mut map = HashMap::new();
         if models::route_ready(state, Route::Local) {
-            for model in models::cached_local_models(state) {
-                let capabilities = state.ai.local.capabilities(&model.name).await.unwrap_or_default();
-                map.insert(model.name, capabilities);
-            }
+            // Ask the runtime about every local model at once; asking one by one made the
+            // first Senses visit wait several seconds on a machine with many models.
+            let names: Vec<String> = models::cached_local_models(state).into_iter().map(|model| model.name).collect();
+            let local = &state.ai.local;
+            let answers = futures_util::future::join_all(names.into_iter().map(|name| async move {
+                let capabilities = local.capabilities(&name).await.unwrap_or_default();
+                (name, capabilities)
+            }))
+            .await;
+            map.extend(answers);
         }
         state.senses.set_capabilities(map);
     }
@@ -116,6 +124,9 @@ fn build_view(state: &AppState) -> SensesView {
     }
     SensesView {
         senses: settings.senses.clone(),
+        system: SystemView::from(&state.senses.system_reading()),
+        last_glance: state.life.last_glance(),
+        presence: state.senses.presence(),
         privacy: settings.privacy_mode,
         desktop_control: settings.desktop_control,
         desktop_listen: settings.desktop_listen,
@@ -225,6 +236,13 @@ pub fn senses_set_listen(state: State<'_, Arc<AppState>>, on: bool) -> Result<Se
 #[tauri::command]
 pub fn senses_set_camera_vision(state: State<'_, Arc<AppState>>, on: bool) -> Result<SensesView, CmdError> {
     save_settings(&state, move |settings| settings.camera_vision = on)?;
+    Ok(build_view(&state))
+}
+
+/// Forgets the screen glance and the typing note now; privacy mode does the same.
+#[tauri::command]
+pub fn senses_clear_observations(state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdError> {
+    state.life.clear_observations();
     Ok(build_view(&state))
 }
 
@@ -398,15 +416,27 @@ pub async fn supervisor(state: Arc<AppState>) {
 /// resets its last app so turning the sense back on reports the current app once.
 pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
     let mut sensor = super::desktop::FocusSensor::new();
+    let mut last_fullscreen: Option<bool> = None;
     loop {
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let settings = state.life.settings();
         let allowed = !settings.privacy_mode && settings.senses.desktop;
-        let platform = state.senses.platform();
-        let app = if allowed { tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None) } else { None };
+        let (app, fullscreen) = if allowed {
+            let platform = state.senses.platform();
+            tokio::task::spawn_blocking(move || (platform.focus_app(), platform.fullscreen())).await.unwrap_or((None, None))
+        } else {
+            last_fullscreen = None;
+            (None, None)
+        };
         if let Some(app) = sensor.poll(allowed, || app) {
             let events = state.life.sense_focus(&app);
             crate::life::emit_all(&handle, events);
+        }
+        if let Some(on) = fullscreen
+            && last_fullscreen != Some(on)
+        {
+            last_fullscreen = Some(on);
+            crate::life::emit_all(&handle, state.life.sense_fullscreen(on));
         }
         if allowed && let Some((_habit, offered)) = state.life.take_standing_offer() {
             let opener = crate::ports::AppOpener::new(handle.clone());
@@ -485,11 +515,220 @@ pub async fn voice_loop(state: Arc<AppState>) {
     }
 }
 
+/// The system sense: once a second while enabled, read idle time, lock state and load and
+/// hand the changes to the simulation. While privacy is on or the sense is off nothing is
+/// read and the last reading is cleared (FR-SENSE-8).
+pub async fn system_loop(state: Arc<AppState>, handle: AppHandle) {
+    let mut sensor = SystemSensor::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let settings = state.life.settings();
+        let allowed = !settings.privacy_mode && settings.senses.system;
+        if !allowed {
+            sensor.reset();
+            state.senses.clear_system_reading();
+            continue;
+        }
+        let platform = state.senses.platform();
+        let reading = tokio::task::spawn_blocking(move || platform.system_reading()).await.unwrap_or_default();
+        state.senses.set_system_reading(reading.clone());
+        let stimuli = sensor.poll(&reading);
+        if !stimuli.is_empty() {
+            let events = state.life.sense_system(stimuli);
+            crate::life::emit_all(&handle, events);
+        }
+    }
+}
+
+/// Movement-only camera presence (FR-SENSE-4): while the camera sense is on and privacy is
+/// off, read a coarse luminance grid every two seconds, compare it in memory, and hand only a
+/// presence change to the simulation. The camera is closed between samples and no frame is
+/// stored, sent or shown. Switching the sense off or privacy on resets the detector.
+pub async fn presence_loop(state: Arc<AppState>, handle: AppHandle) {
+    let mut detector = super::presence::MotionPresence::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let settings = state.life.settings();
+        if settings.privacy_mode || !settings.senses.camera {
+            detector.reset();
+            state.senses.set_presence(None);
+            continue;
+        }
+        let platform = state.senses.platform();
+        let grid = tokio::task::spawn_blocking(move || platform.presence_grid()).await.unwrap_or_else(|_| Err("camera task failed".into()));
+        match grid {
+            Ok(grid) => {
+                let now = crate::life::now();
+                let change = detector.sample(&grid, now);
+                state.senses.set_presence(Some(detector.present()));
+                if let Some(here) = change {
+                    let events = state.life.sense_presence(here);
+                    crate::life::emit_all(&handle, events);
+                }
+            }
+            Err(_) => {
+                detector.reset();
+                state.senses.set_presence(None);
+            }
+        }
+    }
+}
+
+/// Takes one automatic glance through the free local vision model and hands its summary to
+/// the simulation. The frame is dropped after the model call; nothing is stored. Returns the
+/// summary and the renderer events, or why the glance was skipped.
+pub(crate) async fn glance_capture(state: &Arc<AppState>) -> Result<Option<(String, Vec<crate::life::RendererEvent>)>, &'static str> {
+    let settings = state.life.settings();
+    if settings.privacy_mode || !settings.senses.screen || !settings.senses.glances {
+        return Err("off");
+    }
+    // Background glances are local-only: they never spend credit or a pass on the person's behalf.
+    if settings.vision_route != "local" {
+        return Err("local_only");
+    }
+    let platform = state.senses.platform();
+    let screen = tokio::task::spawn_blocking(move || platform.capture_screen()).await.map_err(|_| "capture")?.map_err(|error| {
+        warning!("glance capture failed: {error}");
+        "capture"
+    })?;
+    let prompt = "In one short sentence, say what application is open and what the person seems to be doing. Do not include names, addresses, messages, passwords or any other personal details. Do not speculate.";
+    // Privacy or a sense switch turning off during the model call stops the request at once.
+    let cancel = Arc::new(tokio::sync::Notify::new());
+    let watch_state = Arc::clone(state);
+    let watch_cancel = Arc::clone(&cancel);
+    let watcher = tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let current = watch_state.life.settings();
+            if current.privacy_mode || !current.senses.screen || !current.senses.glances {
+                watch_cancel.notify_waiters();
+                watch_cancel.notify_one();
+                break;
+            }
+        }
+    });
+    let described = agent::describe_with_cancel(state, Route::Local, &settings.vision_model, prompt, vec![screen.jpeg_base64], cancel).await;
+    watcher.abort();
+    let summary = match described {
+        Ok(text) => text,
+        Err(code) => {
+            let current = state.life.settings();
+            if current.privacy_mode || !current.senses.screen || !current.senses.glances {
+                return Err("off");
+            }
+            warning!("glance model failed: {code}");
+            return Err("model");
+        }
+    };
+    let summary: String = summary.trim().chars().take(500).collect();
+    if summary.is_empty() {
+        return Ok(None);
+    }
+    // The switches could have changed while the model answered; privacy wins.
+    let settings = state.life.settings();
+    if settings.privacy_mode || !settings.senses.screen || !settings.senses.glances {
+        return Err("off");
+    }
+    let events = state.life.sense_glance(&summary);
+    Ok(Some((summary, events)))
+}
+
+/// The automatic glance loop: five minutes after the sense is enabled, then at most one every
+/// twenty minutes, skipped while away or ducked (FR-SENSE-3).
+pub async fn glance_loop(state: Arc<AppState>, handle: AppHandle) {
+    let mut schedule = GlanceScheduler::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let settings = state.life.settings();
+        let enabled = !settings.privacy_mode && settings.senses.screen && settings.senses.glances;
+        let status = state.life.status();
+        let active = status.state.user_here && !status.state.ducked;
+        if let GlanceDecision::Capture = schedule.poll(state.mono(), enabled, active) {
+            match glance_capture(&state).await {
+                Ok(Some((_summary, events))) => crate::life::emit_all(&handle, events),
+                Ok(None) | Err("off") | Err("local_only") => {}
+                Err(code) => crate::log::info!("automatic glance skipped: {code}"),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::paths::Paths;
+    use crate::ports::FakeClock;
+    use crate::senses::Platform;
+    use crate::senses::capture::{CameraFrame, Foreground, ScreenFrame};
+    use crate::senses::plan::DesktopAction;
+    use crate::senses::system::SystemReading;
+    use http_stub::{Reply, Stub};
     use std::path::PathBuf;
+
+    struct GlancePlatform;
+
+    impl Platform for GlancePlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Ok(ScreenFrame { jpeg_base64: "AAAA".into(), image_width: 100, image_height: 100, screen_width: 100, screen_height: 100 })
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("no camera".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            None
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            true
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+    }
+
+    fn glance_reply(content: &str) -> Reply {
+        let escaped = content.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
+        let first = format!("{{\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped}\"}},\"done\":false}}\n");
+        let last = "{\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":10,\"eval_count\":5}\n";
+        Reply::stream("application/x-ndjson", &[first.as_str(), last])
+    }
+
+    #[tokio::test]
+    async fn an_automatic_glance_uses_the_local_model_and_keeps_only_the_summary() {
+        let dir = TempDir::new();
+        let stub = Stub::start(vec![glance_reply("A browser is open.")]).await;
+        let state = Arc::new(
+            AppState::with_ai(dir.paths(), None, crate::models::Ai::with_local_url(&stub.base), Arc::new(FakeClock::new(1_700_000_000, 0.0)))
+                .unwrap(),
+        );
+        save_settings(&state, |settings| {
+            settings.senses.screen = true;
+            settings.senses.glances = true;
+            settings.vision_route = "local".into();
+            settings.vision_model = "gemma4:e4b".into();
+        })
+        .unwrap();
+        state.senses.set_platform(Arc::new(GlancePlatform));
+
+        let (summary, events) = glance_capture(&state).await.expect("a glance").expect("a summary");
+        assert_eq!(summary, "A browser is open.");
+        assert!(!events.is_empty(), "the summary makes him look up");
+        assert_eq!(build_view(&state).last_glance.as_deref(), Some("A browser is open."));
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1, "one local vision request");
+        assert!(requests[0].body_text().contains("AAAA"), "the frame reaches the local model as an image");
+        assert_eq!(state.senses.runtime_view().last_error, None);
+
+        // The remote route is never used for a background glance: no spending without a person's action.
+        save_settings(&state, |settings| settings.vision_route = "remote".into()).unwrap();
+        assert_eq!(glance_capture(&state).await.unwrap_err(), "local_only");
+        // Privacy refuses before any capture or model call.
+        save_settings(&state, |settings| settings.privacy_mode = true).unwrap();
+        assert_eq!(glance_capture(&state).await.unwrap_err(), "off");
+    }
 
     struct TempDir(PathBuf);
 
@@ -576,6 +815,49 @@ mod tests {
         assert_eq!(state.senses.runtime_view().state, AgentState::Stopped);
         state.senses.finish_task(task_id, AgentState::Stopped, None);
         assert!(!state.senses.is_busy());
+    }
+
+    #[test]
+    fn the_senses_view_reports_system_and_glance_without_leaking_after_privacy() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        save_settings(&state, |settings| {
+            settings.senses.screen = true;
+            settings.senses.glances = true;
+            settings.senses.system = true;
+        })
+        .unwrap();
+        state.senses.set_system_reading(SystemReading { idle_secs: Some(12.0), locked: Some(false), load: Some(0.42) });
+        let events = state.life.sense_glance("a browser is open");
+        assert!(!events.is_empty(), "a glance makes him look up");
+        let view = build_view(&state);
+        assert_eq!(view.system, SystemView { idle_secs: Some(12), locked: Some(false), load_percent: Some(42) });
+        assert_eq!(view.last_glance.as_deref(), Some("a browser is open"));
+
+        state.life.apply_for_test(buddy_core::Command::Privacy(true));
+        state.senses.sync();
+        let view = build_view(&state);
+        assert_eq!(view.system, SystemView::default(), "privacy clears the system reading from the view");
+        assert_eq!(view.last_glance, None, "privacy clears the glance");
+    }
+
+    #[test]
+    fn a_glance_without_the_glances_or_screen_switch_is_ignored() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        save_settings(&state, |settings| {
+            settings.senses.screen = true;
+            settings.senses.glances = false;
+        })
+        .unwrap();
+        assert!(state.life.sense_glance("a browser").is_empty());
+        assert_eq!(build_view(&state).last_glance, None);
+        save_settings(&state, |settings| {
+            settings.senses.screen = false;
+            settings.senses.glances = true;
+        })
+        .unwrap();
+        assert!(state.life.sense_glance("a browser").is_empty());
     }
 
     #[tokio::test]

@@ -20,6 +20,19 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+/// A skill the person wrote for their own use (FR-SKILL-12): client-side, never sent to the
+/// marketplace, no review or charge. It is kept in the local database as the `private_skills`
+/// state document, so the export carries it and the marketplace never sees it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivateSkill {
+    pub id: i64,
+    pub title: String,
+    pub description: String,
+    pub body: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Risk {
@@ -44,7 +57,7 @@ pub struct Skill {
     pub risk: Risk,
     /// The names of its arguments, the first being the main one.
     pub arguments: &'static [&'static str],
-    /// False for a skill whose platform work is not built yet (`replay_workflow`).
+    /// True for every built-in skill; the shell routes `replay_workflow` to the workflows host.
     pub available: bool,
 }
 
@@ -56,7 +69,7 @@ pub const SKILLS: [Skill; 9] = [
     Skill { name: "make_note", risk: Risk::Changes, arguments: &["text"], available: true },
     Skill { name: "move_file", risk: Risk::Changes, arguments: &["from", "to"], available: true },
     Skill { name: "run_command", risk: Risk::Sensitive, arguments: &["command"], available: true },
-    Skill { name: "replay_workflow", risk: Risk::Changes, arguments: &["workflow", "id"], available: false },
+    Skill { name: "replay_workflow", risk: Risk::Changes, arguments: &["workflow", "id"], available: true },
     Skill { name: "run_helper", risk: Risk::Sensitive, arguments: &["helper", "args"], available: true },
 ];
 

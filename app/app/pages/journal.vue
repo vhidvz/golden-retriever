@@ -82,12 +82,6 @@ function runExport(): void {
     });
 }
 
-/** What the polite region announces: the saved path, or the failure in the reader's words. */
-const exportAnnouncement = computed(() => {
-  if (exportedPath.value) return `${t.value.journal.exported} ${exportedPath.value}`;
-  if (exportFailed.value) return t.value.journal.exportFailed;
-  return "";
-});
 </script>
 
 <template>
@@ -122,12 +116,17 @@ const exportAnnouncement = computed(() => {
       {{ exporting ? t.journal.exporting : t.journal.exportAction }}
     </button>
     <!-- Persistent from mount, so the result (a path or a failure) is announced; a region
-         inserted together with its text is not. -->
-    <p class="sr-only" aria-live="polite" aria-atomic="true">{{ exportAnnouncement }}</p>
-    <p v-if="exportedPath" class="muted small saved">
+         inserted together with its text is not. The path keeps its left-to-right direction in
+         the announcement, and the visible copy below is hidden from the accessibility tree so
+         the result is read once, not twice. -->
+    <p class="sr-only" aria-live="polite" aria-atomic="true">
+      <template v-if="exportedPath">{{ t.journal.exported }} <span dir="ltr">{{ exportedPath }}</span></template>
+      <template v-else-if="exportFailed">{{ t.journal.exportFailed }}</template>
+    </p>
+    <p v-if="exportedPath" class="muted small saved" aria-hidden="true">
       {{ t.journal.exported }}
       <span dir="ltr">{{ exportedPath }}</span>
     </p>
-    <p v-if="exportFailed" class="warn">{{ t.journal.exportFailed }}</p>
+    <p v-if="exportFailed" class="warn" aria-hidden="true">{{ t.journal.exportFailed }}</p>
   </section>
 </template>

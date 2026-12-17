@@ -96,7 +96,7 @@ impl Default for Settings {
             audio_model: "gemma4:e4b".into(),
             night_shift_hours: 0.0,
             pictures: "away".into(),
-            show_desktop_dog: false,
+            show_desktop_dog: true,
             desktop_control: false,
             desktop_listen: false,
             camera_vision: false,
@@ -251,16 +251,16 @@ mod tests {
         assert_eq!(growth(5.0), 1.0);
     }
 
-    // D-039: the desktop dog is off by default, and a settings record written before the
-    // key existed reads as off instead of failing to load.
+    // D-046: the new CC0 body is shown on the desktop by default; an older settings record
+    // without the key reads as shown, and an explicit false still hides him.
     #[test]
-    fn the_desktop_dog_is_off_by_default_and_older_settings_read_as_off() {
-        assert!(!Settings::default().show_desktop_dog);
+    fn the_desktop_dog_is_visible_by_default_and_can_be_hidden() {
+        assert!(Settings::default().show_desktop_dog);
         let old: Settings = serde_json::from_value(serde_json::json!({ "adult_days": 300.0 })).unwrap();
-        assert!(!old.show_desktop_dog);
+        assert!(old.show_desktop_dog);
         assert_eq!(old.adult_days, 300.0, "the rest of the record is kept");
-        let on: Settings = serde_json::from_value(serde_json::json!({ "show_desktop_dog": true })).unwrap();
-        assert!(on.show_desktop_dog, "the setting is parsed, not only defaulted");
+        let off: Settings = serde_json::from_value(serde_json::json!({ "show_desktop_dog": false })).unwrap();
+        assert!(!off.show_desktop_dog, "the setting is parsed, not only defaulted");
     }
 
     // D-042: desktop control, listening and camera vision are off by default; an older

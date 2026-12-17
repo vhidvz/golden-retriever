@@ -9,6 +9,7 @@ import App from "~/app.vue";
 const apiMock = vi.hoisted(() => ({
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
+  setShowDesktopDog: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -18,6 +19,7 @@ vi.mock("~/lib/api", () => ({
     rename: vi.fn(),
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
+    setShowDesktopDog: apiMock.setShowDesktopDog,
   },
   errorCode: () => "internal",
 }));
@@ -31,6 +33,7 @@ describe("Settings", () => {
       payment_gateway: { state: "not_configured" },
       identity: { state: "configured" },
       language: "en",
+      show_desktop_dog: true,
     });
     apiMock.setLanguage.mockResolvedValue(undefined);
 
@@ -58,6 +61,7 @@ describe("Settings", () => {
       payment_gateway: { state: "invalid", reason: "prices_moved_to_gateway" },
       identity: { state: "invalid", reason: "identity" },
       language: "en",
+      show_desktop_dog: false,
     });
     apiMock.setLanguage.mockResolvedValue(undefined);
 
@@ -87,6 +91,31 @@ describe("Settings", () => {
     expect(wrapper.text()).toContain("قیمت‌ها اکنون از درگاه پرداخت می‌آیند. `plan_prices` و `top_up_product` را از فایل تنظیمات حذف کنید.");
     expect(wrapper.text()).not.toContain("prices_moved_to_gateway");
 
+    wrapper.unmount();
+  });
+
+  it("turns the desktop dog off and on from Settings", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "/home/owner/.config/buddy/settings.json",
+      settings_file_exists: true,
+      model_gateway: { state: "configured" },
+      payment_gateway: { state: "configured" },
+      identity: { state: "configured" },
+      language: "en",
+      show_desktop_dog: true,
+    });
+    apiMock.setLanguage.mockResolvedValue(undefined);
+    apiMock.setShowDesktopDog.mockResolvedValue(false);
+    const wrapper = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+
+    const checkbox = wrapper.find("input[type='checkbox']");
+    expect((checkbox.element as HTMLInputElement).checked).toBe(true);
+    await checkbox.setValue(false);
+    await flushPromises();
+    expect(apiMock.setShowDesktopDog).toHaveBeenCalledWith(false);
+    expect((wrapper.find("input[type='checkbox']").element as HTMLInputElement).checked).toBe(false);
+    expect(wrapper.text()).toContain("Grab3D");
     wrapper.unmount();
   });
 });

@@ -2,6 +2,20 @@ import { describe, expect, it } from "vitest";
 import { CLIPS, type ClipSpec } from "./catalog";
 import { NEUTRAL, applyActivity, posturePose } from "./channels";
 
+/** The ten lower-joint channels (dog-motion.md section 2); absent means neutral 0. */
+const LOWER_CHANNELS = [
+  "frontLLower",
+  "frontRLower",
+  "frontLPaw",
+  "frontRPaw",
+  "hindLLower",
+  "hindRLower",
+  "hindLFoot",
+  "hindRFoot",
+  "hindLPaw",
+  "hindRPaw",
+] as const;
+
 function spec(name: string): ClipSpec {
   const found = CLIPS[name];
   if (!found) throw new Error(`the catalog is missing ${name}`);
@@ -13,7 +27,7 @@ describe("channels", () => {
     const sit = posturePose("sit");
     expect(sit.hip).toBeCloseTo(0.45);
     expect(sit.frontL).toBeCloseTo(-28);
-    expect(sit.hindL).toBeCloseTo(57);
+    expect(sit.hindL).toBeCloseTo(12);
   });
 
   it("closes the eyes on a blink and opens them after", () => {
@@ -31,15 +45,114 @@ describe("channels", () => {
 
   it("lies the sphinx flat with the legs forward", () => {
     const lie = posturePose("lie");
-    expect(lie.hip).toBeCloseTo(0.24);
+    expect(lie.hip).toBeCloseTo(0.28);
     expect(lie.frontL).toBeCloseTo(80);
     expect(lie.hindL).toBeCloseTo(75);
     expect(lie.roll).toBeCloseTo(0);
   });
 
+  it("carries the lower-joint angles in the sit and lie dictionaries", () => {
+    const sit = posturePose("sit");
+    const lie = posturePose("lie");
+    const side = posturePose("sleep_side");
+    expect(sit.hindLLower).toBeCloseTo(-85);
+    expect(sit.hindLFoot).toBeCloseTo(130);
+    expect(lie.frontLLower).toBeCloseTo(-18);
+    expect(lie.frontRLower).toBeCloseTo(-15);
+    expect(lie.frontLPaw).toBeCloseTo(-76);
+    expect(lie.frontRPaw).toBeCloseTo(-80);
+    expect(lie.hindLLower).toBeCloseTo(-115);
+    expect(side.frontLLower).toBeCloseTo(-70);
+    expect(side.hindLLower).toBeCloseTo(-90);
+    // The side lie's lower legs are more bent than the upper ones (section 3).
+    expect(Math.abs(posturePose("sleep_side").hindRLower ?? 0)).toBeGreaterThan(
+      Math.abs(posturePose("sleep_side").hindR),
+    );
+  });
+
+  it("leaves every lower-joint channel out of the static standing clips", () => {
+    // Walk, trot, gallop and the stepping clips carry articulated lower joints; the plain
+    // standing clips (and a drawn transition recorded in a standing posture) keep their old
+    // compact channel set. Locomotion is covered by its own test below.
+    const staticStanding = [
+      "stand_idle",
+      "eat",
+      "drink",
+      "sniff_ground",
+      "sniff_air",
+      "play_bow",
+      "stretch",
+      "stretch_back",
+      "yawn_stand",
+      "shake",
+      "look_front_stand",
+      "look_left_stand",
+      "look_right_stand",
+      "look_up_stand",
+      "look_down_stand",
+    ];
+    for (const name of staticStanding) {
+      const clip = CLIPS[name]!;
+      expect(clip, name).toBeDefined();
+      const base = posturePose(clip.posture);
+      const frames = Math.max(1, Math.round(clip.seconds * clip.fps));
+      for (let i = 0; i < frames; i += 1) {
+        const pose = applyActivity(base, clip.name, i / clip.fps, 1, 1);
+        for (const channel of LOWER_CHANNELS) {
+          expect(channel in pose, `${clip.name}/${i} carries ${channel}`).toBe(false);
+        }
+      }
+    }
+  });
+
+  it("articulates the lower joints through a walk and a scratch, and stages the laid-down transition", () => {
+    const walkA = applyActivity(posturePose("stand"), "walk", 0.18, 1, 9);
+    const walkB = applyActivity(posturePose("stand"), "walk", 0.52, 1, 9);
+    expect(Math.abs((walkA.frontLLower ?? 0) - (walkB.frontLLower ?? 0))).toBeGreaterThan(1);
+    expect(Math.abs((walkA.hindLFoot ?? 0) - (walkB.hindLFoot ?? 0))).toBeGreaterThan(1);
+
+    const scratchA = applyActivity(posturePose("sit"), "scratch_l", 0.04, 1, 3);
+    const scratchB = applyActivity(posturePose("sit"), "scratch_l", 0.12, 1, 3);
+    expect(Math.abs((scratchA.hindLLower ?? 0) - (scratchB.hindLLower ?? 0))).toBeGreaterThan(1);
+    expect(scratchA.hindL!).toBeLessThan(135);
+
+    const lie = spec("stand_to_lie");
+    const half = applyActivity(NEUTRAL, "stand_to_lie", lie.seconds * 0.52, 1, 1);
+    const end = applyActivity(NEUTRAL, "stand_to_lie", lie.seconds, 1, 1);
+    expect(half.hip).toBeCloseTo(posturePose("sit").hip, 1);
+    expect(end.frontL).toBeCloseTo(posturePose("lie").frontL);
+    expect(end.hip).toBeCloseTo(posturePose("lie").hip);
+  });
+
+  it("carries the lower-joint channels in a sit and a lie frame", () => {
+    const sit = applyActivity(posturePose("sit"), "sit_idle", 1.0, 1, 1);
+    expect(sit.hindLLower).toBeCloseTo(-85);
+    expect(sit.hindLFoot).toBeCloseTo(130);
+    expect(sit.hindL).toBeCloseTo(posturePose("sit").hindL);
+
+    const lie = applyActivity(posturePose("lie"), "lie_chin", 1.0, 1, 1);
+    expect(lie.frontLLower).toBeCloseTo(-18);
+    expect(lie.frontLPaw).toBeCloseTo(-76);
+    expect(lie.frontRLower).toBeCloseTo(-15);
+    expect(lie.frontRPaw).toBeCloseTo(-80);
+    expect(lie.hindLLower).toBeCloseTo(-115);
+  });
+
+  it("carries the lower joints through a stand-to-sit blend", () => {
+    const transition = spec("stand_to_sit");
+    const sit = posturePose("sit");
+    const start = applyActivity(NEUTRAL, "stand_to_sit", 0, 1, 1);
+    const end = applyActivity(NEUTRAL, "stand_to_sit", transition.seconds, 1, 1);
+    // The union of the two postures' keys is kept; an absent side lerps from neutral 0.
+    for (const channel of LOWER_CHANNELS) {
+      expect(start[channel], `start ${channel}`).toBeCloseTo(0);
+      expect(end[channel], `end ${channel}`).toBeCloseTo(sit[channel] ?? 0);
+    }
+  });
+
   it("rolls onto the side and closes the eyes to sleep", () => {
     const side = posturePose("sleep_side");
-    expect(side.hip).toBeCloseTo(0.4);
+    expect(side.hip).toBeCloseTo(0.27);
     expect(side.roll).toBeCloseTo(-80);
     expect(side.eyes).toBe(0);
     expect(posturePose("sleep_curl").eyes).toBe(0);

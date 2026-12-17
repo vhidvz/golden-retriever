@@ -15,6 +15,7 @@ const apiMock = vi.hoisted(() => ({
   sensesSetModel: vi.fn(),
   sensesSetControl: vi.fn(),
   sensesSetCameraVision: vi.fn(),
+  sensesClearObservations: vi.fn(),
   sensesLookScreen: vi.fn(),
   sensesLookCamera: vi.fn(),
   desktopCommand: vi.fn(),
@@ -57,6 +58,9 @@ const BASE: SensesView = {
     context: false,
     glances: false,
   },
+  system: { idle_secs: null, locked: null, load_percent: null },
+  last_glance: null,
+  presence: null,
   privacy: false,
   desktop_control: false,
   desktop_listen: false,
@@ -127,6 +131,7 @@ beforeEach(() => {
   apiMock.sensesSetModel.mockResolvedValue(BASE);
   apiMock.sensesSetControl.mockResolvedValue({ ...BASE, desktop_control: true });
   apiMock.sensesSetCameraVision.mockResolvedValue({ ...BASE, camera_vision: true });
+  apiMock.sensesClearObservations.mockResolvedValue({ ...BASE, last_glance: null });
   apiMock.sensesLookScreen.mockResolvedValue({ summary: "A notes window with a list." });
   apiMock.sensesLookCamera.mockResolvedValue({ summary: "Someone is sitting at the desk." });
   apiMock.desktopCommand.mockResolvedValue(PENDING);
@@ -250,6 +255,27 @@ describe("Senses", () => {
     wrapper.unmount();
   });
 
+  it("shows what the system sense reports and clears the glance note", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      system: { idle_secs: 42, locked: false, load_percent: 25 },
+      last_glance: "A browser is open.",
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+
+    const system = card(wrapper, "System sense");
+    expect(system.text()).toContain("42 s idle");
+    expect(system.text()).toContain("Unlocked");
+    expect(system.text()).toContain("25% load");
+    const glance = card(wrapper, "Automatic glances");
+    expect(glance.text()).toContain("A browser is open.");
+    await glance.find("button").trigger("click");
+    await flushPromises();
+    expect(apiMock.sensesClearObservations).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+  });
+
   it("renders Persian labels and keeps the actions localized", async () => {
     await setLanguage("فارسی");
     apiMock.sensesState.mockResolvedValue({
@@ -266,5 +292,19 @@ describe("Senses", () => {
     expect(wrapper.text()).toContain("نوشتن: hello");
     wrapper.unmount();
     await setLanguage("English");
+  });
+
+  it("shows movement-only camera presence while the camera sense is on", async () => {
+    const ON: SensesView = {
+      ...BASE,
+      senses: { ...BASE.senses, camera: true },
+      capabilities: { ...BASE.capabilities, camera: true },
+      presence: true,
+    };
+    apiMock.sensesState.mockResolvedValue(ON);
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    expect(wrapper.text()).toContain("Camera presence: Someone is here (movement seen).");
+    wrapper.unmount();
   });
 });

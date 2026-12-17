@@ -193,6 +193,9 @@ pub fn night_pressure(hour: f64) -> f64 {
     }
 }
 
+/// How long a screen glance summary is kept (5 minutes, FR-SENSE-3).
+pub const GLANCE_TTL_SECS: f64 = 300.0;
+
 pub struct Sim {
     pub identity: Identity,
     pub life: Life,
@@ -336,8 +339,13 @@ impl Sim {
         }
     }
 
-    /// Start recording the applications the user works through.
+    /// Start recording the applications the user works through. `start_app` is the app in
+    /// front when recording begins, when the desktop sense can tell it (the routine's context).
     pub fn start_workflow_recording(&mut self, name: String, now: f64) -> Result<()> {
+        self.start_workflow_recording_from(name, None, now)
+    }
+
+    pub fn start_workflow_recording_from(&mut self, name: String, start_app: Option<String>, now: f64) -> Result<()> {
         if self.recording.is_some() || self.action_recording.is_some() {
             bail!("a workflow is already being recorded");
         }
@@ -345,7 +353,7 @@ impl Sim {
         if name.is_empty() {
             bail!("a workflow needs a name");
         }
-        self.recording = Some(Recording::new(name.to_string(), now));
+        self.recording = Some(Recording::with_start_app(name.to_string(), now, start_app));
         Ok(())
     }
 
@@ -353,8 +361,16 @@ impl Sim {
     pub fn stop_workflow_recording(&mut self, now: f64) -> Result<Workflow> {
         let recording = self.recording.take().ok_or_else(|| anyhow::anyhow!("no workflow is being recorded"))?;
         let name = recording.name.clone();
+        let start_app = recording.start_app.clone();
         let apps = recording.finish(now);
-        self.workflows.record(&name, &apps, now)
+        let mut workflow = self.workflows.record(&name, &apps, now)?;
+        if let Some(start) = start_app
+            && let Some(saved) = self.workflows.get_mut(workflow.id)
+        {
+            saved.context.start_app = Some(start.clone());
+            workflow.context.start_app = Some(start);
+        }
+        Ok(workflow)
     }
 
     pub fn cancel_workflow_recording(&mut self) -> bool {
@@ -415,6 +431,29 @@ impl Sim {
         self.workflows.list()
     }
 
+    pub fn workflow(&self, id: u64) -> Option<Workflow> {
+        self.workflows.get(id).cloned()
+    }
+
+    /// The active application-sequence recording's name and settled app count, if any.
+    pub fn recording_progress(&self) -> Option<(String, usize)> {
+        self.recording.as_ref().map(|recording| (recording.name.clone(), recording.count()))
+    }
+
+    /// Save a typed workflow (open-app and manual steps at this stage).
+    pub fn record_workflow_steps(&mut self, name: &str, steps: Vec<WorkflowStep>, now: f64) -> Result<Workflow> {
+        self.workflows.record_steps(name, steps, now)
+    }
+
+    /// Edit a saved routine, keeping its id, creation time and replay history.
+    pub fn update_workflow_steps(&mut self, id: u64, name: &str, steps: Vec<WorkflowStep>) -> Result<Workflow> {
+        self.workflows.update_steps(id, name, steps)
+    }
+
+    pub fn has_workflow_recording(&self) -> bool {
+        self.recording.is_some() || self.action_recording.is_some()
+    }
+
     pub fn workflow_mut(&mut self, id: u64) -> Option<&mut Workflow> {
         self.workflows.get_mut(id)
     }
@@ -423,8 +462,8 @@ impl Sim {
         self.workflows.remove(id)
     }
 
-    pub fn workflow_outcome(&mut self, id: u64, ok: bool, now: f64) {
-        self.workflows.outcome(id, ok, now);
+    pub fn workflow_outcome(&mut self, id: u64, ok: bool, error: Option<String>, now: f64) {
+        self.workflows.outcome_with_error(id, ok, error, now);
     }
 
     pub fn mind(&self) -> Mind {
@@ -904,6 +943,8 @@ impl Sim {
                     self.settings.privacy_mode = on;
                     if on {
                         self.patterns.pause();
+                        // FR-SENSE-7: privacy mode clears the context note and the glance.
+                        self.clear_observations();
                     }
                     self.out.push(journal("privacy_mode", json!({ "on": on })));
                 }
@@ -1344,9 +1385,24 @@ impl Sim {
         }
     }
 
+    /// Forgets the ephemeral observations (a glance summary, the typing note); nothing on
+    /// disk holds them. Privacy mode calls this, and so does the panel's Clear button.
+    pub fn clear_observations(&mut self) {
+        self.glimpse = None;
+        self.typing = None;
+        self.typing_look_pending = false;
+    }
+
+    /// The screen glance summary while it is fresh: kept for 300 seconds at most (FR-SENSE-3).
+    pub fn last_glance(&self, now: f64) -> Option<String> {
+        self.glimpse.as_ref().filter(|(at, _)| now - at < GLANCE_TTL_SECS).map(|(_, what)| what.clone())
+    }
+
     /// Takes in something perceived. Ignored unless that sense is allowed and privacy mode is off.
     pub fn sense(&mut self, stimulus: Stimulus, now: f64) -> Vec<Output> {
-        if self.settings.privacy_mode || self.settings.senses.get(stimulus.source()) != Some(true) {
+        let allowed = self.settings.senses.get(stimulus.source()) == Some(true)
+            && (!matches!(stimulus, Stimulus::Glimpse { .. }) || (self.settings.senses.glances && self.settings.senses.screen));
+        if self.settings.privacy_mode || !allowed {
             if matches!(stimulus, Stimulus::Focus { .. }) {
                 self.patterns.pause();
             }
@@ -1531,7 +1587,7 @@ impl Sim {
             "personality": self.personality,
             "favourite_spot": self.habits.favourite(),
             "you": { "away": self.user_away, "busy": (self.busy * 100.0).round() / 100.0 },
-            "last_look_at_the_screen": self.glimpse.as_ref().filter(|(at, _)| now - at < 600.0).map(|(_, what)| what),
+            "last_look_at_the_screen": self.last_glance(now),
             "typing": self.typing.as_ref().filter(|(at, _, _)| now - at < 120.0).map(|(at, kind, words)| {
                 json!({ "kind": kind, "words": words, "secs_ago": (now - at).max(0.0).round() })
             }),
@@ -1939,6 +1995,25 @@ mod tests {
     }
 
     #[test]
+    fn a_glance_summary_needs_the_glances_switch_expires_and_privacy_clears_it() {
+        let mut s = sim(0);
+        s.settings.senses.screen = true;
+        s.settings.senses.glances = false;
+        assert!(s.sense(Stimulus::Glimpse { summary: "a browser".into() }, 2.0).is_empty(), "glances off ignores a Glimpse");
+        s.settings.senses.glances = true;
+        s.sense(Stimulus::Glimpse { summary: "a browser".into() }, 3.0);
+        assert_eq!(s.last_glance(3.0).as_deref(), Some("a browser"));
+        assert_eq!(s.explain(3.0)["last_look_at_the_screen"], "a browser");
+        assert!(s.last_glance(3.0 + GLANCE_TTL_SECS + 1.0).is_none(), "kept for five minutes at most");
+        assert!(s.explain(3.0 + GLANCE_TTL_SECS + 1.0)["last_look_at_the_screen"].is_null());
+
+        s.sense(Stimulus::Typing { app: "editor".into(), kind: "prose".into(), words: 4, chars: 20 }, 4.0);
+        s.apply(Command::Privacy(true), 5.0);
+        assert!(s.last_glance(5.0).is_none(), "privacy clear");
+        assert!(s.explain(5.0)["typing"].is_null(), "privacy clears the typing note too");
+    }
+
+    #[test]
     fn an_offer_never_fires_while_privacy_is_on_or_the_desktop_sense_is_off() {
         let mut s = sim(0);
         let now = a_habit_mid_way(&mut s);
@@ -2011,11 +2086,14 @@ mod tests {
     #[test]
     fn focus_events_are_recorded_while_a_recording_is_active() {
         let mut s = sim(0);
-        s.start_workflow_recording("morning".into(), 0.0).unwrap();
+        s.start_workflow_recording_from("morning".into(), Some("browser".into()), 0.0).unwrap();
         s.sense(Stimulus::Focus { app: "terminal".into() }, 0.0);
         s.sense(Stimulus::Focus { app: "editor".into() }, 30.0);
         let workflow = s.stop_workflow_recording(40.0).unwrap();
         assert_eq!(workflow.apps, vec!["terminal", "editor"]);
+        assert_eq!(workflow.context.start_app.as_deref(), Some("browser"), "the app in front when recording began is kept as context");
+        assert_eq!(workflow.context.apps, vec!["terminal", "editor"]);
+        assert_eq!(workflow.outcome.as_ref().map(|o| o.app.as_str()), Some("editor"));
         assert_eq!(s.workflows().len(), 1);
     }
 

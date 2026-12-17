@@ -9,6 +9,8 @@ import App from "~/app.vue";
 const apiMock = vi.hoisted(() => ({
   lifeStatus: vi.fn(),
   skillsState: vi.fn(),
+  privateSkillSave: vi.fn(),
+  privateSkillDelete: vi.fn(),
   skillPolicy: vi.fn(),
   pickFolder: vi.fn(),
   skillFolderAdd: vi.fn(),
@@ -28,6 +30,8 @@ vi.mock("~/lib/api", () => ({
   api: {
     lifeStatus: apiMock.lifeStatus,
     skillsState: apiMock.skillsState,
+    privateSkillSave: apiMock.privateSkillSave,
+    privateSkillDelete: apiMock.privateSkillDelete,
     skillPolicy: apiMock.skillPolicy,
     pickFolder: apiMock.pickFolder,
     skillFolderAdd: apiMock.skillFolderAdd,
@@ -70,7 +74,7 @@ const SKILLS = [
   { name: "make_note", risk: "changes", arguments: ["text"], policy: "ask", available: true },
   { name: "move_file", risk: "changes", arguments: ["from", "to"], policy: "ask", available: true },
   { name: "run_command", risk: "sensitive", arguments: ["command"], policy: "ask", available: true },
-  { name: "replay_workflow", risk: "changes", arguments: ["workflow", "id"], policy: "ask", available: false },
+  { name: "replay_workflow", risk: "changes", arguments: ["workflow", "id"], policy: "ask", available: true },
   { name: "run_helper", risk: "sensitive", arguments: ["helper", "args"], policy: "ask", available: true },
 ];
 
@@ -102,6 +106,7 @@ const STATE = {
   commands: ["echo hello"],
   standing: [{ key: "terminal > editor > browser", apps: ["terminal", "editor", "browser"], answer: "always" }],
   helpers: [HELPER, BROKEN],
+  private_skills: [],
   last: null,
   can_undo: false,
 };
@@ -147,6 +152,8 @@ beforeEach(() => {
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
   apiMock.skillsState.mockResolvedValue(STATE);
+  apiMock.privateSkillSave.mockResolvedValue(STATE);
+  apiMock.privateSkillDelete.mockResolvedValue(STATE);
   apiMock.skillPolicy.mockResolvedValue(STATE);
   apiMock.pickFolder.mockResolvedValue(null);
   apiMock.skillFolderAdd.mockResolvedValue(STATE);
@@ -178,13 +185,73 @@ describe("Skills", () => {
     expect(rows).toHaveLength(9);
     expect(what.text()).toContain("Find files");
     expect(what.text()).toContain("always asks");
-    expect(what.text()).toContain("Not available yet");
+    expect(what.text()).not.toContain("Not available yet");
 
     // A sensitive skill has no Allow choice at all.
     const runCommand = rows.find((row) => row.text().includes("Run a command"))!;
     expect(runCommand.findAll("option").map((option) => option.text())).toEqual(["Ask", "Deny"]);
     const findFiles = rows.find((row) => row.text().includes("Find files"))!;
     expect(findFiles.findAll("option").map((option) => option.text())).toEqual(["Allow", "Ask", "Deny"]);
+    wrapper.unmount();
+  });
+
+  it("creates, edits and deletes a private skill locally", async () => {
+    const savedSkill = {
+      id: 1,
+      title: "Morning notes",
+      description: "A checklist",
+      body: "Check the calendar",
+      created_at: 1,
+      updated_at: 1,
+    };
+    const saved = { ...STATE, private_skills: [savedSkill] };
+    apiMock.privateSkillSave.mockResolvedValue(saved);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    let cardNow = card(wrapper, "Private skills");
+    expect(cardNow.text()).toContain("No private skills yet.");
+    await cardNow.find("input[name='title']").setValue("Morning notes");
+    await cardNow.find("textarea[name='description']").setValue("A checklist");
+    await cardNow.find("textarea[name='body']").setValue("Check the calendar");
+    await cardNow.find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.privateSkillSave).toHaveBeenCalledWith({
+      id: null,
+      title: "Morning notes",
+      description: "A checklist",
+      body: "Check the calendar",
+    });
+
+    cardNow = card(wrapper, "Private skills");
+    expect(cardNow.text()).toContain("Morning notes");
+    expect(cardNow.text()).toContain("Private");
+    expect(cardNow.text()).not.toContain("Free");
+    await cardNow.findAll("button").find((button) => button.text() === "Edit")!.trigger("click");
+    await flushPromises();
+    expect((card(wrapper, "Private skills").find("input[name='title']").element as HTMLInputElement).value).toBe("Morning notes");
+    await card(wrapper, "Private skills").find("input[name='title']").setValue("Evening notes");
+    apiMock.privateSkillSave.mockResolvedValue({
+      ...saved,
+      private_skills: [{ ...savedSkill, title: "Evening notes" }],
+    });
+    await card(wrapper, "Private skills").find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.privateSkillSave).toHaveBeenLastCalledWith({
+      id: 1,
+      title: "Evening notes",
+      description: "A checklist",
+      body: "Check the calendar",
+    });
+
+    apiMock.privateSkillDelete.mockResolvedValue({ ...STATE, private_skills: [] });
+    await card(wrapper, "Private skills").findAll("button").find((button) => button.text() === "Delete")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
+    await card(wrapper, "Private skills").findAll("button").find((button) => button.text() === "Delete it?")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.privateSkillDelete).toHaveBeenCalledWith(1);
+    expect(card(wrapper, "Private skills").text()).toContain("No private skills yet.");
     wrapper.unmount();
   });
 

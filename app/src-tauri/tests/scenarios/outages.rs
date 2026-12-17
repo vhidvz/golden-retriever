@@ -168,6 +168,7 @@ async fn sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides() {
     assert!(matches!(state.account.entitlements().time_pass, testing::TimePassState::Active { .. }));
     assert!(matches!(state.account.entitlements().credits, testing::CreditState::Balance { .. }));
 
+    fixture.clock.advance(90.0);
     for path in ["models/v1/access/time-pass", "models/v1/credits"] {
         fixture
             .sim
@@ -180,6 +181,10 @@ async fn sc_64_a_failed_refresh_reads_unknown_and_the_gateway_still_decides() {
     let entitlements = state.account.entitlements();
     assert_eq!(entitlements.time_pass, testing::TimePassState::Unknown, "a failed read is unknown, never inactive");
     assert_eq!(entitlements.credits, testing::CreditState::Unknown, "a failed read is unknown, never zero");
+    let overview = testing::account_overview(&state).await;
+    assert_eq!(overview["entitlements"]["time_pass"]["state"], "unknown");
+    assert_eq!(overview["entitlements"]["credits"]["state"], "unknown");
+    assert_eq!(overview["entitlements"]["age_secs"], 90.0, "the age is the last successful read's, not the failed refresh's");
 
     // The gateway still decides: the pass is active there, so a pass answer is served.
     let events = run_pass(&state, "sc64").await;

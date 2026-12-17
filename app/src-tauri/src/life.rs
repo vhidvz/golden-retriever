@@ -13,6 +13,7 @@ use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal
 use buddy_core::patterns::HabitAnswer;
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
+use buddy_core::workflow::{Workflow, WorkflowStep};
 use buddy_core::{Body, Command, Heard, Identity, Life as LifeRecord, Mind, Output, Settings, Sim, StateMsg, Stimulus, Store};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -94,7 +95,7 @@ pub struct LifeStatus {
 }
 
 /// A one-off for the renderer (a sound, a look), emitted as `buddy-event`.
-#[derive(Clone, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub(crate) struct RendererEvent {
     name: &'static str,
     args: serde_json::Value,
@@ -413,6 +414,94 @@ impl Life {
         self.sense_focus_at(app, now())
     }
 
+    /// Takes the focused window's full-screen state from the desktop sense into the simulation.
+    /// While privacy is on or the sense is off nothing changes (FR-SENSE-8).
+    pub(crate) fn sense_fullscreen(&self, on: bool) -> Vec<RendererEvent> {
+        let mut inner = self.lock();
+        if inner.sim.settings.privacy_mode || !inner.sim.settings.senses.desktop {
+            return Vec::new();
+        }
+        let at = now();
+        let outputs = inner.sim.sense(Stimulus::Fullscreen(on), at);
+        absorb(&mut inner, outputs, at)
+    }
+
+    /// Takes one movement-only camera presence reading into the simulation. Privacy mode or
+    /// the camera sense off never takes the reading (FR-SENSE-7).
+    pub(crate) fn sense_presence(&self, here: bool) -> Vec<RendererEvent> {
+        let mut inner = self.lock();
+        if inner.sim.settings.privacy_mode || !inner.sim.settings.senses.camera {
+            return Vec::new();
+        }
+        let at = now();
+        let outputs = inner.sim.sense(Stimulus::Presence(here), at);
+        let changed = !outputs.is_empty();
+        let events = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        if changed {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    /// Takes one reading of the system sense into the simulation. The simulation applies its
+    /// own sense and privacy gates; nothing is read while they are off (FR-SENSE-8).
+    pub(crate) fn sense_system(&self, stimuli: Vec<Stimulus>) -> Vec<RendererEvent> {
+        if stimuli.is_empty() {
+            return Vec::new();
+        }
+        let mut inner = self.lock();
+        if inner.sim.settings.privacy_mode || !inner.sim.settings.senses.system {
+            return Vec::new();
+        }
+        let at = now();
+        let mut outputs = Vec::new();
+        for stimulus in stimuli {
+            outputs.extend(inner.sim.sense(stimulus, at));
+        }
+        let changed = !outputs.is_empty();
+        let events = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        if changed {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    /// Takes one automatic screen glance summary into the simulation (FR-SENSE-3). The glance
+    /// needs both the screen and glances senses and privacy off; the summary is memory-only.
+    pub(crate) fn sense_glance(&self, summary: &str) -> Vec<RendererEvent> {
+        let summary: String = summary.trim().chars().take(500).collect();
+        if summary.is_empty() {
+            return Vec::new();
+        }
+        let mut inner = self.lock();
+        let settings = &inner.sim.settings;
+        if settings.privacy_mode || !settings.senses.screen || !settings.senses.glances {
+            return Vec::new();
+        }
+        let at = now();
+        let outputs = inner.sim.sense(Stimulus::Glimpse { summary }, at);
+        let changed = !outputs.is_empty();
+        let events = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        if changed {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    /// The fresh screen-glance summary, if any (five minutes at most).
+    pub fn last_glance(&self) -> Option<String> {
+        self.lock().sim.last_glance(now())
+    }
+
+    /// Forgets the in-memory context note and screen glance; the panel's Clear button and
+    /// privacy mode both call this.
+    pub fn clear_observations(&self) {
+        self.lock().sim.clear_observations();
+    }
+
     fn sense_focus_at(&self, app: &str, at: f64) -> Vec<RendererEvent> {
         let mut inner = self.lock();
         let outputs = inner.sim.sense(Stimulus::Focus { app: app.to_string() }, at);
@@ -571,6 +660,121 @@ impl Life {
 
     pub fn recent_journal(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
         self.lock().store.recent_journal(limit)
+    }
+
+    /// Starts recording the applications the person switches through for a workflow.
+    pub fn start_workflow_recording(&self, name: &str, start_app: Option<&str>) -> Result<()> {
+        let mut inner = self.lock();
+        inner.sim.start_workflow_recording_from(name.to_string(), start_app.map(str::to_string), now())
+    }
+
+    /// Stops recording and saves the routine (at least two settled applications).
+    pub fn stop_workflow_recording(&self) -> Result<Workflow> {
+        let mut inner = self.lock();
+        let workflow = inner.sim.stop_workflow_recording(now())?;
+        persist(&inner, now())?;
+        Ok(workflow)
+    }
+
+    pub fn cancel_workflow_recording(&self) -> bool {
+        self.lock().sim.cancel_workflow_recording()
+    }
+
+    pub fn recording_progress(&self) -> Option<(String, usize)> {
+        self.lock().sim.recording_progress()
+    }
+
+    pub fn workflows(&self) -> Vec<Workflow> {
+        self.lock().sim.workflows().to_vec()
+    }
+
+    pub fn workflow(&self, id: u64) -> Option<Workflow> {
+        self.lock().sim.workflow(id)
+    }
+
+    /// Saves a typed step routine (open-app and manual steps). Validation is the caller's; the
+    /// core still trims and bounds every step.
+    pub fn record_workflow_steps(&self, name: &str, steps: Vec<WorkflowStep>) -> Result<Workflow> {
+        let mut inner = self.lock();
+        let workflow = inner.sim.record_workflow_steps(name, steps, now())?;
+        persist(&inner, now())?;
+        Ok(workflow)
+    }
+
+    /// Edits a routine's name and steps, keeping its id, creation time and replay history.
+    pub fn update_workflow_steps(&self, id: u64, name: &str, steps: Vec<WorkflowStep>) -> Result<Workflow> {
+        let mut inner = self.lock();
+        let workflow = inner.sim.update_workflow_steps(id, name, steps)?;
+        persist(&inner, now())?;
+        Ok(workflow)
+    }
+
+    pub fn delete_workflow(&self, id: u64) -> Result<bool> {
+        let mut inner = self.lock();
+        let removed = inner.sim.delete_workflow(id);
+        if removed {
+            persist(&inner, now())?;
+        }
+        Ok(removed)
+    }
+
+    pub fn workflow_outcome(&self, id: u64, ok: bool, error: Option<String>) {
+        let mut inner = self.lock();
+        inner.sim.workflow_outcome(id, ok, error, now());
+        if let Err(error) = persist(&inner, now()) {
+            warning!("could not save the workflow outcome: {error:#}");
+        }
+    }
+
+    /// The person's own skills, newest first (FR-SKILL-12). Kept as one state document, so the
+    /// export carries them and nothing here reaches the network or the marketplace.
+    pub fn private_skills(&self) -> Result<Vec<crate::skills::PrivateSkill>> {
+        Ok(self.lock().store.load::<Vec<crate::skills::PrivateSkill>>("private_skills")?.unwrap_or_default())
+    }
+
+    /// Creates (no id) or updates one private skill. `None` when the id no longer exists.
+    pub fn save_private_skill(&self, id: Option<i64>, title: &str, description: &str, body: &str) -> Result<Option<crate::skills::PrivateSkill>> {
+        let inner = self.lock();
+        let mut rows: Vec<crate::skills::PrivateSkill> = inner.store.load("private_skills")?.unwrap_or_default();
+        let at = now() as i64;
+        let saved = match id {
+            Some(id) => {
+                let Some(row) = rows.iter_mut().find(|row| row.id == id) else { return Ok(None) };
+                row.title = title.to_string();
+                row.description = description.to_string();
+                row.body = body.to_string();
+                row.updated_at = at.max(row.created_at);
+                row.clone()
+            }
+            None => {
+                let id = rows.iter().map(|row| row.id).max().unwrap_or(0) + 1;
+                let row = crate::skills::PrivateSkill {
+                    id,
+                    title: title.to_string(),
+                    description: description.to_string(),
+                    body: body.to_string(),
+                    created_at: at,
+                    updated_at: at,
+                };
+                rows.push(row.clone());
+                row
+            }
+        };
+        inner.store.save("private_skills", &rows, at)?;
+        Ok(Some(saved))
+    }
+
+    /// Deletes one private skill. True if there was one.
+    pub fn delete_private_skill(&self, id: i64) -> Result<bool> {
+        let inner = self.lock();
+        let mut rows: Vec<crate::skills::PrivateSkill> = inner.store.load("private_skills")?.unwrap_or_default();
+        let before = rows.len();
+        rows.retain(|row| row.id != id);
+        if rows.len() == before {
+            return Ok(false);
+        }
+        inner.store.save("private_skills", &rows, now() as i64)?;
+        Ok(true)
     }
 
     /// The store's own export document (D-040): his state, his memories and his journal.
@@ -803,6 +1007,49 @@ mod tests {
 
     // D-039: the setting is persisted with the rest of his settings and reaches both the
     // launch decision (through `settings`) and the panel (through `status`).
+    #[test]
+    fn a_fullscreen_app_ducks_him_and_leaving_it_brings_him_back() {
+        let dir = std::env::temp_dir().join(format!("gr-life-fullscreen-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        assert!(!life.status().state.ducked);
+        life.sense_fullscreen(true);
+        assert!(life.status().state.ducked, "he steps aside for a full-screen app");
+        life.sense_fullscreen(false);
+        assert!(!life.status().state.ducked, "and returns when it closes");
+        life.update_settings(|s| s.privacy_mode = true).unwrap();
+        life.sense_fullscreen(true);
+        assert!(!life.status().state.ducked, "privacy mode never takes the reading");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn camera_presence_reaches_the_simulation_only_when_the_camera_sense_is_on() {
+        let dir = std::env::temp_dir().join(format!("gr-life-presence-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        assert!(life.status().state.user_here);
+        // The camera sense is off by default: a presence reading is ignored.
+        life.update_settings(|s| s.senses.camera = false).unwrap();
+        life.sense_presence(false);
+        assert!(life.status().state.user_here);
+        life.update_settings(|s| s.senses.camera = true).unwrap();
+        // A quiet keyboard alone looks like an empty room; the camera confirms it.
+        life.sense_system(vec![Stimulus::UserIdle(90.0)]);
+        life.sense_presence(false);
+        assert!(!life.status().state.user_here, "no movement for a while means nobody is in front of the camera");
+        life.sense_presence(true);
+        assert!(life.status().state.user_here, "movement brings him back");
+        life.update_settings(|s| s.privacy_mode = true).unwrap();
+        life.sense_presence(false);
+        assert!(life.status().state.user_here, "privacy never takes the camera reading");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_desktop_dog_setting_is_read_back_from_the_saved_settings() {
         let dir = std::env::temp_dir().join(format!("gr-life-dog-{}", uuid::Uuid::new_v4()));

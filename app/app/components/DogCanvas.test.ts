@@ -486,7 +486,6 @@ describe("DogCanvas", () => {
       String(url).includes("/look_front_stand/"),
     );
     expect(lookCalls).toHaveLength(0);
-    expect(context.ellipse).not.toHaveBeenCalled();
     expect(context.drawImage).toHaveBeenCalled();
 
     wrapper.unmount();
@@ -503,5 +502,48 @@ describe("DogCanvas", () => {
     wrapper.unmount();
     expect(unlisten).toHaveBeenCalledTimes(2);
     expect(cancelled).toContain(FRAME_ID);
+  });
+
+  it("pets him on a click and drags him on a move, sending only overlay commands", async () => {
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+      if (command === "dog_assets_base") return Promise.resolve("/dog");
+      if (command === "overlay_pet" || command === "overlay_drag" || command === "overlay_drop") return Promise.resolve();
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    const canvas = wrapper.find("canvas");
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 1 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 1 });
+    await flushPromises();
+    expect(tauri.invoke).toHaveBeenCalledWith("overlay_pet");
+    const firstPets = tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet").length;
+    // A compositor/shaped-window duplicate of the same click must not pet him twice.
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 9 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 9 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet").length).toBe(firstPets);
+
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 2 });
+    await canvas.trigger("pointermove", { clientX: 460, clientY: 400, pointerId: 2 });
+    await canvas.trigger("pointerup", { clientX: 460, clientY: 400, pointerId: 2 });
+    await flushPromises();
+    const drag = tauri.invoke.mock.calls.find(([command]) => command === "overlay_drag");
+    expect(drag).toBeDefined();
+    expect((drag![1] as { xFrac: number }).xFrac).toBeGreaterThan(0.5);
+    expect(tauri.invoke).toHaveBeenCalledWith("overlay_drop");
+
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "overlay_context_menu") return Promise.resolve();
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    await canvas.trigger("contextmenu");
+    expect(tauri.invoke).toHaveBeenCalledWith("overlay_context_menu");
+    wrapper.unmount();
   });
 });

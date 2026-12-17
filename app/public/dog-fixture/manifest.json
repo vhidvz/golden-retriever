@@ -1,23 +1,28 @@
 {
-  "id": "g100",
-  "growth": 1.0,
-  "bake_height_px": 336.25,
-  "frame": {
-    "width": 538,
-    "height": 487
-  },
-  "ground": 0.92,
-  "complete": true,
-  "clips": [
+  "version": 1,
+  "sets": [
     {
-      "name": "stand_idle",
-      "posture": "stand",
-      "fps": 30.0,
-      "frames": 30,
-      "loop": true,
-      "gaze": "front",
-      "ground_speed": null,
-      "pose_hash": "fcf375d559142e730a8be7d23ef393c0446cdd095e70c62072cfe40444fc7e9a"
+      "id": "g100",
+      "growth": 1.0,
+      "bake_height_px": 336.25,
+      "frame": {
+        "width": 538,
+        "height": 487
+      },
+      "ground": 0.92,
+      "complete": true,
+      "clips": [
+        {
+          "name": "stand_idle",
+          "posture": "stand",
+          "fps": 30.0,
+          "frames": 30,
+          "loop": true,
+          "gaze": "front",
+          "ground_speed": null,
+          "pose_hash": "fcf375d559142e730a8be7d23ef393c0446cdd095e70c62072cfe40444fc7e9a"
+        }
+      ]
     }
   ]
 }

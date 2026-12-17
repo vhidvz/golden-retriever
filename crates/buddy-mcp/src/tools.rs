@@ -15,6 +15,11 @@ pub struct ToolInfo {
     pub description: Option<String>,
     /// The tool's input schema, as the server sent it.
     pub input_schema: Value,
+    /// Whether a call may change the world and must be confirmed every time. Derived from
+    /// the tool's annotations, which are untrusted hints: a tool the server did not mark
+    /// read-only or non-destructive counts as destructive, and an annotation can only
+    /// tighten consent, never grant it (FR-MCP-3).
+    pub destructive: bool,
 }
 
 /// What a tool call answered.

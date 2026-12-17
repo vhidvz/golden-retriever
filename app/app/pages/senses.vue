@@ -25,7 +25,7 @@ let pollTimer: number | undefined;
 let lastEscape = 0;
 
 const sources: SenseSource[] = ["system", "desktop", "window_titles", "screen", "camera", "microphone", "accessibility", "context", "glances"];
-const notBuilt: SenseSource[] = ["system", "accessibility", "context", "glances"];
+const notBuilt: SenseSource[] = ["accessibility", "context"];
 const activeStates = ["thinking", "awaiting_approval", "executing"] as const;
 
 const working = computed(() => !!view.value && (activeStates as readonly string[]).includes(view.value.state));
@@ -55,6 +55,26 @@ const audioOptions = computed<SenseModelChoice[]>(() => {
     list.unshift({ route: "local", model: current.audio_model });
   }
   return list;
+});
+
+const systemOff = computed(() => !view.value || view.value.privacy || !view.value.senses.system);
+const systemIdle = computed(() => {
+  if (!view.value) return "";
+  if (systemOff.value) return t.value.senses.systemReading.off;
+  const seconds = view.value.system.idle_secs;
+  return seconds === null ? t.value.common.unknown : fill(t.value.senses.systemReading.idle, { n: formatNumber(lang.value, seconds) });
+});
+const systemLock = computed(() => {
+  if (!view.value) return "";
+  if (systemOff.value) return t.value.senses.systemReading.off;
+  const locked = view.value.system.locked;
+  return locked === null ? t.value.common.unknown : locked ? t.value.senses.systemReading.locked : t.value.senses.systemReading.unlocked;
+});
+const systemLoad = computed(() => {
+  if (!view.value) return "";
+  if (systemOff.value) return t.value.senses.systemReading.off;
+  const percent = view.value.system.load_percent;
+  return percent === null ? t.value.common.unknown : fill(t.value.senses.systemReading.load, { percent: formatPercent(lang.value, percent / 100) });
 });
 
 function errorText(code: string): string {
@@ -99,6 +119,14 @@ function describeAction(action: DesktopAction): string {
   const template = t.value.senses.actions[kind] ?? t.value.senses.actions.unknown ?? "";
   return fill(template, values);
 }
+
+const presenceText = computed(() => {
+  const current = view.value;
+  if (!current || current.privacy || !current.senses.camera) return "";
+  if (!current.capabilities.camera) return t.value.senses.presence.unavailable;
+  if (current.presence === null) return t.value.senses.presence.waiting;
+  return current.presence ? t.value.senses.presence.here : t.value.senses.presence.absent;
+});
 
 function lookDisabled(kind: "screen" | "camera"): boolean {
   const current = view.value;
@@ -220,6 +248,10 @@ async function privacyOff(): Promise<void> {
   await load();
 }
 
+function clearObservations(): void {
+  void apply(api.sensesClearObservations());
+}
+
 function onKey(event: KeyboardEvent): void {
   if (event.key !== "Escape" || !view.value) return;
   const now = Date.now();
@@ -305,6 +337,26 @@ onUnmounted(() => {
     </section>
 
     <section class="card">
+      <h2>{{ t.senses.systemReading.title }}</h2>
+      <dl class="facts">
+        <dt>{{ t.senses.systemReading.idleLabel }}</dt>
+        <dd>{{ systemIdle }}</dd>
+        <dt>{{ t.senses.systemReading.lockLabel }}</dt>
+        <dd>{{ systemLock }}</dd>
+        <dt>{{ t.senses.systemReading.loadLabel }}</dt>
+        <dd>{{ systemLoad }}</dd>
+      </dl>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.glances.title }}</h2>
+      <p class="muted small">{{ t.senses.glances.intro }}</p>
+      <p v-if="view.last_glance" dir="auto">{{ view.last_glance }}</p>
+      <p v-else class="muted">{{ t.senses.glances.none }}</p>
+      <button :disabled="busy" @click="clearObservations">{{ t.senses.glances.clear }}</button>
+    </section>
+
+    <section class="card">
       <h2>{{ t.senses.models.title }}</h2>
       <p v-if="visionOptions.length === 0 && audioOptions.length === 0" class="muted">{{ t.senses.models.none }}</p>
       <label class="arg-field">
@@ -334,6 +386,9 @@ onUnmounted(() => {
       </div>
       <p v-if="!view.senses.screen" class="small muted">{{ t.senses.looks.screenOff }}</p>
       <p v-if="!view.senses.camera" class="small muted">{{ t.senses.looks.cameraOff }}</p>
+      <p v-else-if="presenceText" class="small muted" role="status">
+        {{ t.senses.presence.title }}: {{ presenceText }}
+      </p>
       <p v-if="lookError" role="alert" class="warn">{{ lookError }}</p>
       <div v-if="look" class="detail" dir="auto">
         <p class="small muted">{{ look.kind === "screen" ? t.senses.looks.screenSummary : t.senses.looks.cameraSummary }}</p>

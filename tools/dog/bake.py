@@ -100,7 +100,9 @@ def parse_args(argv):
     parser.add_argument("--frames", type=int, default=None, help="override each clip's count")
     parser.add_argument("--adult-height", type=int, default=672,
                         help="adult standing height in pixels (default 672)")
-    parser.add_argument("--samples", type=int, default=None, help="Cycles samples")
+    parser.add_argument("--samples", type=int, default=None, help="Cycles samples or EEVEE TAA samples")
+    parser.add_argument("--engine", choices=("cycles", "eevee"), default="cycles",
+                        help="render engine (default cycles; eevee is fast for painted texture bodies)")
     parser.add_argument("--bone-map", default=None, help="JSON channel -> bone map")
     parser.add_argument("--model", default=None, help="a .blend with the sourced rig")
     parser.add_argument("--coat", type=int, default=0,
@@ -139,7 +141,7 @@ def load_poses(path):
 
 def load_bone_map(path, fixture):
     channel_map = dict(fixture_model.DEFAULT_BONE_MAP) if fixture else {}
-    meta = {"height": 1.0, "ground_z": 0.0, "armature": None, "eye_objects": []}
+    meta = {"height": 1.0, "ground_z": 0.0, "armature": None, "eye_objects": [], "ground_point": None}
     if path is None:
         return channel_map, meta
     try:
@@ -161,6 +163,11 @@ def load_bone_map(path, fixture):
     for key in ("height", "ground_z"):
         if key in data:
             meta[key] = float(data[key])
+    if isinstance(data.get("ground_point"), list) and len(data["ground_point"]) in (2, 3):
+        point = [float(v) for v in data["ground_point"]]
+        if len(point) == 2:
+            point.append(meta["ground_z"])
+        meta["ground_point"] = point
     if "armature" in data:
         meta["armature"] = data["armature"]
     if isinstance(data.get("eye_objects"), list):
@@ -238,21 +245,34 @@ def apply_frame(model, frame, growth):
     for name in _bone_names(channel_map, "root"):
         height = HIP_REST * unit * (get("hip", 1.0) - 1.0) + get("lift", 0.0) * unit
         _translate(armature, name, (0.0, 0.0, height))
-        # The body yaw: `spin` is the authored turn (cumulative, degrees), and `face_viewer`
-        # adds its documented fraction of the camera's three-quarter angle so the dog turns
-        # toward the person. It is a root turn, not a head turn (dog-motion.md section 1).
+        # The body rotation. `pitch` and `roll` are **body** channels (dog-motion.md section 2),
+        # and the reference applies them to the body, not the chest: the whole dog pitches and
+        # rolls, hind legs and tail included. The chest carries only the spine channels, which
+        # are relative to the hips. `spin` is the authored turn (cumulative, degrees), and
+        # `face_viewer` adds its documented fraction of the camera's three-quarter angle so the
+        # dog turns toward the person. The yaw is applied last, about the world vertical.
         body_yaw = get("spin", 0.0) + get("faceViewer", 0.0) * FACE_VIEWER_FRACTION * AZIMUTH_DEG
-        _rotate(armature, name, [(WORLD_Z, body_yaw)])
-
-    for name in _bone_names(channel_map, "chest"):
         _rotate(armature, name, [
             (WORLD_X, get("pitch", 0.0)),
             (WORLD_Y, get("roll", 0.0)),
+            (WORLD_Z, body_yaw),
+        ])
+
+    for name in _bone_names(channel_map, "chest"):
+        _rotate(armature, name, [
             (WORLD_Z, get("spineYaw", 0.0)),
             (WORLD_X, get("spinePitch", 0.0)),
         ])
 
-    for channel in ("frontL", "frontR", "hindL", "hindR"):
+    # The whole leg chain: the upper joints, then each lower joint of the chain (D-037). The
+    # lower-joint channels are optional; absent is 0. A rig whose bone map has no lower bones
+    # (the fixture) simply has nothing to rotate here.
+    for channel in (
+        "frontL", "frontR",
+        "frontLLower", "frontRLower", "frontLPaw", "frontRPaw",
+        "hindL", "hindR",
+        "hindLLower", "hindRLower", "hindLFoot", "hindRFoot", "hindLPaw", "hindRPaw",
+    ):
         for name in _bone_names(channel_map, channel):
             _rotate(armature, name, [(WORLD_X, get(channel, 0.0))])
 
@@ -302,8 +322,7 @@ def _add_light(scene, name, location, energy, size):
     return obj
 
 
-def _setup_render(scene, res_x, res_y, samples, denoise=False):
-    scene.render.engine = "CYCLES"
+def _setup_render(scene, res_x, res_y, samples, denoise=False, engine="cycles"):
     scene.render.resolution_x = res_x
     scene.render.resolution_y = res_y
     scene.render.resolution_percentage = 100
@@ -312,11 +331,18 @@ def _setup_render(scene, res_x, res_y, samples, denoise=False):
     scene.render.image_settings.file_format = "WEBP"
     scene.render.image_settings.color_mode = "RGBA"
     scene.render.image_settings.quality = 90
-    scene.cycles.device = "CPU"
-    scene.cycles.samples = samples
-    scene.cycles.use_denoising = denoise
-    scene.cycles.max_bounces = 4
-    scene.cycles.transparent_max_bounces = 4
+    if engine == "eevee":
+        scene.render.engine = "BLENDER_EEVEE"
+        # EEVEE's TAA samples replace path-tracing samples; 8 is clean at the 672 px frame and
+        # several times faster for a painted-texture body.
+        scene.eevee.taa_render_samples = max(1, int(samples))
+    else:
+        scene.render.engine = "CYCLES"
+        scene.cycles.device = "CPU"
+        scene.cycles.samples = samples
+        scene.cycles.use_denoising = denoise
+        scene.cycles.max_bounces = 4
+        scene.cycles.transparent_max_bounces = 4
     # Standard (not AgX) so a frame's colors are what the material says and the app draws them
     # unchanged; the professional look pass (Task 15) owns the final color management.
     scene.view_settings.view_transform = "Standard"
@@ -330,7 +356,7 @@ def _setup_render(scene, res_x, res_y, samples, denoise=False):
     scene.world = world
 
 
-def _setup_camera(scene, adult_world_height, res_x, res_y, ground_z):
+def _setup_camera(scene, adult_world_height, res_x, res_y, ground_z, ground_point=None):
     azimuth = math.radians(AZIMUTH_DEG)
     elevation = math.radians(ELEVATION_DEG)
     # Position direction from the dog (dog faces +Y; its left is -X): front-left, slightly up.
@@ -349,12 +375,15 @@ def _setup_camera(scene, adult_world_height, res_x, res_y, ground_z):
     _look_at(camera, target)
     scene.camera = camera
 
-    # Shift the camera laterally so the ground origin projects to GROUND_FROM_TOP and the dog is
-    # horizontally centered. Orthographic projection makes this a pure offset.
+    # Shift the camera laterally so the paw line projects to GROUND_FROM_TOP and the dog is
+    # horizontally centered. Orthographic projection makes this a pure offset. A rig whose
+    # front paws are farther forward than the centre names a ground_point in its bone map so
+    # the tilted camera puts the actual contact line there instead of the origin.
+    reference = Vector(ground_point) if ground_point is not None else Vector((0.0, 0.0, ground_z))
     bpy.context.view_layer.update()
     view_width = data.ortho_scale
     view_height = view_width * res_y / res_x
-    ground = world_to_camera_view(scene, camera, Vector((0.0, 0.0, ground_z)))
+    ground = world_to_camera_view(scene, camera, reference)
     orientation = camera.matrix_world.to_quaternion()
     right = orientation @ Vector((1.0, 0.0, 0.0))
     up = orientation @ Vector((0.0, 1.0, 0.0))
@@ -509,13 +538,21 @@ def bake(args):
     adult_height = int(args.adult_height)
     res_x = int(round(FRAME_WIDTH_FACTOR * adult_height))
     res_y = int(round(FRAME_HEIGHT_FACTOR * adult_height))
-    samples = args.samples if args.samples is not None else (4 if args.fixture else 32)
-    _setup_render(scene, res_x, res_y, samples, args.denoise)
+    if args.samples is not None:
+        samples = args.samples
+    elif args.engine == "eevee":
+        samples = 8
+    else:
+        samples = 4 if args.fixture else 32
+    _setup_render(scene, res_x, res_y, samples, args.denoise, args.engine)
 
     adult_world_height = model["adult_height"]
     ground_z = model["ground_z"]
-    camera = _setup_camera(scene, adult_world_height, res_x, res_y, ground_z)
-    _add_shadow_catcher(scene, adult_world_height, ground_z)
+    camera = _setup_camera(scene, adult_world_height, res_x, res_y, ground_z, meta.get("ground_point"))
+    # EEVEE does not render Cycles' shadow-catcher plane; adding it there would show an opaque
+    # grey floor in a transparent overlay. The canvas draws the contact shadow instead.
+    if args.engine != "eevee":
+        _add_shadow_catcher(scene, adult_world_height, ground_z)
     _add_light(scene, "key", (-2.5 * adult_world_height, 2.5 * adult_world_height,
                               3.2 * adult_world_height),
                260.0 * adult_world_height ** 2, 2.0 * adult_world_height)
@@ -524,11 +561,13 @@ def bake(args):
                70.0 * adult_world_height ** 2, 2.5 * adult_world_height)
 
     stage_height = adult_world_height * growth
-    ground_projection = world_to_camera_view(
-        scene, camera, Vector((0.0, 0.0, model["ground_z"]))
+    ground_reference = (
+        Vector(meta["ground_point"]) if meta.get("ground_point") is not None
+        else Vector((0.0, 0.0, model["ground_z"]))
     )
+    ground_projection = world_to_camera_view(scene, camera, ground_reference)
     top_projection = world_to_camera_view(
-        scene, camera, Vector((0.0, 0.0, model["ground_z"] + stage_height))
+        scene, camera, ground_reference + Vector((0.0, 0.0, stage_height))
     )
     ground = 1.0 - ground_projection.y
     bake_height_px = (top_projection.y - ground_projection.y) * res_y
@@ -569,7 +608,7 @@ def bake(args):
         # render settings. A frame on disk is reused only under the same key.
         render_key = (f"{entry['pose_hash']} fps={fps:g} growth={growth:g} "
                       f"height={adult_height} coat={args.coat} samples={samples} "
-                      f"denoise={int(args.denoise)}")
+                      f"engine={args.engine} denoise={int(args.denoise)}")
         keep = args.resume and _read_text(hash_path) == render_key
         for name in os.listdir(clip_dir):
             stale = FRAME_FILE.match(name) and (

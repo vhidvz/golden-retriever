@@ -33,6 +33,15 @@ pub enum ToolError {
 /// The one thing a tool must do: answer for one call, asynchronously.
 pub trait ToolHandler: Send + Sync {
     fn spec(&self) -> ToolSpec;
+
+    /// Runs before [`ToolHandler::call`], outside the per-call timeout: a handler that needs
+    /// the person's consent waits here for their answer, so a slow decision is never cut as
+    /// a timed-out tool. The default asks nothing. A refusal stops the call before it reaches
+    /// the server; dropping the turn cancels the wait.
+    fn approve<'a>(&'a self, _args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
+    }
+
     fn call<'a>(&'a self, args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>>;
 }
 

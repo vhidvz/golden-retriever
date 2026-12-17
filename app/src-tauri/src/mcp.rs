@@ -16,20 +16,50 @@ use buddy_mcp::{McpClient, McpFailure, Permission, ServerConfig, ToolInfo, Trans
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 struct Connected {
     server: ServerConfig,
     client: Arc<McpClient>,
     tools: Vec<ToolInfo>,
-    /// Set when the server is disconnected or a tool stops being allowed; an in-flight call
-    /// stops waiting and the protocol request is cancelled.
-    cancel: watch::Sender<bool>,
+    /// Bumped when the server is disconnected or a tool's permission changes; an in-flight
+    /// call or a waiting approval compares its start generation and stops waiting. A later
+    /// grant snapshots the new generation, so a past revocation never latches.
+    cancel: watch::Sender<u64>,
 }
 
 /// One live server as `handlers` snapshots it: its saved definition, client, tools and
-/// cancellation signal.
-type Offered = (ServerConfig, Arc<McpClient>, Vec<ToolInfo>, watch::Receiver<bool>);
+/// cancellation generation.
+type Offered = (ServerConfig, Arc<McpClient>, Vec<ToolInfo>, watch::Receiver<u64>);
+
+/// One call waiting for the person's approval, as the panel shows it. The arguments are the
+/// model's own, shown once and never logged or persisted.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct PendingCallView {
+    pub id: String,
+    pub server: String,
+    pub tool: String,
+    pub description: Option<String>,
+    pub arguments: serde_json::Value,
+    pub destructive: bool,
+}
+
+struct PendingCall {
+    view: PendingCallView,
+    answer: Option<oneshot::Sender<bool>>,
+}
+
+/// Removes a pending approval if the wait ends without an answer (the turn was stopped).
+struct PendingGuard {
+    id: String,
+    pending: Arc<Mutex<BTreeMap<String, PendingCall>>>,
+}
+
+impl Drop for PendingGuard {
+    fn drop(&mut self) {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(&self.id);
+    }
+}
 
 /// The live clients, by server name.
 #[derive(Default)]
@@ -37,6 +67,7 @@ pub struct McpHost {
     connected: Arc<Mutex<BTreeMap<String, Connected>>>,
     last_error: Arc<Mutex<BTreeMap<String, String>>>,
     calls: Arc<Mutex<Vec<CallRecord>>>,
+    pending: Arc<Mutex<BTreeMap<String, PendingCall>>>,
     /// One connect at a time: the launch refresh and a page action can otherwise both spawn
     /// the same server and one child would be left running with no owner.
     connecting: tokio::sync::Mutex<()>,
@@ -56,6 +87,9 @@ pub struct ToolView {
     pub name: String,
     pub description: Option<String>,
     pub permission: Permission,
+    /// True when the server's annotations mark the tool destructive (or leave them off), so
+    /// every call is confirmed before it runs. Known only while the server is connected.
+    pub destructive: bool,
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -106,19 +140,43 @@ impl McpHost {
             if outcome == "unreachable" {
                 let entry = connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server);
                 if let Some(entry) = entry {
-                    entry.cancel.send_replace(true);
+                    entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
                 }
                 errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.to_string(), "unreachable".to_string());
             }
         });
-        let allowed: crate::tools::mcp::Allowed = {
+        let permission: crate::tools::mcp::PermissionOf = {
             let connected = Arc::clone(&self.connected);
             Arc::new(move |server, tool| {
                 connected
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .get(server)
-                    .is_some_and(|entry| entry.server.tools.get(tool) == Some(&Permission::Allow))
+                    .and_then(|entry| entry.server.tools.get(tool).copied())
+                    .unwrap_or(Permission::Deny)
+            })
+        };
+        let approver: crate::tools::mcp::Approver = {
+            let pending = Arc::clone(&self.pending);
+            Arc::new(move |ask| {
+                let pending = Arc::clone(&pending);
+                Box::pin(async move {
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let (sender, receiver) = oneshot::channel();
+                    let view = PendingCallView {
+                        id: id.clone(),
+                        server: ask.server,
+                        tool: ask.tool,
+                        description: ask.description,
+                        arguments: ask.arguments,
+                        destructive: ask.destructive,
+                    };
+                    pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(id.clone(), PendingCall { view, answer: Some(sender) });
+                    let guard = PendingGuard { id, pending };
+                    let allowed = receiver.await.unwrap_or(false);
+                    drop(guard);
+                    allowed
+                })
             })
         };
         let live: Vec<Offered> = {
@@ -127,7 +185,12 @@ impl McpHost {
         };
         live.into_iter()
             .flat_map(|(server, client, tools, cancel)| {
-                let live = crate::tools::mcp::Live { allowed: Arc::clone(&allowed), cancel, recorder: Some(Arc::clone(&recorder)) };
+                let live = crate::tools::mcp::Live {
+                    permission: Arc::clone(&permission),
+                    approver: Some(Arc::clone(&approver)),
+                    cancel,
+                    recorder: Some(Arc::clone(&recorder)),
+                };
                 crate::tools::mcp::allowed_tools(&server, client, &tools, live)
             })
             .collect()
@@ -202,7 +265,7 @@ impl McpHost {
         }
         info!("MCP server '{}' connected with {} tool(s)", server.name, tools.len());
         self.clear_error(&server.name);
-        let (cancel, _) = watch::channel(false);
+        let (cancel, _) = watch::channel(0u64);
         self.connected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -215,7 +278,7 @@ impl McpHost {
     pub fn disconnect(&self, name: &str) {
         let entry = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name);
         if let Some(entry) = entry {
-            entry.cancel.send_replace(true);
+            entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
             info!("MCP server '{name}' disconnected");
         }
     }
@@ -254,7 +317,7 @@ impl McpHost {
         if let Some(entry) = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(server) {
             let before = entry.server.tools.insert(tool.to_string(), permission);
             if permission != Permission::Allow && before != Some(permission) {
-                entry.cancel.send_replace(true);
+                entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
             }
         }
     }
@@ -286,12 +349,13 @@ impl McpHost {
                             name: tool.name.clone(),
                             description: tool.description.clone(),
                             permission: server.tools.get(&tool.name).copied().unwrap_or(Permission::Deny),
+                            destructive: tool.destructive,
                         })
                         .collect(),
                     None => server
                         .tools
                         .iter()
-                        .map(|(name, permission)| ToolView { name: name.clone(), description: None, permission: *permission })
+                        .map(|(name, permission)| ToolView { name: name.clone(), description: None, permission: *permission, destructive: false })
                         .collect(),
                 };
                 ServerView {
@@ -306,13 +370,28 @@ impl McpHost {
             .collect();
         McpView { configured, file: file.display().to_string(), servers, calls, error: None }
     }
+
+    /// The calls currently waiting for the person's approval.
+    pub fn pending_calls(&self) -> Vec<PendingCallView> {
+        self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).values().map(|pending| pending.view.clone()).collect()
+    }
+
+    /// Answers one waiting call. Unknown or already-answered ids are `None`; the answer
+    /// reaches the waiting turn once and is never stored.
+    pub fn answer_pending(&self, id: &str, allow: bool) -> Option<PendingCallView> {
+        let entry = self.pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(id)?;
+        if let Some(sender) = entry.answer {
+            let _ = sender.send(allow);
+        }
+        Some(entry.view)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use buddy_mcp::{Permission, Transport};
-    use serde_json::Map;
+    use serde_json::{Map, Value};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
@@ -460,6 +539,142 @@ mod tests {
         assert_eq!(with_server(File::default(), docs).unwrap_err().code, "documentation_address");
         let secret = NewServer { name: "remote".into(), transport: NewTransport::Http { url: "https://mcp.acme.dev/mcp?token=x".into() } };
         assert_eq!(with_server(File::default(), secret).unwrap_err().code, "secret");
+    }
+
+    fn server_with_tools(name: &str, tools: &[(&str, Permission)]) -> ServerConfig {
+        let mut configured = BTreeMap::new();
+        for (tool, permission) in tools {
+            configured.insert((*tool).to_string(), *permission);
+        }
+        ServerConfig {
+            name: name.into(),
+            enabled: true,
+            transport: Transport::Stdio { command: "node".into(), args: vec![fixture(), "modern".into()], env: BTreeMap::new() },
+            tools: configured,
+        }
+    }
+
+    async fn wait_for_pending(host: &McpHost) -> PendingCallView {
+        for _ in 0..200 {
+            if let Some(view) = host.pending_calls().into_iter().next() {
+                return view;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the approval request never appeared");
+    }
+
+    #[tokio::test]
+    async fn an_ask_tool_shows_its_arguments_and_runs_only_when_approved() {
+        let host = Arc::new(McpHost::new());
+        let saved = server_with_tools("test", &[("echo", Permission::Ask)]);
+        host.connect(&saved).await.expect("the test server connects");
+        let handlers = host.handlers();
+        assert_eq!(handlers.len(), 1, "Ask is offered to the model");
+        let mut args = Map::new();
+        args.insert("text".into(), Value::String("hi".into()));
+
+        let running = {
+            let handler = Arc::clone(&handlers[0]);
+            let args = args.clone();
+            tokio::spawn(async move {
+                handler.approve(&args).await?;
+                handler.call(&args).await
+            })
+        };
+        let pending = wait_for_pending(&host).await;
+        assert_eq!(pending.server, "test");
+        assert_eq!(pending.tool, "echo");
+        assert_eq!(pending.description.as_deref(), Some("Echo the text"));
+        assert_eq!(pending.arguments, serde_json::json!({ "text": "hi" }), "the arguments are shown before the call");
+        assert!(!pending.destructive, "a read-only tool needs approval only because it is Ask");
+        assert_eq!(host.answer_pending(&pending.id, true).map(|view| view.id), Some(pending.id));
+        assert_eq!(running.await.unwrap().expect("approved call"), "echo: hi");
+        assert!(host.pending_calls().is_empty(), "an answered request is gone");
+        assert_eq!(view(&host, std::slice::from_ref(&saved)).calls.last().map(|call| call.outcome), Some("done"));
+        host.disconnect("test");
+    }
+
+    #[tokio::test]
+    async fn a_denied_ask_tool_never_reaches_the_server() {
+        let host = Arc::new(McpHost::new());
+        let saved = server_with_tools("test", &[("echo", Permission::Ask)]);
+        host.connect(&saved).await.expect("the test server connects");
+        let handlers = host.handlers();
+        let mut args = Map::new();
+        args.insert("text".into(), Value::String("hi".into()));
+        let running = {
+            let handler = Arc::clone(&handlers[0]);
+            let args = args.clone();
+            tokio::spawn(async move {
+                handler.approve(&args).await?;
+                handler.call(&args).await
+            })
+        };
+        let pending = wait_for_pending(&host).await;
+        assert!(host.answer_pending(&pending.id, false).is_some());
+        let error = running.await.unwrap().expect_err("the person said no");
+        assert!(matches!(error, buddy_ai::ToolError::Failed(code) if code == "denied"));
+        let shown = view(&host, &[saved]);
+        assert_eq!(shown.calls.last().map(|call| call.outcome), Some("denied"));
+        assert_eq!(shown.calls.len(), 1, "only the denial is logged");
+        host.disconnect("test");
+    }
+
+    #[tokio::test]
+    async fn a_destructive_tool_confirms_every_call_even_when_allowed() {
+        let host = Arc::new(McpHost::new());
+        let saved = server_with_tools("test", &[("delete", Permission::Allow)]);
+        host.connect(&saved).await.expect("the test server connects");
+        let handlers = host.handlers();
+        assert_eq!(handlers.len(), 1);
+        let shown = view(&host, std::slice::from_ref(&saved));
+        let delete = shown.servers[0].tools.iter().find(|tool| tool.name == "delete").expect("delete");
+        assert!(delete.destructive, "the page can say every call is confirmed");
+
+        let mut args = Map::new();
+        args.insert("name".into(), Value::String("old.txt".into()));
+        for expected in ["deleted: old.txt", "deleted: old.txt"] {
+            let running = {
+                let handler = Arc::clone(&handlers[0]);
+                let args = args.clone();
+                tokio::spawn(async move {
+                    handler.approve(&args).await?;
+                    handler.call(&args).await
+                })
+            };
+            let pending = wait_for_pending(&host).await;
+            assert!(pending.destructive, "the sheet warns that the tool changes things");
+            assert_eq!(pending.arguments, serde_json::json!({ "name": "old.txt" }));
+            assert!(host.answer_pending(&pending.id, true).is_some());
+            assert_eq!(running.await.unwrap().expect("approved call"), expected, "a second call asks again");
+        }
+        host.disconnect("test");
+    }
+
+    #[tokio::test]
+    async fn revoking_while_an_approval_waits_releases_it_and_a_later_grant_still_runs() {
+        let host = Arc::new(McpHost::new());
+        let saved = server_with_tools("test", &[("echo", Permission::Ask)]);
+        host.connect(&saved).await.expect("the test server connects");
+        let handlers = host.handlers();
+        let mut args = Map::new();
+        args.insert("text".into(), Value::String("hi".into()));
+        let running = {
+            let handler = Arc::clone(&handlers[0]);
+            let args = args.clone();
+            tokio::spawn(async move { handler.approve(&args).await })
+        };
+        wait_for_pending(&host).await;
+        host.set_permission("test", "echo", Permission::Deny);
+        let error = running.await.unwrap().expect_err("the revocation reaches the waiting approval");
+        assert!(matches!(error, buddy_ai::ToolError::Failed(code) if code == "cancelled"));
+        assert_eq!(view(&host, std::slice::from_ref(&saved)).calls.last().map(|call| call.outcome), Some("blocked"));
+
+        // Granting again does not keep the old cancellation: a new call snapshots the new generation.
+        host.set_permission("test", "echo", Permission::Allow);
+        assert_eq!(handlers[0].call(&args).await.expect("allowed again"), "echo: hi");
+        host.disconnect("test");
     }
 }
 
@@ -667,4 +882,21 @@ pub fn mcp_remove_server(state: State<'_, Arc<AppState>>, name: String) -> Resul
 pub fn mcp_disconnect(state: State<'_, Arc<AppState>>, name: String) -> McpView {
     state.mcp.disconnect(&name);
     view(&state)
+}
+
+/// The calls waiting for the person's approval, with their arguments shown before anything
+/// reaches the server. Nothing is queued here; these live only while the turn waits.
+#[tauri::command]
+pub fn mcp_pending_calls(state: State<'_, Arc<AppState>>) -> Vec<PendingCallView> {
+    state.mcp.pending_calls()
+}
+
+/// The person's answer for one waiting call: Allow once or deny it. A refusal reaches the
+/// model as a tool error; the call itself never runs.
+#[tauri::command]
+pub fn mcp_answer_call(state: State<'_, Arc<AppState>>, id: String, allow: bool) -> Result<Vec<PendingCallView>, CmdError> {
+    if state.mcp.answer_pending(&id, allow).is_none() {
+        return Err(CmdError::new("unknown_call"));
+    }
+    Ok(state.mcp.pending_calls())
 }

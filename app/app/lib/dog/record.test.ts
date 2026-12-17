@@ -69,6 +69,27 @@ describe("recorder", () => {
     expect(first(recordClip("walk", 1)).pose_hash).toBe(walk);
   });
 
+  it("records no lower-joint channels for a standing clip", () => {
+    const clip = first(recordClip("stand_idle", 1));
+    const lower = [
+      "frontLLower", "frontRLower", "frontLPaw", "frontRPaw",
+      "hindLLower", "hindRLower", "hindLFoot", "hindRFoot", "hindLPaw", "hindRPaw",
+    ];
+    for (const frame of clip.frames) {
+      for (const channel of lower) {
+        expect(channel in frame, `stand_idle carries ${channel}`).toBe(false);
+      }
+    }
+  });
+
+  it("records the lower-joint channels for a sitting clip", () => {
+    const clip = first(recordClip("sit_idle", 1));
+    const frame = clip.frames[0];
+    if (!frame) throw new Error("the recorded sit clip has no frame");
+    expect(frame.hindLLower).toBeCloseTo(-85);
+    expect(frame.hindLFoot).toBeCloseTo(130);
+  });
+
   it("records the sampler's own frame rate for a 60 fps clip", () => {
     const shake = spec("shake");
     const clip = first(recordClip("shake", 1));

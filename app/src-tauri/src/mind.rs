@@ -9,9 +9,9 @@
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::warning;
-use buddy_core::Output;
 use buddy_core::language::{self, Heard, TRICKS};
 use buddy_core::training::{Source, Training};
+use buddy_core::{Activity, Output};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::sync::Arc;
@@ -201,20 +201,25 @@ fn training_teach_in(state: &AppState, cue: &str, trick: &str) -> Result<Trainin
 
 fn training_forget_in(state: &AppState, cue: &str) -> Result<TrainingState, CmdError> {
     // The Train page forgets a listed row by its cue key. A built-in row is keyed by the trick
-    // id, and `roll_over` is the one id `normalise` would turn into "roll over"; resolve the
-    // input against the tricks first, so the page's "roll_over" and a typed "roll over" both
-    // reach the same key before anything is normalised.
+    // id, and `roll_over` is the one id `normalise` would turn into "roll over". A built-in
+    // phrase may also be stored under its own normalised words when it was taught for another
+    // trick ("roll over" -> spin), so that exact stored row wins over the phrase's own trick.
     let raw = cue.trim();
-    let cue = if let Some(id) = TRICKS.iter().find(|id| **id == raw) {
-        (*id).to_string()
+    let normalised = language::normalise(raw);
+    let taught = state.life.training().known_cues(&TRICKS);
+    let key = if TRICKS.contains(&raw) {
+        raw.to_string()
+    } else if taught.iter().any(|known| known == &normalised) {
+        normalised
+    } else if let Some(id) = TRICKS_INFO.iter().find(|(_, _, phrase)| language::normalise(phrase) == normalised).map(|(id, _, _)| *id) {
+        id.to_string()
     } else {
-        let normalised = language::normalise(raw);
-        TRICKS_INFO.iter().find(|(_, _, phrase)| language::normalise(phrase) == normalised).map(|(id, _, _)| (*id).to_string()).unwrap_or(normalised)
+        normalised
     };
-    if cue.is_empty() {
+    if key.is_empty() {
         return Err(CmdError::new("invalid_request"));
     }
-    state.life.forget(&cue);
+    state.life.forget(&key);
     Ok(training_view(&state.life.training()))
 }
 
@@ -241,8 +246,12 @@ pub(crate) fn outcome_for(state: &AppState, heard: Heard) -> HearOutcome {
         Heard::Teach { cue, .. } => strongest(&training, &language::normalise(cue)),
         _ => (None, None),
     };
-    let confused = state.life.status().state.confusion > 0.5;
-    let message = message_for(&heard, confused).to_string();
+    let status = state.life.status();
+    let confused = status.state.confusion > 0.5;
+    // A cue said while he sleeps is ignored (except wake and come, when he may be woken), so
+    // the strip must not claim he did it; after the cue, still asleep means it was ignored.
+    let ignored_while_asleep = matches!(&heard, Heard::Cue(_)) && status.state.activity == Activity::Sleep;
+    let message = if ignored_while_asleep { "asleep".to_string() } else { message_for(&heard, confused).to_string() };
     HearOutcome { heard, trick, strength, memory: None, message }
 }
 
@@ -482,6 +491,29 @@ mod tests {
         let after = training_forget_in(&state, "roll over").unwrap();
         let row = after.known.iter().find(|w| w.trick == "roll_over").expect("the instinct row");
         assert_eq!(row.source, Source::Instinct, "a typed phrase also restores instinct");
+    }
+
+    #[test]
+    fn forgetting_a_built_in_phrase_taught_for_another_trick_removes_that_row() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let view = training_teach_in(&state, "Roll over", "spin").unwrap();
+        assert!(view.known.iter().any(|w| w.cue == "roll over" && w.trick == "spin" && w.source == Source::Taught));
+
+        let after = training_forget_in(&state, "roll over").unwrap();
+        assert!(!after.known.iter().any(|w| w.cue == "roll over" && w.trick == "spin"), "the taught row keyed by the phrase is gone");
+        let roll = after.known.iter().find(|w| w.cue == "roll_over" && w.trick == "roll_over").expect("the built-in row stays");
+        assert_eq!(roll.source, Source::Instinct);
+    }
+
+    #[test]
+    fn a_cue_said_while_he_sleeps_says_he_is_asleep_not_that_he_did_it() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        state.life.apply_for_test(buddy_core::Command::Sleep);
+        let outcome = training_hear_in(&state, "sit").unwrap();
+        assert_eq!(outcome.heard, Heard::Cue("sit".into()));
+        assert_eq!(outcome.message, "asleep", "the ignored cue is not reported as obeyed");
     }
 
     #[test]

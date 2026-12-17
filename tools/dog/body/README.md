@@ -32,6 +32,17 @@ pivot (0 at rest). The defaults give the three-quarter still above.
 - Still open for the next pass: the muzzle is a little narrow, the chest coat is heavy, and the
   ears could be shaped closer to a Golden's; the blind gate is not run.
 
+## The CC0 production body (2026-12-16)
+
+`fetch_cc0.sh` downloads the free CC0 Grab3D rigged Golden Retriever into `assets/dog/cc0/`
+(SHA-256 checked). `adapt_cc0.py` removes the GLB's helper mesh, restores the rest pose, turns
+it to face +Y with its left toward -X, puts the paws on z=0, and writes the canonical
+30-channel bone map (including lower joints, ears, jaw and tail). `bake_cc0.sh` records the
+poses, bakes the adult picture set with EEVEE at 420 px (672x609) and merges the rate groups
+into one complete set; `tools/dog/install.mjs` writes the install manifest into
+`app/src-tauri/resources/dog/`. The body carries its fur in painted textures, so no curve coat
+is grown; the overlay draws a soft contact shadow because EEVEE has no Cycles shadow catcher.
+
 ## The free CC BY base (D-034)
 
 The production body is now the free EllX6 sculpt in `assets/dog/source/` (licence:

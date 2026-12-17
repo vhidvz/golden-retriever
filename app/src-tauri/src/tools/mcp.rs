@@ -1,12 +1,16 @@
 //! Other applications' MCP tools, as the model's registry sees them.
 //!
-//! A tool is offered only when the person allowed it; the description and schema are the
-//! server's own words, passed to the model as untrusted data. A call runs through the same
-//! `buddy-ai` tool loop as `buddy_state`, so the D-018 caps apply unchanged (T9.3).
+//! A tool is offered when the person allowed it or chose Ask; Deny is never offered. The
+//! description and schema are the server's own words, passed to the model as untrusted data. A
+//! call runs through the same `buddy-ai` tool loop as `buddy_state`, so the D-018 caps apply
+//! unchanged (T9.3).
 //!
-//! Two live checks guard every call, because a turn snapshots the registry when it starts: the
-//! host is asked again whether the tool is still allowed (a revocation during the turn wins),
-//! and the server's cancellation signal is watched so a disabled server stops an in-flight call.
+//! Three live checks guard every call, because a turn snapshots the registry when it starts:
+//! the host is asked again whether the tool is still permitted (a revocation during the turn
+//! wins); an Ask tool, and every destructive or unannotated tool, waits for the person's
+//! approval of the shown arguments before the server is called (FR-MCP-3); and the server's
+//! cancellation generation is watched so a disabled server or a revoked tool stops an
+//! in-flight call or a waiting approval.
 
 use crate::log::warning;
 use buddy_ai::{ToolError, ToolHandler, ToolSpec};
@@ -21,16 +25,32 @@ use tokio::sync::watch;
 /// Records an outcome for the Connected apps page; never the arguments or the output.
 pub type Recorder = Arc<dyn Fn(&str, &str, &'static str) + Send + Sync>;
 
-/// Whether a tool is allowed right now, asked of the host's live state rather than the turn's
-/// snapshot, so a revocation reaches a running turn.
-pub type Allowed = Arc<dyn Fn(&str, &str) -> bool + Send + Sync>;
+/// The live permission of one tool, asked of the host rather than the turn's snapshot, so a
+/// revocation reaches a running turn.
+pub type PermissionOf = Arc<dyn Fn(&str, &str) -> Permission + Send + Sync>;
 
-/// What an offered tool borrows from the host: the live permission, the server's cancellation
-/// signal, and the call log.
+/// What the person is shown before one approval-gated call runs: the server, the tool, its
+/// own description (untrusted data), the arguments the model is about to send, and whether
+/// the server marked it destructive.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ApprovalAsk {
+    pub server: String,
+    pub tool: String,
+    pub description: Option<String>,
+    pub arguments: Value,
+    pub destructive: bool,
+}
+
+/// Asks the person and resolves true only on an explicit approval. The host installs it.
+pub type Approver = Arc<dyn Fn(ApprovalAsk) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
+
+/// What an offered tool borrows from the host: the live permission, the approval channel, the
+/// server's cancellation generation, and the call log.
 #[derive(Clone)]
 pub struct Live {
-    pub allowed: Allowed,
-    pub cancel: watch::Receiver<bool>,
+    pub permission: PermissionOf,
+    pub approver: Option<Approver>,
+    pub cancel: watch::Receiver<u64>,
     pub recorder: Option<Recorder>,
 }
 
@@ -45,6 +65,16 @@ pub struct McpTool {
 impl McpTool {
     pub fn new(server: &str, tool: ToolInfo, client: Arc<McpClient>, live: Live) -> McpTool {
         McpTool { server: server.to_string(), tool, client, live }
+    }
+
+    fn permission(&self) -> Permission {
+        (self.live.permission)(&self.server, &self.tool.name)
+    }
+
+    fn record(&self, outcome: &'static str) {
+        if let Some(recorder) = &self.live.recorder {
+            recorder(&self.server, &self.tool.name, outcome);
+        }
     }
 }
 
@@ -62,22 +92,64 @@ impl ToolHandler for McpTool {
         }
     }
 
+    fn approve<'a>(&'a self, args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'a>> {
+        Box::pin(async move {
+            let permission = self.permission();
+            if permission == Permission::Deny {
+                self.record("blocked");
+                return Err(ToolError::Failed("denied".into()));
+            }
+            // Ask always asks. An Allowed tool still confirms every call when the server
+            // marked it destructive or left the annotations off; annotations never grant.
+            if permission == Permission::Ask || self.tool.destructive {
+                let Some(approver) = &self.live.approver else {
+                    // No page can ask: fail closed rather than run an unapproved call.
+                    self.record("blocked");
+                    return Err(ToolError::Failed("denied".into()));
+                };
+                let ask = ApprovalAsk {
+                    server: self.server.clone(),
+                    tool: self.tool.name.clone(),
+                    description: self.tool.description.clone(),
+                    arguments: Value::Object(args.clone()),
+                    destructive: self.tool.destructive,
+                };
+                let mut cancel = self.live.cancel.clone();
+                let generation = *cancel.borrow();
+                let result = tokio::select! {
+                    biased;
+                    _ = cancel.wait_for(|current| *current != generation) => Err(ToolError::Failed("cancelled".into())),
+                    allowed = approver(ask) => if allowed { Ok(()) } else { Err(ToolError::Failed("denied".into())) },
+                };
+                if let Err(error) = &result {
+                    let outcome = match error {
+                        ToolError::Failed(code) if code == "cancelled" && self.permission() == Permission::Deny => "blocked",
+                        ToolError::Failed(code) if code == "cancelled" => "stopped",
+                        _ => "denied",
+                    };
+                    self.record(outcome);
+                }
+                return result;
+            }
+            Ok(())
+        })
+    }
+
     fn call<'a>(&'a self, args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
         Box::pin(async move {
-            if !(self.live.allowed)(&self.server, &self.tool.name) {
-                if let Some(recorder) = &self.live.recorder {
-                    recorder(&self.server, &self.tool.name, "blocked");
-                }
+            if self.permission() == Permission::Deny {
+                self.record("blocked");
                 return Err(ToolError::Failed("denied".into()));
             }
             // The guard records a hang: the tool loop cuts the future at D-018's per-call
             // timeout, and without this line that cut would leave no trace in the call log.
             let mut pending = Pending { recorder: self.live.recorder.as_ref(), server: &self.server, tool: &self.tool.name, done: false };
             let mut cancel = self.live.cancel.clone();
+            let generation = *cancel.borrow();
             let call = self.client.call_tool(&self.tool.name, args.clone());
             let result = tokio::select! {
                 biased;
-                _ = cancel.wait_for(|cancelled| *cancelled) => Err(ToolError::Failed("cancelled".into())),
+                _ = cancel.wait_for(|current| *current != generation) => Err(ToolError::Failed("cancelled".into())),
                 result = call => match result {
                     Ok(call) if call.is_error => Err(ToolError::Failed(call.text)),
                     Ok(call) => Ok(call.text),
@@ -94,6 +166,7 @@ impl ToolHandler for McpTool {
                 let outcome = match &result {
                     Ok(_) => "done",
                     Err(ToolError::Timeout) => "timed out",
+                    Err(ToolError::Failed(code)) if code == "cancelled" && self.permission() == Permission::Deny => "blocked",
                     Err(ToolError::Failed(code)) if code == "cancelled" => "stopped",
                     Err(ToolError::Failed(code)) if code == "unreachable" => "unreachable",
                     Err(_) => "failed",
@@ -124,14 +197,15 @@ impl Drop for Pending<'_> {
     }
 }
 
-/// The handlers a server contributes: only tools whose permission is **Allow**. `Ask` waits
-/// for the approval sheet (T9.4) and `Deny` is final; neither is offered to the model. A tool
-/// whose wire name another one already took is not offered, so the model always calls one tool.
+/// The handlers a server contributes: tools whose permission is **Allow** or **Ask**. An Ask
+/// tool is offered and waits for the person's approval of each call (with its arguments)
+/// before the server sees it; `Deny` is final and the tool is not offered. A tool whose wire
+/// name another one already took is not offered, so the model always calls one tool.
 pub fn allowed_tools(server: &ServerConfig, client: Arc<McpClient>, tools: &[ToolInfo], live: Live) -> Vec<Arc<dyn ToolHandler>> {
     let mut wire_names = BTreeSet::new();
     let mut offered: Vec<Arc<dyn ToolHandler>> = Vec::new();
     for tool in tools {
-        if server.tools.get(&tool.name) != Some(&Permission::Allow) {
+        if !matches!(server.tools.get(&tool.name), Some(Permission::Allow | Permission::Ask)) {
             continue;
         }
         let name = wire_name(&server.name, &tool.name);
@@ -185,10 +259,10 @@ mod tests {
     }
 
     /// A live view whose permission never changes; the sender is returned so the cancellation
-    /// signal stays open, as the host keeps it for a connected server.
-    fn live(allowed: bool) -> (Live, watch::Sender<bool>) {
-        let (sender, receiver) = watch::channel(false);
-        (Live { allowed: Arc::new(move |_, _| allowed), cancel: receiver, recorder: None }, sender)
+    /// generation stays open, as the host keeps it for a connected server.
+    fn live(permission: Permission) -> (Live, watch::Sender<u64>) {
+        let (sender, receiver) = watch::channel(0u64);
+        (Live { permission: Arc::new(move |_, _| permission), approver: None, cancel: receiver, recorder: None }, sender)
     }
 
     /// One scripted turn: the first round asks for `call`, the second answers.
@@ -253,7 +327,7 @@ mod tests {
     async fn an_mcp_tool_joins_the_registry_with_the_caps() {
         let client = client().await;
         let tools = client.list_tools().await.expect("the tools");
-        let (live, _signal) = live(true);
+        let (live, _signal) = live(Permission::Allow);
         let registry = buddy_ai::ToolRegistry::new(allowed_tools(&server(&[("echo", Permission::Allow)]), Arc::clone(&client), &tools, live));
         let specs = registry.specs();
         assert_eq!(specs.len(), 1);
@@ -268,7 +342,7 @@ mod tests {
     async fn a_denied_tool_is_never_sent() {
         let client = client().await;
         let tools = client.list_tools().await.expect("the tools");
-        let (live, _signal) = live(true);
+        let (live, _signal) = live(Permission::Allow);
         let registry = buddy_ai::ToolRegistry::new(allowed_tools(&server(&[("echo", Permission::Deny)]), Arc::clone(&client), &tools, live));
         assert!(registry.specs().is_empty(), "a denied tool is not offered");
 
@@ -281,7 +355,7 @@ mod tests {
         let client = client().await;
         let tools = client.list_tools().await.expect("the tools");
         // The registry was built while the tool was allowed; the host now says no.
-        let (live, _signal) = live(false);
+        let (live, _signal) = live(Permission::Deny);
         let registry = buddy_ai::ToolRegistry::new(allowed_tools(&server(&[("echo", Permission::Allow)]), Arc::clone(&client), &tools, live));
         let (seen, _) = run_turn_with(call("test", "echo", json!({ "text": "hi" })), registry).await;
         assert_eq!(seen.len(), 1);
@@ -292,7 +366,7 @@ mod tests {
     async fn an_oversized_result_is_truncated_with_a_marker() {
         let client = client().await;
         let tools = client.list_tools().await.expect("the tools");
-        let (live, _signal) = live(true);
+        let (live, _signal) = live(Permission::Allow);
         let registry = buddy_ai::ToolRegistry::new(allowed_tools(&server(&[("big", Permission::Allow)]), Arc::clone(&client), &tools, live));
         let (seen, _) = run_turn_with(call("test", "big", json!({})), registry).await;
         assert_eq!(seen.len(), 1);
@@ -301,16 +375,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_cancelled_call_stops_waiting() {
+    async fn a_cancelled_approval_stops_waiting() {
         let client = client().await;
         let tools = client.list_tools().await.expect("the tools");
-        let (sender, receiver) = watch::channel(false);
-        sender.send_replace(true);
-        let live = Live { allowed: Arc::new(|_, _| true), cancel: receiver, recorder: None };
-        let handlers = allowed_tools(&server(&[("echo", Permission::Allow)]), Arc::clone(&client), &tools, live);
+        let (sender, receiver) = watch::channel(0u64);
+        let approver: Approver = Arc::new(|_| Box::pin(std::future::pending()));
+        let live = Live { permission: Arc::new(|_, _| Permission::Ask), approver: Some(approver), cancel: receiver, recorder: None };
+        let handlers = allowed_tools(&server(&[("echo", Permission::Ask)]), Arc::clone(&client), &tools, live);
+        let handler = Arc::clone(&handlers[0]);
+        let args2 = {
+            let mut args = Map::new();
+            args.insert("text".into(), Value::String("hi".into()));
+            args
+        };
+        let waiting = tokio::spawn(async move { handler.approve(&args2).await });
+        tokio::task::yield_now().await;
+        sender.send_modify(|generation| *generation += 1);
+        let error = waiting.await.unwrap().expect_err("the server is stopped");
+        assert!(matches!(error, ToolError::Failed(code) if code == "cancelled"));
+    }
+
+    #[tokio::test]
+    async fn an_ask_tool_is_offered_to_the_model() {
+        let client = client().await;
+        let tools = client.list_tools().await.expect("the tools");
+        let (live, _signal) = live(Permission::Ask);
+        let registry = buddy_ai::ToolRegistry::new(allowed_tools(&server(&[("echo", Permission::Ask)]), Arc::clone(&client), &tools, live));
+        assert_eq!(registry.specs().len(), 1, "Ask is offered; only Deny is withheld");
+        assert_eq!(registry.specs()[0].name, "mcp_test_echo");
+    }
+
+    #[tokio::test]
+    async fn an_ask_tool_without_a_way_to_ask_fails_closed() {
+        let client = client().await;
+        let tools = client.list_tools().await.expect("the tools");
+        let (live, _signal) = live(Permission::Ask);
+        let handlers = allowed_tools(&server(&[("echo", Permission::Ask)]), Arc::clone(&client), &tools, live);
         let mut args = Map::new();
         args.insert("text".into(), Value::String("hi".into()));
-        let error = handlers[0].call(&args).await.expect_err("the server is stopped");
-        assert!(matches!(error, ToolError::Failed(code) if code == "cancelled"));
+        let error = handlers[0].approve(&args).await.expect_err("no approver means no call");
+        assert!(matches!(error, ToolError::Failed(code) if code == "denied"));
     }
 }

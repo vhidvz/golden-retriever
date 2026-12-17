@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, errorCode, type AiOverview, type ChatLine, type HearOutcome, type TaskOutcome } from "~/lib/api";
 import { fill, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
@@ -7,7 +7,7 @@ import { useI18n } from "~/composables/useI18n";
 type Target = { route: "local" | "remote"; model: string };
 type Access = "local" | "time_pass" | "metered";
 type Choice = { key: string; label: string; target: Target; access: Access };
-type Turn = { from: "person" | "panel"; text: string; heard?: HearOutcome | null; task?: TaskOutcome | null };
+type Turn = { from: "person" | "panel"; text: string; heard?: HearOutcome | null; task?: TaskOutcome | null; helperCancelled?: boolean };
 type FeedbackAction = "praise" | "treat" | "correct" | "quiet";
 
 const { lang, t } = useI18n();
@@ -25,7 +25,9 @@ const running = ref(false);
 const failure = ref<string | null>(null);
 const toolLines = ref<string[]>([]);
 const feedbackNote = ref<string | null>(null);
+const helperBusy = ref(false);
 let requestId: string | null = null;
+let announceTimer: number | undefined;
 
 const localModels = computed(() => overview.value?.local.models.filter((m) => !m.remote) ?? []);
 const cloudModels = computed(() => overview.value?.gateway.models.filter((m) => m.access === "time_pass") ?? []);
@@ -89,6 +91,34 @@ const quickKeys = ["sit", "come", "down", "stand", "praise", "treat", "quiet", "
 // Feedback trains him on the cue just answered; it stays available while a model streams.
 const feedbackActions: FeedbackAction[] = ["praise", "treat", "correct", "quiet"];
 
+onUnmounted(() => {
+  if (announceTimer !== undefined) window.clearTimeout(announceTimer);
+});
+
+/**
+ * The polite region announces the answer as it arrives; once it has had time to be read,
+ * the region is emptied so a screen reader returning to it later does not announce the old
+ * answer again on every visit.
+ */
+function scheduleAnnounceClear(): void {
+  if (announceTimer !== undefined) window.clearTimeout(announceTimer);
+  announceTimer = window.setTimeout(() => {
+    announceTimer = undefined;
+    if (!running.value) announced.value = "";
+  }, 1500);
+}
+
+/** Re-reads the model list after a gone model so the stale choice is removed, not retried. */
+function refreshOverviewAfterGoneModel(): void {
+  api
+    .aiOverview()
+    .then((view) => {
+      overview.value = view;
+      if (!choices.value.some((c) => c.key === choice.value)) choice.value = "";
+    })
+    .catch(() => {});
+}
+
 onMounted(() => {
   api
     .aiOverview()
@@ -142,6 +172,41 @@ function forget(turn: Turn): void {
     .catch(() => {});
 }
 
+function riskName(risk: string): string {
+  return (t.value.skills.risks as Record<string, string>)[risk] ?? risk;
+}
+
+/** Confirms the helper the interpreter proposed; the host matches the exact stored argv. */
+async function approveHelper(turn: Turn): Promise<void> {
+  if (!turn.task || turn.task.state !== "helper_waiting" || helperBusy.value) return;
+  const task = turn.task;
+  helperBusy.value = true;
+  failure.value = null;
+  try {
+    const outcome = await api.helperRun(task.helper, task.arguments, true);
+    if (outcome.state === "done") {
+      turn.task = { state: "ran", result: outcome.result };
+    } else {
+      turn.task = null;
+      turn.helperCancelled = true;
+      failure.value = "no_pending_approval";
+    }
+  } catch (e) {
+    turn.task = null;
+    turn.helperCancelled = true;
+    failure.value = errorCode(e);
+  } finally {
+    helperBusy.value = false;
+  }
+}
+
+function cancelHelper(turn: Turn): void {
+  if (!turn.task || turn.task.state !== "helper_waiting") return;
+  turn.task = null;
+  turn.helperCancelled = true;
+  if (turn.heard) turn.heard = { ...turn.heard, message: "task" };
+}
+
 function send(): void {
   const text = input.value.trim();
   if (!text || running.value) return;
@@ -150,6 +215,10 @@ function send(): void {
   input.value = "";
   messages.value.push({ from: "person", text, heard: null });
   streaming.value = null;
+  if (announceTimer !== undefined) {
+    window.clearTimeout(announceTimer);
+    announceTimer = undefined;
+  }
   announced.value = "";
   toolLines.value = [];
   feedbackNote.value = null;
@@ -169,6 +238,7 @@ function send(): void {
           break;
         case "failed":
           failure.value = event.code;
+          if (event.code === "model_gone") refreshOverviewAfterGoneModel();
           break;
         default:
           break;
@@ -187,6 +257,7 @@ function send(): void {
       // A turn that answered with no deltas never touched `streaming`; writing the answer
       // into the persistent region is what announces it. A streamed one is already there.
       if (streaming.value === null && answer && answer.trim() !== "") announced.value = answer;
+      if (announced.value !== "") scheduleAnnounceClear();
       streaming.value = null;
       running.value = false;
       requestId = null;
@@ -263,7 +334,21 @@ const failureMessage = computed(() => {
         <p v-if="message.task.state === 'waiting'" class="muted small">
           <NuxtLink to="/notices">{{ t.talk.waitingLink }}</NuxtLink>
         </p>
+        <div v-if="message.task.state === 'helper_waiting'" class="confirm">
+          <p class="small"><strong>{{ t.talk.helper.confirm }}</strong></p>
+          <pre class="detail" dir="auto">{{ message.task.preview.argv.join(" ") }}</pre>
+          <p class="small muted" dir="auto">{{ fill(t.talk.helper.cwd, { path: message.task.preview.cwd }) }}</p>
+          <p class="small muted">
+            {{ fill(t.talk.helper.risk, { risk: riskName(message.task.preview.risk) }) }}
+            <template v-if="message.task.preview.sandbox"> · {{ t.talk.helper.sandbox }}</template>
+          </p>
+          <div class="actions">
+            <button type="button" :disabled="helperBusy" @click="approveHelper(message)">{{ t.talk.helper.run }}</button>
+            <button type="button" class="link" :disabled="helperBusy" @click="cancelHelper(message)">{{ t.talk.helper.cancel }}</button>
+          </div>
+        </div>
       </template>
+      <p v-if="message.helperCancelled" class="muted small">{{ t.talk.helper.cancelled }}</p>
     </div>
     <!-- Sighted users read the growing answer; the polite region above is the accessible copy. -->
     <div v-if="streaming !== null" class="message panel live" aria-hidden="true">

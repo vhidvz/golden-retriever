@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Talk lets a local model propose one of your helpers, shows its exact command, and runs it only on your Run. @vhidvz
 - Life simulation (`buddy-core`): the previous behaviour, file paths from the host. @vhidvz
 - Tauri 2 app: panel, click-through overlay and tray; English and Persian, RTL and Persian digits. @vhidvz
 - Local models: free, no account, payment or credit; the runtime's cloud models stay off the route. @vhidvz
@@ -45,6 +46,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - He notices the apps you switch between and offers to open the one that usually comes next. @vhidvz
 - An offer card has Yes, Always, Not now and Don't ask again, and can open the suggested app. @vhidvz
 - The Senses page notes that the desktop focus sense is unavailable on Wayland-native sessions. @vhidvz
+- The Connected apps page offers Ask tools; an Ask or destructive call shows its arguments for Allow once or Deny. @vhidvz
+- A waiting MCP call appears as an approval card on every panel page, in English and Persian. @vhidvz
+- The tray gains quick care (pet, praise, feed, water, play, sleep/wake), privacy, Settings and quit. @vhidvz
+- The system sense reads idle time, screen lock and load; the Senses page shows the current reading. @vhidvz
+- Automatic screen glances with the local vision model keep a short summary for five minutes at most. @vhidvz
+- The Skills page gains Private skills: create, edit, list and delete your own local skills. @vhidvz
+- A Workflows page records app routines, builds typed app/manual routines and lists them with runs. @vhidvz
+- Routine replay confirms each app reaches the front, waits for manual steps and can be stopped. @vhidvz
+- The desktop dog uses a free CC0 rigged Golden Retriever body with a soft contact shadow. @vhidvz
+- He ducks aside for a full-screen app and returns when it closes. @vhidvz
+- Settings shows the dog body credit and turns the desktop dog off and on at once. @vhidvz
+- He can be petted, dragged and right-clicked on the desktop; the rest of the strip stays click-through. @vhidvz
+- The Workflows page edits routines and shows their start/end apps and recent replay history. @vhidvz
+- Routine replay checks the intended final app, and the replay skill asks before starting it. @vhidvz
+- The camera sense shows movement-only presence without storing, sending or showing frames. @vhidvz
+- Talk's local interpreter maps new wording to a trick or a skill under your permissions. @vhidvz
+- Linux packages: an amd64 .deb and a user-local AppImage include the dog set. @vhidvz
+- A warmer, modern panel design: token-driven cards, forms, lists, chat bubbles, meters and an icon sidebar. @vhidvz
+- The desktop dog can be petted and dragged on Wayland, with the rest of the strip staying click-through. @vhidvz
 
 ### Changed
 
@@ -56,7 +76,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A negative credit balance reads with its minus and a top-up hint; only metered models are blocked. @vhidvz
 - A failed delayed payment is recognised, and pressing Buy again resumes the open checkout. @vhidvz
 - Dog sounds rise slightly in pitch with intensity; puppy recordings stay as recorded. @vhidvz
-- The desktop dog is off by default; the panel and his life keep working, and the setting brings him back. @vhidvz
+- The desktop dog is shown by default; Settings hides the overlay without stopping his life. @vhidvz
+- Replaying a routine records a bounded history and fails if it does not end in the intended app. @vhidvz
+- Walking and running now bend the lower joints and sway the body; posture transitions are staged. @vhidvz
+- Scratching folds the hind leg to reach the shoulder; sitting, lying and standing keep ground contact. @vhidvz
+- The Senses page loads without waiting on slow camera probes and fetches model capabilities at once. @vhidvz
 - Model messages can carry inline images; local transcription posts WAV to the local runtime. @vhidvz
 
 ### Removed
@@ -69,11 +93,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scratching and tail-chasing repeat, and stretches, shakes, rolls and turns span the activity. @vhidvz
 - A release without baked pictures draws the vector dog; the development fixture is not drawn. @vhidvz
 - Stale look events no longer replay after the overlay wakes from hidden or ducked. @vhidvz
+- Starting a routine replay from the Workflows page no longer crashes the application. @vhidvz
+- A shaped overlay click no longer pets the dog twice, and the overlay resizes correctly on Wayland. @vhidvz
 - The Talk strip shows a built-in cue by its friendly name, never its internal token. @vhidvz
 - Praise and corrections train the cue just taught, and say when there is nothing to train. @vhidvz
 - A long command or helper output no longer waits for the timeout; it is read and cut to 4,000 characters. @vhidvz
 - Notes are written atomically and survive a locked or unreadable notes file instead of being replaced. @vhidvz
 - A look no longer erases the last change's undo; the Skills page offers the last change to take back. @vhidvz
+- A failed entitlement refresh shows the last successful read's age instead of zero seconds. @vhidvz
+- Talk says why no answer came when the chosen model is gone, and drops the stale choice. @vhidvz
+- A cue said while he is asleep no longer reads as obeyed; the strip says he is asleep. @vhidvz
+- Forget removes a built-in phrase taught for another trick, such as "roll over". @vhidvz
+- The Talk polite region clears after its announcement, so the last answer is not announced again. @vhidvz
+- The Journal export is announced once and keeps the saved path's left-to-right direction. @vhidvz
+- Glance summaries are kept five minutes at most; privacy mode clears them and the typing note. @vhidvz
 
 ### Security
 
@@ -81,5 +114,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Setting a skill to Deny stops an open confirmation and a waiting card at once. @vhidvz
 - A helper edited after its preview is refused; the approval is bound to the exact argv shown. @vhidvz
 - Senses and the desktop agent journal only action kinds, counts and outcomes, never text or frames. @vhidvz
+- Ask and destructive MCP tools require your approval of the exact arguments on every call. @vhidvz
+- Private skills stay on this computer and in the export; the marketplace never receives them. @vhidvz
+- On Windows a connected app starts without a console window and ends with the app. @vhidvz
 
 [unreleased]: https://github.com/vhidvz/golden-retriever/commits/main

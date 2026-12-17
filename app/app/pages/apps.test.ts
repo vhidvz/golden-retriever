@@ -13,6 +13,8 @@ const apiMock = vi.hoisted(() => ({
   mcpAddServer: vi.fn(),
   mcpRemoveServer: vi.fn(),
   mcpDisconnect: vi.fn(),
+  mcpPendingCalls: vi.fn(),
+  mcpAnswerCall: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -28,6 +30,8 @@ vi.mock("~/lib/api", () => ({
     mcpAddServer: apiMock.mcpAddServer,
     mcpRemoveServer: apiMock.mcpRemoveServer,
     mcpDisconnect: apiMock.mcpDisconnect,
+    mcpPendingCalls: apiMock.mcpPendingCalls,
+    mcpAnswerCall: apiMock.mcpAnswerCall,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -54,7 +58,7 @@ const VIEW = {
       transport: "local",
       state: "connected",
       error: null,
-      tools: [{ name: "list_events", description: "List the events", permission: "allow" }],
+      tools: [{ name: "list_events", description: "List the events", permission: "allow", destructive: false }],
     },
     {
       name: "remote-one",
@@ -95,6 +99,8 @@ beforeEach(() => {
   apiMock.mcpAddServer.mockResolvedValue(VIEW);
   apiMock.mcpRemoveServer.mockResolvedValue(VIEW);
   apiMock.mcpDisconnect.mockResolvedValue(VIEW);
+  apiMock.mcpPendingCalls.mockResolvedValue([]);
+  apiMock.mcpAnswerCall.mockResolvedValue([]);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -209,6 +215,33 @@ describe("Connected apps", () => {
     wrapper.unmount();
   });
 
+  it("explains per-call consent and the every-time confirmation", async () => {
+    const withHints = {
+      ...VIEW,
+      servers: [
+        {
+          name: "notes",
+          enabled: true,
+          transport: "local",
+          state: "connected",
+          error: null,
+          tools: [
+            { name: "search", description: "Search notes", permission: "ask", destructive: false },
+            { name: "delete_note", description: "Delete a note", permission: "allow", destructive: true },
+          ],
+        },
+      ],
+    };
+    apiMock.mcpState.mockResolvedValue(withHints);
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const card = serverCard(wrapper, "notes");
+    expect(card.text()).toContain("He asks before each call and shows you what it will send.");
+    expect(card.text()).toContain("Every call is confirmed before it runs.");
+    wrapper.unmount();
+  });
+
   it("changes a tool's permission", async () => {
     const wrapper = await mountSuspended(App, { route: "/apps" });
     await flushPromises();
@@ -233,6 +266,51 @@ describe("Connected apps", () => {
     expect(empty.text()).toContain("No connected apps are set up yet.");
     expect(empty.text()).toContain("/tmp/config/mcp.json");
     empty.unmount();
+  });
+
+  it("shows a waiting call on any page with its arguments and answers it once", async () => {
+    const pending = {
+      id: "call-1",
+      server: "calendar",
+      tool: "delete_event",
+      description: "Delete an event",
+      arguments: { event: "standup" },
+      destructive: true,
+    };
+    apiMock.mcpPendingCalls.mockResolvedValue([pending]);
+    apiMock.mcpAnswerCall.mockResolvedValue([]);
+
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const dialog = wrapper.find("[role='alertdialog']");
+    expect(dialog.exists()).toBe(true);
+    expect(dialog.text()).toContain("calendar wants to use its tool delete_event.");
+    expect(dialog.text()).toContain("Every call is confirmed.");
+    expect(dialog.find("pre").text()).toContain('"event": "standup"');
+
+    await dialog.findAll("button").find((button) => button.text() === "Allow once")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpAnswerCall).toHaveBeenCalledWith("call-1", true);
+    expect(wrapper.find("[role='alertdialog']").exists()).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("shows the approval card in Persian, right to left", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.mcpPendingCalls.mockResolvedValue([
+      { id: "call-1", server: "calendar", tool: "search", description: null, arguments: {}, destructive: false },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const dialog = wrapper.find("[role='alertdialog']");
+    expect(dialog.text()).toContain("این فراخوانی مجاز باشد؟");
+    expect(dialog.findAll("button").map((button) => button.text())).toEqual(["فقط همین بار", "رد کردن"]);
+    wrapper.unmount();
+
+    await setLanguage("English");
   });
 
   it("renders in Persian, right to left, with Persian digits", async () => {

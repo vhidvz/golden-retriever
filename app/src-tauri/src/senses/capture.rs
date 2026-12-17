@@ -112,7 +112,38 @@ pub fn capture_camera() -> Result<CameraFrame, String> {
     Ok(CameraFrame { jpeg_base64, width, height })
 }
 
-/// Whether a camera is present. Enumerates devices without opening one.
+/// Captures one camera frame and reduces it to the tiny luminance grid used for movement-only
+/// presence. No frame is encoded, stored or returned; the camera stream is closed before this
+/// returns.
+pub fn capture_camera_grid() -> Result<Vec<f32>, String> {
+    use nokhwa::Camera;
+    use nokhwa::pixel_format::RgbFormat;
+    use nokhwa::utils::{ApiBackend, CameraIndex, RequestedFormat, RequestedFormatType};
+    let devices = nokhwa::query(ApiBackend::Auto).map_err(|e| format!("camera unavailable: {e}"))?;
+    if devices.is_empty() {
+        return Err("no camera was found".into());
+    }
+    let requested = RequestedFormat::new::<RgbFormat>(RequestedFormatType::AbsoluteHighestFrameRate);
+    let mut camera = Camera::new(CameraIndex::Index(0), requested).map_err(|e| format!("camera unavailable: {e}"))?;
+    camera.open_stream().map_err(|e| format!("camera could not start: {e}"))?;
+    std::thread::sleep(std::time::Duration::from_millis(120));
+    let frame = camera.frame().map_err(|e| format!("camera capture failed: {e}"))?;
+    let rgb = frame.decode_image::<RgbFormat>().map_err(|e| format!("camera frame could not be decoded: {e}"))?;
+    let (width, height) = (rgb.width(), rgb.height());
+    let grid = super::presence::luma_grid(rgb.as_raw(), width, height);
+    drop(camera);
+    Ok(grid)
+}
+
+/// Whether a camera is present. On Linux the V4L2 device nodes are checked directly: opening
+/// every `/dev/video*` through the capture backend can stall for many seconds on a virtual or
+/// busy device, which used to leave the Senses page loading. Windows asks the capture backend.
+#[cfg(target_os = "linux")]
+pub fn camera_available() -> bool {
+    std::fs::read_dir("/dev").map(|entries| entries.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with("video"))).unwrap_or(false)
+}
+
+#[cfg(not(target_os = "linux"))]
 pub fn camera_available() -> bool {
     use nokhwa::utils::ApiBackend;
     nokhwa::query(ApiBackend::Auto).map(|devices| !devices.is_empty()).unwrap_or(false)
@@ -125,6 +156,59 @@ pub fn pick_focused(app: &str, pid: u32, own_pid: u32) -> Option<String> {
     }
     let app = app.trim();
     (!app.is_empty()).then(|| app.to_string())
+}
+
+/// A rectangular window or monitor in the display's coordinate space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Bounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Whether a focused window covers its monitor like a full-screen application. A maximized
+/// window leaves the panel or taskbar visible, so its height is smaller and it does not cover
+/// the monitor; a full-screen window does. The two-pixel tolerance absorbs border rounding.
+pub fn covers_monitor(window: Bounds, monitor: Bounds) -> bool {
+    const TOLERANCE: i64 = 2;
+    if monitor.width == 0 || monitor.height == 0 {
+        return false;
+    }
+    let left = i64::from(window.x) - i64::from(monitor.x);
+    let top = i64::from(window.y) - i64::from(monitor.y);
+    let right = i64::from(window.x) + i64::from(window.width) - (i64::from(monitor.x) + i64::from(monitor.width));
+    let bottom = i64::from(window.y) + i64::from(window.height) - (i64::from(monitor.y) + i64::from(monitor.height));
+    left.abs() <= TOLERANCE && top.abs() <= TOLERANCE && right.abs() <= TOLERANCE && bottom.abs() <= TOLERANCE
+}
+
+/// Whether the focused application window is full-screen on its monitor. `None` when there is
+/// no display information to read; never a guessed reading.
+pub fn fullscreen() -> Option<bool> {
+    let windows = xcap::Window::all().ok()?;
+    if windows.is_empty() {
+        return None;
+    }
+    for window in windows {
+        if !window.is_focused().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let pid = window.pid().unwrap_or(0);
+        if pid == std::process::id() {
+            return Some(false);
+        }
+        let (Ok(x), Ok(y), Ok(width), Ok(height)) = (window.x(), window.y(), window.width(), window.height()) else {
+            return None;
+        };
+        let Ok(monitor) = window.current_monitor() else {
+            return None;
+        };
+        let (Ok(mx), Ok(my), Ok(mw), Ok(mh)) = (monitor.x(), monitor.y(), monitor.width(), monitor.height()) else {
+            return None;
+        };
+        return Some(covers_monitor(Bounds { x, y, width, height }, Bounds { x: mx, y: my, width: mw, height: mh }));
+    }
+    Some(false)
 }
 
 /// The focused application's name, never its title or contents.
@@ -186,6 +270,18 @@ mod tests {
         assert!(encoded.starts_with("/9j/"), "JPEG base64 magic: {encoded}");
         let bytes = base64::engine::general_purpose::STANDARD.decode(encoded).unwrap();
         assert_eq!(&bytes[..2], &[0xff, 0xd8], "JPEG SOI");
+    }
+
+    #[test]
+    fn a_fullscreen_window_covers_its_monitor_and_a_maximized_one_does_not() {
+        let monitor = Bounds { x: 0, y: 0, width: 1920, height: 1080 };
+        assert!(covers_monitor(monitor, monitor));
+        assert!(covers_monitor(Bounds { x: -1, y: 0, width: 1922, height: 1081 }, monitor), "small border rounding");
+        assert!(!covers_monitor(Bounds { x: 0, y: 0, width: 1920, height: 1040 }, monitor), "taskbar or panel visible");
+        assert!(!covers_monitor(Bounds { x: 100, y: 100, width: 1280, height: 720 }, monitor));
+        assert!(!covers_monitor(Bounds { x: 0, y: 0, width: 2560, height: 1440 }, monitor), "a larger desktop is not this monitor");
+        let secondary = Bounds { x: -1920, y: 0, width: 1920, height: 1080 };
+        assert!(covers_monitor(secondary, secondary));
     }
 
     #[test]

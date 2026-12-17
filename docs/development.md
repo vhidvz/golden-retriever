@@ -180,7 +180,15 @@ The output is in `target/release/bundle/`.
 
 - **On Windows:** an NSIS installer (`.exe`, per-user, no administrator needed) and an MSI.
   Tauri downloads the NSIS and WiX tools on first use.
-- **On Linux:** `.deb` and AppImage.
+- **On Linux:** `.deb` and AppImage. `pnpm tauri build --bundles deb,appimage` builds both
+  (it also downloads the `linuxdeploy` tools under `target/release/bundle/appimage/tools/` on
+  the first AppImage build). The current 0.1.0 outputs are
+  `target/release/bundle/deb/Golden Retriever_0.1.0_amd64.deb` (about 71 MiB: `/usr/bin`
+  binary, `/usr/lib/Golden Retriever/dog/` set, icon and desktop entry) and
+  `target/release/bundle/appimage/Golden Retriever_0.1.0_amd64.AppImage` (about 171 MiB; a
+  user-local executable, run `chmod +x` then execute; `--appimage-extract-and-run` works
+  without FUSE). Both are git-ignored build output and were smoke-run from scratch data
+  folders; package-manager installation and clean-system runs are not yet verified.
 
 Build Windows installers on Windows. Cross-building them from Linux is possible for NSIS
 only, and the Tauri documentation calls it a last resort.

@@ -29,6 +29,9 @@ const ACTIVITY_PAGE: u8 = 20;
 
 pub struct Account {
     entitlements: Mutex<Entitlements>,
+    /// The monotonic instant of the last refresh that learned at least one value, so a later
+    /// failed read reports the age of the last known answer (SC-64) instead of "0 s ago".
+    last_entitlement_success: Mutex<Option<f64>>,
     /// Held across a network call so two polls of one attempt cannot interleave.
     attempts: tokio::sync::Mutex<Vec<PurchaseAttempt>>,
     /// When the activity list was last read successfully, so a failed read can report the
@@ -88,14 +91,15 @@ pub struct EntitlementsView {
 }
 
 impl EntitlementsView {
-    fn from_entitlements(e: &Entitlements, monotonic_now: f64) -> EntitlementsView {
-        let fetched = e.server_time != 0;
+    fn from_entitlements(e: &Entitlements, monotonic_now: f64, last_success: Option<f64>) -> EntitlementsView {
         EntitlementsView {
             time_pass: e.time_pass,
             pass_seconds_left: e.pass_seconds_left(monotonic_now),
             credits: e.credits,
             allowance: e.allowance.map(|a| AllowanceView { share_used_percent: a.share_used_percent(), resets_at: a.resets_at }),
-            age_secs: fetched.then(|| e.age_secs(monotonic_now)),
+            // The age belongs to the last successful read, not to the failed one: a refresh
+            // that reached nothing still happened now, but the values did not get fresher.
+            age_secs: last_success.map(|at| (monotonic_now - at).max(0.0)),
         }
     }
 }
@@ -271,6 +275,7 @@ impl Account {
         };
         Account {
             entitlements: Mutex::new(Entitlements::unknown()),
+            last_entitlement_success: Mutex::new(None),
             attempts: tokio::sync::Mutex::new(attempts),
             activity: Mutex::new(ActivityRead::default()),
             file,
@@ -287,6 +292,7 @@ impl Account {
     /// account's values.
     pub fn forget_entitlements(&self) {
         *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements::unknown();
+        *self.last_entitlement_success.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     /// The attempts store, held across a network call so two operations on one attempt cannot
@@ -324,13 +330,16 @@ impl Account {
         let connections = state.connections();
         let Some(gateway) = connections.model_gateway.clone() else {
             *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements::unknown();
+            *self.last_entitlement_success.lock().unwrap_or_else(|p| p.into_inner()) = None;
             return;
         };
         let (pass, credits) = tokio::join!(gateway.time_pass(), gateway.credits());
         let received_at = state.mono();
         let mut server_time = state.now_unix();
+        let mut any_success = false;
         let (time_pass, allowance) = match pass {
             Ok(p) => {
+                any_success = true;
                 server_time = p.server_time;
                 let state = match (p.active, p.expires_at) {
                     (true, Some(expires_at)) => TimePassState::Active { expires_at },
@@ -349,19 +358,29 @@ impl Account {
             }
         };
         let credits = match credits {
-            Ok(c) => match MicroUsd::from_usd(c.total_credits - c.total_usage) {
-                Some(remaining) => CreditState::Balance { remaining },
-                None => {
-                    warning!("credit balance out of range");
-                    CreditState::Unknown
+            Ok(c) => {
+                any_success = true;
+                match MicroUsd::from_usd(c.total_credits - c.total_usage) {
+                    Some(remaining) => CreditState::Balance { remaining },
+                    None => {
+                        warning!("credit balance out of range");
+                        CreditState::Unknown
+                    }
                 }
-            },
+            }
             Err(e) => {
                 info!("credit balance unknown: {:?} {}", e.kind, e.detail);
                 CreditState::Unknown
             }
         };
-        *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements { time_pass, credits, allowance, server_time, received_at };
+        if any_success {
+            *self.last_entitlement_success.lock().unwrap_or_else(|p| p.into_inner()) = Some(received_at);
+            *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements { time_pass, credits, allowance, server_time, received_at };
+        } else {
+            // Nothing answered: the pass and the balance are unknown, never stale, and the
+            // view keeps the age of the last successful read.
+            *self.entitlements.lock().unwrap_or_else(|p| p.into_inner()) = Entitlements::unknown();
+        }
     }
 
     /// The server's activity list, newest first. A failed read is unknown with the age of the
@@ -403,7 +422,8 @@ impl Account {
         let limits = connections.top_up;
         let top_up = TopUpView { min_cents: limits.min.0, max_cents: limits.max.0, offered: catalogue.top_up_product(&currency).is_some() };
         let e = self.entitlements();
-        let entitlements = EntitlementsView::from_entitlements(&e, state.mono());
+        let last_success = *self.last_entitlement_success.lock().unwrap_or_else(|p| p.into_inner());
+        let entitlements = EntitlementsView::from_entitlements(&e, state.mono(), last_success);
         let account_id = state.session().map(|s| s.account_id);
         let attempts = self.attempts.lock().await;
         let mut attempts: Vec<AttemptView> = attempts.iter().filter(|a| Some(&a.account_id) == account_id.as_ref()).map(AttemptView::from).collect();
@@ -606,7 +626,7 @@ mod tests {
             server_time: 1_000,
             received_at: 10.0,
         };
-        let view = serde_json::to_value(EntitlementsView::from_entitlements(&e, 10.0)).unwrap();
+        let view = serde_json::to_value(EntitlementsView::from_entitlements(&e, 10.0, Some(10.0))).unwrap();
         assert_eq!(view["allowance"], serde_json::json!({"share_used_percent": 45, "resets_at": 1500}));
         let text = view["allowance"].to_string();
         assert!(
@@ -674,6 +694,19 @@ mod tests {
         let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
         keys.sort_unstable();
         assert_eq!(keys, ["age_secs", "entries", "next_cursor", "state"], "no balance and no other field crosses into the interface");
+    }
+
+    // SC-64: a failed refresh leaves the pass and balance unknown, and the age shown is the
+    // age of the last successful read, not zero.
+    #[test]
+    fn a_failed_refresh_keeps_the_age_of_the_last_successful_read() {
+        let e = Entitlements::unknown();
+        let shown = serde_json::to_value(EntitlementsView::from_entitlements(&e, 75.0, Some(15.0))).unwrap();
+        assert_eq!(shown["time_pass"]["state"], "unknown");
+        assert_eq!(shown["credits"]["state"], "unknown");
+        assert_eq!(shown["age_secs"], 60.0, "the last successful read was a minute ago");
+        let never = serde_json::to_value(EntitlementsView::from_entitlements(&e, 75.0, None)).unwrap();
+        assert_eq!(never["age_secs"], serde_json::Value::Null, "no successful read yet, so no age");
     }
 
     #[test]

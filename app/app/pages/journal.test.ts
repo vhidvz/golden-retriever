@@ -168,6 +168,21 @@ describe("Journal", () => {
     wrapper.unmount();
   });
 
+  it("keeps the announced path left-to-right and hides the duplicate visible result", async () => {
+    apiMock.exportData.mockResolvedValue(EXPORTED);
+    const wrapper = await mountSuspended(App, { route: "/journal" });
+    await flushPromises();
+    await wrapper.find(".export button").trigger("click");
+    await flushPromises();
+
+    const live = wrapper.find(".export [aria-live='polite']");
+    expect(live.text()).toContain(EXPORTED.path);
+    // The path keeps its left-to-right direction in the announcement.
+    expect(live.find("span[dir='ltr']").text()).toBe(EXPORTED.path);
+    expect(wrapper.find(".export .saved").attributes("aria-hidden")).toBe("true");
+    wrapper.unmount();
+  });
+
   it("shows the empty state when he has lived nothing yet", async () => {
     apiMock.journalList.mockResolvedValue([]);
 

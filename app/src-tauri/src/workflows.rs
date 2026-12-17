@@ -1,0 +1,904 @@
+//! Workflows: recording app routines, saving manual-step routines and replaying them with
+//! visible step-by-step verification.
+//!
+//! Replay is deliberately conservative: an OpenApp step must actually bring the application to
+//! the front within 30 seconds, a Manual step waits for the person's Continue or Abort (15
+//! minutes), and accessible Activate/TypeText steps are refused visibly until the accessibility
+//! sense exists. No coordinates, keystrokes or clipboard content are ever recorded.
+
+use crate::AppState;
+use crate::error::CmdError;
+use crate::log::{info, warning};
+use buddy_core::workflow::{Workflow, WorkflowStep, Workflows};
+use serde::Serialize;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tauri::State;
+
+/// A manual step waits up to fifteen minutes for the person.
+pub const MANUAL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// An application step must reach the front within thirty seconds.
+pub const STEP_TIMEOUT: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(100);
+const MAX_STEPS: usize = 8;
+const MAX_APP_CHARS: usize = 120;
+const MAX_NOTE_CHARS: usize = 240;
+
+#[derive(Clone, Copy, Debug, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplayStatus {
+    #[default]
+    Idle,
+    Running,
+    WaitingManual,
+    Done,
+    Failed,
+    Stopped,
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct ReplayView {
+    pub active: bool,
+    pub status: ReplayStatus,
+    pub workflow_id: Option<u64>,
+    pub workflow_name: Option<String>,
+    pub step_index: u32,
+    pub total_steps: u32,
+    pub current: Option<WorkflowStep>,
+    /// A stable code when the replay failed or stopped; never raw OS or tool text.
+    pub error: Option<String>,
+}
+
+impl Default for ReplayView {
+    fn default() -> Self {
+        ReplayView {
+            active: false,
+            status: ReplayStatus::Idle,
+            workflow_id: None,
+            workflow_name: None,
+            step_index: 0,
+            total_steps: 0,
+            current: None,
+            error: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct RecordingView {
+    pub name: String,
+    pub apps: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct WorkflowsView {
+    pub workflows: Vec<Workflow>,
+    pub recording: Option<RecordingView>,
+    pub replay: ReplayView,
+}
+
+type Launcher = Arc<dyn Fn(&str) -> Result<(), String> + Send + Sync>;
+
+#[derive(Default)]
+struct Runtime {
+    view: ReplayView,
+    decision: Option<bool>,
+}
+
+/// The replay state and the injectable launcher for tests. Workflows themselves live in the
+/// simulation's persistent mind.
+#[derive(Default)]
+pub struct WorkflowsHost {
+    runtime: Mutex<Runtime>,
+    launcher: Mutex<Option<Launcher>>,
+}
+
+impl WorkflowsHost {
+    pub fn new() -> WorkflowsHost {
+        WorkflowsHost::default()
+    }
+
+    pub fn replay(&self) -> ReplayView {
+        self.runtime.lock().unwrap_or_else(|p| p.into_inner()).view.clone()
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.runtime.lock().unwrap_or_else(|p| p.into_inner()).view.active
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_launcher_for_test(&self, launcher: impl Fn(&str) -> Result<(), String> + Send + Sync + 'static) {
+        *self.launcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(launcher));
+    }
+
+    fn launch(&self, app: &str) -> Result<(), String> {
+        let injected = self.launcher.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(launcher) = injected {
+            return launcher(app);
+        }
+        let found = crate::skills::platform::find_app(app).ok_or_else(|| "not_an_application".to_string())?;
+        crate::skills::platform::launch_app(&found).map_err(|error| error.code.to_string())
+    }
+
+    fn begin(&self, workflow: &Workflow) -> bool {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if runtime.view.active {
+            return false;
+        }
+        runtime.decision = None;
+        runtime.view = ReplayView {
+            active: true,
+            status: ReplayStatus::Running,
+            workflow_id: Some(workflow.id),
+            workflow_name: Some(workflow.name.clone()),
+            step_index: 0,
+            total_steps: workflow.steps.len() as u32,
+            current: None,
+            error: None,
+        };
+        true
+    }
+
+    fn set_current(&self, index: u32, step: WorkflowStep, status: ReplayStatus) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        runtime.decision = None;
+        runtime.view.step_index = index;
+        runtime.view.current = Some(step);
+        runtime.view.status = status;
+    }
+
+    fn set_status(&self, status: ReplayStatus) {
+        self.runtime.lock().unwrap_or_else(|p| p.into_inner()).view.status = status;
+    }
+
+    fn should_stop(&self) -> bool {
+        self.runtime.lock().unwrap_or_else(|p| p.into_inner()).decision == Some(false)
+    }
+
+    fn take_decision(&self) -> Option<bool> {
+        self.runtime.lock().unwrap_or_else(|p| p.into_inner()).decision.take()
+    }
+
+    fn finish(&self, ok: bool, error: Option<String>) {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        runtime.view.active = false;
+        runtime.view.current = None;
+        runtime.view.status = if ok {
+            ReplayStatus::Done
+        } else if error.as_deref() == Some("stopped") {
+            ReplayStatus::Stopped
+        } else {
+            ReplayStatus::Failed
+        };
+        runtime.view.error = error;
+    }
+
+    /// The person answered Continue for the waiting manual step.
+    fn continue_manual(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if runtime.view.active && runtime.view.status == ReplayStatus::WaitingManual && runtime.decision.is_none() {
+            runtime.decision = Some(true);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Stops the active replay; the task marks the workflow failed with `stopped`.
+    pub(crate) fn stop(&self) -> bool {
+        let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if !runtime.view.active {
+            return false;
+        }
+        runtime.decision = Some(false);
+        true
+    }
+}
+
+fn view(state: &AppState) -> WorkflowsView {
+    WorkflowsView {
+        workflows: state.life.workflows(),
+        recording: state.life.recording_progress().map(|(name, apps)| RecordingView { name, apps }),
+        replay: state.workflows.replay(),
+    }
+}
+
+fn app_matches(expected: &str, found: &str) -> bool {
+    let expected = expected.trim().to_lowercase();
+    let found = found.trim().to_lowercase();
+    !expected.is_empty() && !found.is_empty() && (expected == found || expected.contains(&found) || found.contains(&expected))
+}
+
+async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, ()> {
+    let started = Instant::now();
+    loop {
+        if state.workflows.should_stop() {
+            return Ok(false);
+        }
+        let platform = state.senses.platform();
+        let found = tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None);
+        if found.as_deref().is_some_and(|found| app_matches(expected, found)) {
+            return Ok(true);
+        }
+        if started.elapsed() >= STEP_TIMEOUT {
+            return Err(());
+        }
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Replays one workflow: each OpenApp step launches and must come to the front; each Manual
+/// step waits for Continue or Abort; accessible steps fail visibly.
+pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
+    let mut error: Option<String> = None;
+    for (index, step) in workflow.steps.iter().enumerate() {
+        if state.workflows.should_stop() {
+            error = Some("stopped".into());
+            break;
+        }
+        match step {
+            WorkflowStep::OpenApp { app } => {
+                state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
+                if let Err(code) = state.workflows.launch(app) {
+                    warning!("workflow {} open_app {app}: {code}", workflow.id);
+                    error = Some(code);
+                    break;
+                }
+                match wait_for_app(&state, app).await {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        error = Some("stopped".into());
+                        break;
+                    }
+                    Err(()) => {
+                        error = Some("step_timeout".into());
+                        break;
+                    }
+                }
+            }
+            WorkflowStep::Manual { .. } => {
+                state.workflows.set_current(index as u32, step.clone(), ReplayStatus::WaitingManual);
+                let started = Instant::now();
+                loop {
+                    if state.workflows.should_stop() {
+                        error = Some("stopped".into());
+                        break;
+                    }
+                    if let Some(answer) = state.workflows.take_decision() {
+                        if !answer {
+                            error = Some("stopped".into());
+                        }
+                        break;
+                    }
+                    if started.elapsed() >= MANUAL_TIMEOUT {
+                        error = Some("manual_timeout".into());
+                        break;
+                    }
+                    tokio::time::sleep(POLL).await;
+                }
+                if error.is_some() {
+                    break;
+                }
+                state.workflows.set_status(ReplayStatus::Running);
+            }
+            WorkflowStep::Activate { .. } | WorkflowStep::TypeText { .. } => {
+                error = Some("accessibility_unavailable".into());
+                break;
+            }
+        }
+    }
+    if error.is_none()
+        && let Some(outcome) = workflow.outcome.as_ref().filter(|outcome| outcome.check_foreground)
+    {
+        let expected = outcome.app.clone();
+        let platform = state.senses.platform();
+        let found = tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None);
+        if !found.as_deref().is_some_and(|found| app_matches(&expected, found)) {
+            error = Some("outcome_not_met".into());
+        }
+    }
+    let ok = error.is_none();
+    state.life.workflow_outcome(workflow.id, ok, error.clone());
+    state.life.journal("workflow_replayed", &serde_json::json!({ "id": workflow.id, "ok": ok, "error": error }));
+    if ok {
+        info!("workflow {} replayed", workflow.id);
+    }
+    state.workflows.finish(ok, error);
+}
+
+fn clean_name(name: &str) -> Result<String, &'static str> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err("invalid_request");
+    }
+    Ok(name.to_string())
+}
+
+/// Validates a typed routine from the page: two to eight steps, app and manual steps only,
+/// app-only routines need at least two distinct applications, and no coordinates/keystrokes.
+pub(crate) fn clean_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>, &'static str> {
+    if steps.len() < 2 || steps.len() > MAX_STEPS {
+        return Err("workflow_too_short");
+    }
+    let mut clean = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            WorkflowStep::OpenApp { app } => {
+                let app = app.trim();
+                if app.is_empty() || app.chars().count() > MAX_APP_CHARS || app.chars().any(char::is_control) {
+                    return Err("invalid_request");
+                }
+                clean.push(WorkflowStep::OpenApp { app: app.to_string() });
+            }
+            WorkflowStep::Manual { app, note } => {
+                let app = app.trim();
+                let note = note.trim();
+                if app.is_empty()
+                    || note.is_empty()
+                    || app.chars().count() > MAX_APP_CHARS
+                    || note.chars().count() > MAX_NOTE_CHARS
+                    || app.chars().any(char::is_control)
+                    || note.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'))
+                {
+                    return Err("invalid_request");
+                }
+                clean.push(WorkflowStep::Manual { app: app.to_string(), note: note.to_string() });
+            }
+            WorkflowStep::Activate { .. } | WorkflowStep::TypeText { .. } => return Err("accessibility_unavailable"),
+        }
+    }
+    if clean.iter().all(|step| matches!(step, WorkflowStep::OpenApp { .. })) {
+        let mut apps: Vec<String> = clean
+            .iter()
+            .filter_map(|step| match step {
+                WorkflowStep::OpenApp { app } => Some(app.to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        apps.sort();
+        apps.dedup();
+        if apps.len() < 2 {
+            return Err("workflow_too_short");
+        }
+    }
+    Ok(clean)
+}
+
+/// Validates a replay request and starts it in the background. Returns the stable error code
+/// the interface words (`unknown_workflow`, `accessibility_unavailable`, `privacy_on`,
+/// `desktop_sense_off`, `workflow_busy`).
+pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64) -> Result<Workflow, &'static str> {
+    let workflow = state.life.workflow(id).ok_or("unknown_workflow")?;
+    if Workflows::needs_accessibility(&workflow) {
+        return Err("accessibility_unavailable");
+    }
+    let settings = state.life.settings();
+    if settings.privacy_mode {
+        return Err("privacy_on");
+    }
+    if !settings.senses.desktop {
+        return Err("desktop_sense_off");
+    }
+    if !state.workflows.begin(&workflow) {
+        return Err("workflow_busy");
+    }
+    let state_clone = Arc::clone(state);
+    let running = workflow.clone();
+    // Tauri's runtime is usable from a sync command (which runs on the main thread); a bare
+    // `tokio::spawn` there panics with "no reactor running".
+    tauri::async_runtime::spawn(async move {
+        run_replay(state_clone, running).await;
+    });
+    Ok(workflow)
+}
+
+fn start_replay(state: &Arc<AppState>, id: u64) -> Result<WorkflowsView, CmdError> {
+    begin_replay(state, id).map_err(CmdError::new)?;
+    Ok(view(state))
+}
+
+/// Starts a replay for the `replay_workflow` skill after the skill's policy and approval have
+/// been settled; the replay itself records its outcome and history in the host.
+pub(crate) fn start_replay_for_skill(state: &Arc<AppState>, id: u64) -> Result<Workflow, &'static str> {
+    begin_replay(state, id)
+}
+
+/// A stable fingerprint of a routine's identity and steps, used to keep a skill approval bound
+/// to exactly the routine the person saw. An edit between the ask and the yes changes it.
+pub(crate) fn workflow_fingerprint(workflow: &Workflow) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    workflow.name.hash(&mut hasher);
+    workflow.steps.len().hash(&mut hasher);
+    if let Ok(steps) = serde_json::to_string(&workflow.steps) {
+        steps.hash(&mut hasher);
+    }
+    if let Some(outcome) = &workflow.outcome {
+        outcome.app.hash(&mut hasher);
+    }
+    format!("{:016x}", hasher.finish())
+}
+
+fn record_start_in(state: &AppState, name: &str) -> Result<WorkflowsView, CmdError> {
+    let name = clean_name(name).map_err(CmdError::new)?;
+    let settings = state.life.settings();
+    if settings.privacy_mode {
+        return Err(CmdError::new("privacy_on"));
+    }
+    if !settings.senses.desktop {
+        return Err(CmdError::new("desktop_sense_off"));
+    }
+    if state.life.recording_progress().is_some() {
+        return Err(CmdError::new("workflow_busy"));
+    }
+    let platform = state.senses.platform();
+    let start_app = platform.focus_app();
+    state.life.start_workflow_recording(&name, start_app.as_deref()).map_err(|error| {
+        warning!("could not start recording a workflow: {error:#}");
+        CmdError::new("internal")
+    })?;
+    Ok(view(state))
+}
+
+fn record_stop_in(state: &AppState) -> Result<WorkflowsView, CmdError> {
+    if state.life.recording_progress().is_none() {
+        return Err(CmdError::new("workflow_not_recording"));
+    }
+    match state.life.stop_workflow_recording() {
+        Ok(workflow) => {
+            state.life.journal("workflow_recorded", &serde_json::json!({ "id": workflow.id, "steps": workflow.steps.len() }));
+            Ok(view(state))
+        }
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("at least") {
+                Err(CmdError::new("workflow_too_short"))
+            } else {
+                warning!("could not save the recorded workflow: {error:#}");
+                Err(CmdError::new("internal"))
+            }
+        }
+    }
+}
+
+fn save_in(state: &AppState, name: &str, steps: Vec<WorkflowStep>) -> Result<WorkflowsView, CmdError> {
+    let name = clean_name(name).map_err(CmdError::new)?;
+    let steps = clean_steps(steps).map_err(CmdError::new)?;
+    let workflow = state.life.record_workflow_steps(&name, steps).map_err(|error| {
+        warning!("could not save workflow {name:?}: {error:#}");
+        CmdError::new("invalid_request")
+    })?;
+    state.life.journal("workflow_saved", &serde_json::json!({ "id": workflow.id, "steps": workflow.steps.len() }));
+    Ok(view(state))
+}
+
+fn update_in(state: &AppState, id: u64, name: &str, steps: Vec<WorkflowStep>) -> Result<WorkflowsView, CmdError> {
+    let name = clean_name(name).map_err(CmdError::new)?;
+    let steps = clean_steps(steps).map_err(CmdError::new)?;
+    if state.workflows.is_active() && state.workflows.replay().workflow_id == Some(id) {
+        return Err(CmdError::new("workflow_busy"));
+    }
+    if state.life.workflow(id).is_none() {
+        return Err(CmdError::new("unknown_workflow"));
+    }
+    state.life.update_workflow_steps(id, &name, steps).map_err(|error| {
+        warning!("could not update workflow {id}: {error:#}");
+        CmdError::new("invalid_request")
+    })?;
+    state.life.journal("workflow_updated", &serde_json::json!({ "id": id }));
+    Ok(view(state))
+}
+
+fn delete_in(state: &AppState, id: u64) -> Result<WorkflowsView, CmdError> {
+    if state.workflows.is_active() && state.workflows.replay().workflow_id == Some(id) {
+        return Err(CmdError::new("workflow_busy"));
+    }
+    let removed = state.life.delete_workflow(id).map_err(|error| {
+        warning!("could not delete workflow {id}: {error:#}");
+        CmdError::new("internal")
+    })?;
+    if !removed {
+        return Err(CmdError::new("unknown_workflow"));
+    }
+    state.life.journal("workflow_deleted", &serde_json::json!({ "id": id }));
+    Ok(view(state))
+}
+
+#[tauri::command]
+pub fn workflows_state(state: State<'_, Arc<AppState>>) -> WorkflowsView {
+    view(&state)
+}
+
+#[tauri::command]
+pub fn workflow_record_start(state: State<'_, Arc<AppState>>, name: String) -> Result<WorkflowsView, CmdError> {
+    record_start_in(&state, &name)
+}
+
+#[tauri::command]
+pub fn workflow_record_stop(state: State<'_, Arc<AppState>>) -> Result<WorkflowsView, CmdError> {
+    record_stop_in(&state)
+}
+
+#[tauri::command]
+pub fn workflow_record_cancel(state: State<'_, Arc<AppState>>) -> Result<WorkflowsView, CmdError> {
+    state.life.cancel_workflow_recording();
+    Ok(view(&state))
+}
+
+#[tauri::command]
+pub fn workflow_save(state: State<'_, Arc<AppState>>, name: String, steps: Vec<WorkflowStep>) -> Result<WorkflowsView, CmdError> {
+    save_in(&state, &name, steps)
+}
+
+#[tauri::command]
+pub fn workflow_update(state: State<'_, Arc<AppState>>, id: u64, name: String, steps: Vec<WorkflowStep>) -> Result<WorkflowsView, CmdError> {
+    update_in(&state, id, &name, steps)
+}
+
+#[tauri::command]
+pub fn workflow_delete(state: State<'_, Arc<AppState>>, id: u64) -> Result<WorkflowsView, CmdError> {
+    delete_in(&state, id)
+}
+
+#[tauri::command]
+pub fn workflow_replay(state: State<'_, Arc<AppState>>, id: u64) -> Result<WorkflowsView, CmdError> {
+    let state_arc = Arc::clone(&state);
+    start_replay(&state_arc, id)
+}
+
+#[tauri::command]
+pub fn workflow_replay_continue(state: State<'_, Arc<AppState>>) -> Result<WorkflowsView, CmdError> {
+    if !state.workflows.continue_manual() {
+        return Err(CmdError::new("no_waiting_step"));
+    }
+    Ok(view(&state))
+}
+
+#[tauri::command]
+pub fn workflow_replay_abort(state: State<'_, Arc<AppState>>) -> Result<WorkflowsView, CmdError> {
+    if !state.workflows.stop() {
+        return Err(CmdError::new("no_replay"));
+    }
+    Ok(view(&state))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::paths::Paths;
+    use crate::senses::Platform;
+    use crate::senses::capture::{CameraFrame, Foreground, ScreenFrame};
+    use crate::senses::plan::DesktopAction;
+    use std::path::PathBuf;
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new() -> TempDir {
+            let path = std::env::temp_dir().join(format!("gr-workflows-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            TempDir(path)
+        }
+        fn paths(&self) -> Paths {
+            let data_dir = self.0.join("data");
+            let config_dir = self.0.join("config");
+            std::fs::create_dir_all(&data_dir).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            let settings = config_dir.join("gateways.json");
+            Paths::with_settings_file(data_dir, config_dir, settings)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn state() -> (TempDir, Arc<AppState>) {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        (dir, state)
+    }
+
+    struct FocusPlatform {
+        current: Arc<Mutex<Option<String>>>,
+    }
+    impl Platform for FocusPlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            None
+        }
+        fn focus_app(&self) -> Option<String> {
+            self.current.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+    }
+
+    async fn wait_idle(state: &AppState) {
+        for _ in 0..200 {
+            if !state.workflows.is_active() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the replay never ended");
+    }
+
+    #[test]
+    fn a_saved_workflow_lists_inspects_persists_and_deletes() {
+        let (_dir, state) = state();
+        let steps =
+            vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::Manual { app: "editor".into(), note: "Open the notes file".into() }];
+        let view = save_in(&state, " Morning ", steps).unwrap();
+        assert_eq!(view.workflows.len(), 1);
+        let workflow = &view.workflows[0];
+        assert_eq!(workflow.name, "Morning");
+        assert_eq!(workflow.steps.len(), 2);
+        assert!(workflow.steps.iter().any(|s| matches!(s, WorkflowStep::Manual { note, .. } if note == "Open the notes file")));
+        let export = state.life.export(state.now_unix()).unwrap();
+        assert!(export.to_string().contains("Open the notes file"), "the typed route is in the export");
+        let deleted = delete_in(&state, workflow.id).unwrap();
+        assert!(deleted.workflows.is_empty());
+        assert_eq!(delete_in(&state, workflow.id).unwrap_err().code, "unknown_workflow");
+    }
+
+    #[test]
+    fn an_app_only_routine_needs_two_distinct_apps_and_accessibility_steps_are_refused() {
+        assert_eq!(clean_steps(vec![WorkflowStep::OpenApp { app: "terminal".into() }]).unwrap_err(), "workflow_too_short");
+        assert_eq!(
+            clean_steps(vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "terminal".into() },]).unwrap_err(),
+            "workflow_too_short"
+        );
+        assert_eq!(
+            clean_steps(vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "editor".into() },]).unwrap().len(),
+            2
+        );
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::Manual { app: "editor".into(), note: "Type it yourself".into() },
+                WorkflowStep::Manual { app: "editor".into(), note: "Close it".into() },
+            ])
+            .unwrap()
+            .len(),
+            2
+        );
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::OpenApp { app: "editor".into() },
+                WorkflowStep::Activate { app: "editor".into(), frame: "f".into(), role: "button".into(), name: "Save".into() },
+            ])
+            .unwrap_err(),
+            "accessibility_unavailable"
+        );
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::Manual { app: "editor".into(), note: "x".repeat(241) },
+                WorkflowStep::Manual { app: "editor".into(), note: "Done".into() },
+            ])
+            .unwrap_err(),
+            "invalid_request"
+        );
+    }
+
+    #[test]
+    fn recording_start_refuses_privacy_and_off_desktop_sense_and_a_short_stop_is_refused() {
+        let (_dir, state) = state();
+        state.life.update_settings(|s| s.privacy_mode = true).unwrap();
+        assert_eq!(record_start_in(&state, "Morning").unwrap_err().code, "privacy_on");
+        state
+            .life
+            .update_settings(|s| {
+                s.privacy_mode = false;
+                s.senses.desktop = false;
+            })
+            .unwrap();
+        assert_eq!(record_start_in(&state, "Morning").unwrap_err().code, "desktop_sense_off");
+        state.life.update_settings(|s| s.senses.desktop = true).unwrap();
+        record_start_in(&state, "Morning").unwrap();
+        assert_eq!(record_start_in(&state, "Other").unwrap_err().code, "workflow_busy");
+        assert_eq!(record_stop_in(&state).unwrap_err().code, "workflow_too_short");
+        assert!(view(&state).recording.is_none());
+    }
+
+    #[test]
+    fn replay_refuses_privacy_mode_and_the_off_desktop_sense() {
+        let (_dir, state) = state();
+        let saved =
+            save_in(&state, "Two apps", vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "editor".into() }])
+                .unwrap();
+        let id = saved.workflows[0].id;
+        state.life.update_settings(|s| s.privacy_mode = true).unwrap();
+        assert_eq!(start_replay(&state, id).unwrap_err().code, "privacy_on");
+        state
+            .life
+            .update_settings(|s| {
+                s.privacy_mode = false;
+                s.senses.desktop = false;
+            })
+            .unwrap();
+        assert_eq!(start_replay(&state, id).unwrap_err().code, "desktop_sense_off");
+        assert!(!state.workflows.is_active());
+    }
+
+    #[tokio::test]
+    async fn an_open_app_replay_launches_and_verifies_the_foreground_app() {
+        let (_dir, state) = state();
+        let saved_view =
+            save_in(&state, "Two apps", vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "editor".into() }])
+                .unwrap();
+        let id = saved_view.workflows[0].id;
+        let current = Arc::new(Mutex::new(None));
+        state.senses.set_platform(Arc::new(FocusPlatform { current: Arc::clone(&current) }));
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let launched_clone = Arc::clone(&launched);
+        let current_clone = Arc::clone(&current);
+        state.workflows.set_launcher_for_test(move |app| {
+            launched_clone.lock().unwrap_or_else(|p| p.into_inner()).push(app.to_string());
+            *current_clone.lock().unwrap_or_else(|p| p.into_inner()) = Some(app.to_string());
+            Ok(())
+        });
+        start_replay(&state, id).unwrap();
+        wait_idle(&state).await;
+        assert_eq!(launched.lock().unwrap().as_slice(), ["terminal", "editor"]);
+        let finished = state.workflows.replay();
+        assert_eq!(finished.status, ReplayStatus::Done);
+        assert_eq!(finished.error, None);
+        let saved = view(&state).workflows;
+        assert_eq!(saved[0].runs, 1);
+        assert_eq!(saved[0].successes, 1);
+        assert_eq!(saved[0].failures, 0);
+        assert!(saved[0].last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_manual_step_waits_for_continue_and_abort_stops_the_replay() {
+        let (_dir, state) = state();
+        let saved_view = save_in(
+            &state,
+            "Manual",
+            vec![
+                WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                WorkflowStep::Manual { app: "browser".into(), note: "Do B".into() },
+            ],
+        )
+        .unwrap();
+        let id = saved_view.workflows[0].id;
+        // The manual routine ends in the browser; the platform reports it in front.
+        let current = Arc::new(Mutex::new(Some("browser".to_string())));
+        state.senses.set_platform(Arc::new(FocusPlatform { current }));
+        start_replay(&state, id).unwrap();
+        for _ in 0..100 {
+            if state.workflows.replay().status == ReplayStatus::WaitingManual {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.workflows.replay().status, ReplayStatus::WaitingManual);
+        assert!(state.workflows.continue_manual());
+        for _ in 0..100 {
+            if state.workflows.replay().status == ReplayStatus::WaitingManual && state.workflows.replay().step_index == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(state.workflows.replay().step_index, 1);
+        assert!(state.workflows.stop());
+        wait_idle(&state).await;
+        assert_eq!(state.workflows.replay().status, ReplayStatus::Stopped);
+        let saved = view(&state).workflows;
+        assert_eq!((saved[0].runs, saved[0].successes, saved[0].failures), (1, 0, 1));
+        assert!(!state.workflows.continue_manual(), "no manual step is waiting after the stop");
+    }
+
+    #[test]
+    fn replay_launches_from_a_sync_command_context_without_a_tokio_reactor() {
+        let (_dir, state) = state();
+        let saved = save_in(
+            &state,
+            "Manual",
+            vec![
+                WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                WorkflowStep::Manual { app: "terminal".into(), note: "Do B".into() },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+        // A Tauri sync command runs outside any Tokio context; starting must still work.
+        start_replay(&state, id).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.workflows.replay().status != ReplayStatus::WaitingManual {
+            assert!(Instant::now() < deadline, "the replay never reached its manual step");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(state.workflows.stop());
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while state.workflows.is_active() {
+            assert!(Instant::now() < deadline, "the stopped replay never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(state.workflows.replay().status, ReplayStatus::Stopped);
+    }
+
+    #[test]
+    fn a_saved_routine_is_edited_with_its_history_kept() {
+        let (_dir, state) = state();
+        let saved =
+            save_in(&state, "First", vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "editor".into() }]).unwrap();
+        let id = saved.workflows[0].id;
+        state.life.workflow_outcome(id, true, None);
+        let updated = update_in(
+            &state,
+            id,
+            " Second ",
+            vec![WorkflowStep::Manual { app: "terminal".into(), note: "Run the build".into() }, WorkflowStep::OpenApp { app: "browser".into() }],
+        )
+        .unwrap();
+        let workflow = &updated.workflows[0];
+        assert_eq!(workflow.id, id);
+        assert_eq!(workflow.name, "Second");
+        assert_eq!((workflow.runs, workflow.successes), (1, 1));
+        assert_eq!(workflow.outcome.as_ref().unwrap().app, "browser");
+        assert_eq!(workflow.context.apps, vec!["terminal", "browser"]);
+        assert_eq!(
+            update_in(&state, 999, "X", vec![WorkflowStep::OpenApp { app: "a".into() }, WorkflowStep::OpenApp { app: "b".into() }]).unwrap_err().code,
+            "unknown_workflow"
+        );
+        assert_eq!(
+            update_in(&state, id, "X", vec![WorkflowStep::OpenApp { app: "a".into() }]).unwrap_err().code,
+            "workflow_too_short",
+            "an app-only routine still needs two different apps"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_replay_that_does_not_end_in_the_intended_app_fails_visibly() {
+        let (_dir, app_state) = state();
+        let saved = save_in(
+            &app_state,
+            "Manual ending",
+            vec![
+                WorkflowStep::Manual { app: "editor".into(), note: "Do A".into() },
+                WorkflowStep::Manual { app: "browser".into(), note: "Do B".into() },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+        // The person finishes the steps but the foreground is another app (terminal).
+        let current = Arc::new(Mutex::new(Some("terminal".to_string())));
+        app_state.senses.set_platform(Arc::new(FocusPlatform { current }));
+        start_replay(&app_state, id).unwrap();
+        for _ in 0..100 {
+            if app_state.workflows.replay().status == ReplayStatus::WaitingManual {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app_state.workflows.continue_manual());
+        for _ in 0..100 {
+            if app_state.workflows.replay().status == ReplayStatus::WaitingManual && app_state.workflows.replay().step_index == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(app_state.workflows.continue_manual());
+        wait_idle(&app_state).await;
+        let finished = app_state.workflows.replay();
+        assert_eq!(finished.status, ReplayStatus::Failed);
+        assert_eq!(finished.error.as_deref(), Some("outcome_not_met"));
+        let rows = view(&app_state).workflows;
+        assert_eq!((rows[0].failures, rows[0].history.len()), (1, 1));
+    }
+}

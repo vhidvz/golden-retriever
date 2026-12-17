@@ -49,6 +49,22 @@ fn call_code(error: &ServiceError) -> &'static str {
     }
 }
 
+/// Whether a tool counts as destructive from its (untrusted) annotations. The protocol's
+/// default is destructive when `readOnlyHint` is not true and `destructiveHint` is not
+/// explicitly false; annotations can add caution, never remove consent.
+fn destructive_hint(annotations: Option<&rmcp::model::ToolAnnotations>) -> bool {
+    match annotations {
+        Some(annotations) => {
+            if annotations.read_only_hint == Some(true) || annotations.destructive_hint == Some(false) {
+                false
+            } else {
+                annotations.destructive_hint.unwrap_or(true)
+            }
+        }
+        None => true,
+    }
+}
+
 /// A connection or call failure, as a code the interface words and a log-only detail.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpFailure {
@@ -103,6 +119,19 @@ impl McpClient {
         command.args(args);
         command.env_clear();
         command.envs(env);
+        // On Windows the child starts without a console window and joins a Job Object, so it
+        // dies with the app even if the client is dropped abruptly (FR-MCP-8, T9.6). The
+        // wrapper comes from process-wrap through rmcp; Linux keeps the plain command.
+        #[cfg(windows)]
+        let command = {
+            use rmcp::transport::child_process::process_wrap::tokio::{CommandWrap, CreationFlags, JobObject, KillOnDrop};
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            let mut wrapped = CommandWrap::from(command);
+            wrapped.wrap(CreationFlags(CREATE_NO_WINDOW));
+            wrapped.wrap(JobObject);
+            wrapped.wrap(KillOnDrop);
+            wrapped
+        };
         let builder = TokioChildProcess::builder(command).stderr(std::process::Stdio::piped());
         let (transport, stderr) = builder.spawn().map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
         let config = ClientConfig::new(Default::default(), Implementation::new("Golden Retriever", env!("CARGO_PKG_VERSION")));
@@ -140,6 +169,7 @@ impl McpClient {
                 name: tool.name.to_string(),
                 description: tool.description.map(|description| description.to_string()),
                 input_schema: Value::Object((*tool.input_schema).clone()),
+                destructive: destructive_hint(tool.annotations.as_ref()),
             })
             .collect())
     }
@@ -210,10 +240,13 @@ mod tests {
     async fn a_stdio_server_lists_its_tools() {
         let client = McpClient::connect_stdio("test", "node", &args("modern"), &BTreeMap::new()).await.expect("the server starts");
         let tools = client.list_tools().await.expect("the tool list");
-        assert_eq!(tools.len(), 2, "the test server's tools");
+        assert_eq!(tools.len(), 3, "the test server's tools");
         let echo = tools.iter().find(|tool| tool.name == "echo").expect("echo");
         assert_eq!(echo.description.as_deref(), Some("Echo the text"));
         assert_eq!(echo.input_schema["properties"]["text"]["type"], "string");
+        assert!(!echo.destructive, "a read-only annotation keeps a tool from the every-time confirmation");
+        let remove = tools.iter().find(|tool| tool.name == "delete").expect("delete");
+        assert!(remove.destructive, "a destructive tool is confirmed every time");
 
         let call = client.call_tool("echo", arguments()).await.expect("the call");
         assert_eq!(call.text, "echo: hello");

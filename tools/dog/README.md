@@ -130,6 +130,21 @@ Run the tests from the repository root:
 node --test tools/dog/check.test.mjs
 ```
 
+## Merging and installing sets (`merge.mjs`, `install.mjs`)
+
+A bake can be split into groups at different frame rates and then merged:
+
+```sh
+node tools/dog/merge.mjs --set /tmp/cc0-slow --set /tmp/cc0-fast --set /tmp/cc0-trans \
+  --out assets/dog/build/sets/cc0-adult
+node tools/dog/install.mjs --set assets/dog/build/sets/cc0-adult \
+  --out app/src-tauri/resources/dog
+```
+
+`merge.mjs` requires complete, checked parts with the same set geometry and unique clip names;
+`install.mjs` validates the set with `checkSet`, writes the install-wide manifest
+(`{ "version": 1, "sets": [...] }`) and copies the pictures into the app's resource folder.
+
 ## The pose recorder (`record.ts`)
 
 `record.ts` runs the app's pure motion math (`app/app/lib/dog/channels.ts`) and writes the poses

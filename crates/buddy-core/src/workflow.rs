@@ -39,6 +39,38 @@ impl WorkflowStep {
     }
 }
 
+/// The context a routine was learned or built in: the application it starts from and the
+/// applications it may pass through (the variations replay tolerates).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct WorkflowContext {
+    pub start_app: Option<String>,
+    pub apps: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// The outcome a routine intends: the application that should be in front when it ends.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowOutcome {
+    pub app: String,
+    #[serde(default = "default_true")]
+    pub check_foreground: bool,
+}
+
+/// One replay in a routine's bounded history.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowRun {
+    pub ts: f64,
+    pub ok: bool,
+    pub error: Option<String>,
+}
+
+/// How many replays a routine keeps (FR-WORK: meaningful history, bounded in storage).
+pub const MAX_HISTORY: usize = 20;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Workflow {
     pub id: u64,
@@ -61,6 +93,70 @@ pub struct Workflow {
     pub standing_yes: bool,
     #[serde(default)]
     pub never: bool,
+    /// The start application and the applications this routine was built with.
+    #[serde(default)]
+    pub context: WorkflowContext,
+    /// The application expected to be in front at the end, if any.
+    #[serde(default)]
+    pub outcome: Option<WorkflowOutcome>,
+    /// The most recent replays, oldest first, at most `MAX_HISTORY`.
+    #[serde(default)]
+    pub history: Vec<WorkflowRun>,
+}
+
+/// Builds the context and intended outcome from a routine's steps. The first step's app is the
+/// starting context, every distinct app in order is a tolerated variation, and the last step's
+/// app is the intended foreground outcome.
+fn derive_meta(steps: &[WorkflowStep]) -> (WorkflowContext, Option<WorkflowOutcome>) {
+    let mut apps: Vec<String> = Vec::new();
+    for step in steps {
+        let app = step.app().trim();
+        if !app.is_empty() && !apps.iter().any(|known| known.eq_ignore_ascii_case(app)) {
+            apps.push(app.to_string());
+        }
+    }
+    let start_app = steps.first().map(|step| step.app().trim().to_string()).filter(|app| !app.is_empty());
+    let outcome =
+        steps.last().map(|step| WorkflowOutcome { app: step.app().trim().to_string(), check_foreground: true }).filter(|o| !o.app.is_empty());
+    (WorkflowContext { start_app, apps }, outcome)
+}
+
+/// Trims and validates steps shared by creating and editing a routine. Returns the cleaned
+/// steps, or an error for an empty/oversized routine or an invalid step.
+fn clean_typed_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>> {
+    let mut clean: Vec<WorkflowStep> = Vec::new();
+    for step in steps {
+        match &step {
+            WorkflowStep::OpenApp { app } if app.trim().is_empty() => continue,
+            WorkflowStep::Activate { app, frame, role, name }
+                if app.trim().is_empty() || frame.trim().is_empty() || role.trim().is_empty() || name.trim().is_empty() =>
+            {
+                continue;
+            }
+            WorkflowStep::TypeText { app, frame, role, text, .. }
+                if app.trim().is_empty()
+                    || frame.trim().is_empty()
+                    || role.trim().is_empty()
+                    || text.is_empty()
+                    || role == "password text"
+                    || text.chars().count() > MAX_TEXT_CHARS =>
+            {
+                continue;
+            }
+            WorkflowStep::Manual { app, note } if app.trim().is_empty() || note.trim().is_empty() || note.chars().count() > MAX_NOTE_CHARS => {
+                continue;
+            }
+            WorkflowStep::OpenApp { app } if clean.last() == Some(&WorkflowStep::OpenApp { app: app.clone() }) => continue,
+            _ => clean.push(step),
+        }
+    }
+    if clean.is_empty() {
+        bail!("a workflow needs at least one step");
+    }
+    if clean.len() > MAX_STEPS {
+        bail!("a workflow can have at most {MAX_STEPS} steps");
+    }
+    Ok(clean)
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -85,38 +181,7 @@ impl Workflows {
         if name.is_empty() {
             bail!("a workflow needs a name");
         }
-        let mut clean: Vec<WorkflowStep> = Vec::new();
-        for step in steps {
-            match &step {
-                WorkflowStep::OpenApp { app } if app.trim().is_empty() => continue,
-                WorkflowStep::Activate { app, frame, role, name }
-                    if app.trim().is_empty() || frame.trim().is_empty() || role.trim().is_empty() || name.trim().is_empty() =>
-                {
-                    continue;
-                }
-                WorkflowStep::TypeText { app, frame, role, text, .. }
-                    if app.trim().is_empty()
-                        || frame.trim().is_empty()
-                        || role.trim().is_empty()
-                        || text.is_empty()
-                        || role == "password text"
-                        || text.chars().count() > MAX_TEXT_CHARS =>
-                {
-                    continue;
-                }
-                WorkflowStep::Manual { app, note } if app.trim().is_empty() || note.trim().is_empty() || note.chars().count() > MAX_NOTE_CHARS => {
-                    continue;
-                }
-                WorkflowStep::OpenApp { app } if clean.last() == Some(&WorkflowStep::OpenApp { app: app.clone() }) => continue,
-                _ => clean.push(step),
-            }
-        }
-        if clean.is_empty() {
-            bail!("a workflow needs at least one step");
-        }
-        if clean.len() > MAX_STEPS {
-            bail!("a workflow can have at most {MAX_STEPS} steps");
-        }
+        let clean = clean_typed_steps(steps)?;
         let apps: Vec<String> = clean
             .iter()
             .filter_map(|step| match step {
@@ -124,6 +189,7 @@ impl Workflows {
                 _ => None,
             })
             .collect();
+        let (context, outcome) = derive_meta(&clean);
         self.next_id += 1;
         let workflow = Workflow {
             id: self.next_id,
@@ -137,9 +203,36 @@ impl Workflows {
             failures: 0,
             standing_yes: false,
             never: false,
+            context,
+            outcome,
+            history: Vec::new(),
         };
         self.items.push(workflow.clone());
         Ok(workflow)
+    }
+
+    /// Edits a routine's name and steps, keeping its id, creation time and replay history.
+    pub fn update_steps(&mut self, id: u64, name: &str, steps: Vec<WorkflowStep>) -> Result<Workflow> {
+        let name = name.trim();
+        if name.is_empty() {
+            bail!("a workflow needs a name");
+        }
+        let clean = clean_typed_steps(steps)?;
+        let apps: Vec<String> = clean
+            .iter()
+            .filter_map(|step| match step {
+                WorkflowStep::OpenApp { app } => Some(app.trim().to_string()),
+                _ => None,
+            })
+            .collect();
+        let (context, outcome) = derive_meta(&clean);
+        let workflow = self.get_mut(id).ok_or_else(|| anyhow::anyhow!("that routine does not exist"))?;
+        workflow.name = name.to_string();
+        workflow.apps = apps;
+        workflow.steps = clean;
+        workflow.context = context;
+        workflow.outcome = outcome;
+        Ok(workflow.clone())
     }
 
     pub fn list(&self) -> &[Workflow] {
@@ -173,6 +266,11 @@ impl Workflows {
     }
 
     pub fn outcome(&mut self, id: u64, ok: bool, now: f64) {
+        self.outcome_with_error(id, ok, None, now);
+    }
+
+    /// Records a replay's result and keeps the newest bounded history entry.
+    pub fn outcome_with_error(&mut self, id: u64, ok: bool, error: Option<String>, now: f64) {
         if let Some(workflow) = self.get_mut(id) {
             workflow.runs += 1;
             workflow.last_run = Some(now);
@@ -180,6 +278,11 @@ impl Workflows {
                 workflow.successes += 1;
             } else {
                 workflow.failures += 1;
+            }
+            workflow.history.push(WorkflowRun { ts: now, ok, error });
+            if workflow.history.len() > MAX_HISTORY {
+                let drop = workflow.history.len() - MAX_HISTORY;
+                workflow.history.drain(0..drop);
             }
         }
     }
@@ -224,13 +327,21 @@ impl ActionRecording {
 pub struct Recording {
     pub name: String,
     pub started_at: f64,
+    /// The application that was in front when recording began, if known (the routine's
+    /// starting context and precondition).
+    pub start_app: Option<String>,
     apps: Vec<String>,
     pending: Option<(String, f64)>,
 }
 
 impl Recording {
     pub fn new(name: String, started_at: f64) -> Self {
-        Self { name, started_at, apps: Vec::new(), pending: None }
+        Self { name, started_at, start_app: None, apps: Vec::new(), pending: None }
+    }
+
+    pub fn with_start_app(name: String, started_at: f64, start_app: Option<String>) -> Self {
+        let start_app = start_app.map(|app| app.trim().to_string()).filter(|app| !app.is_empty());
+        Self { name, started_at, start_app, apps: Vec::new(), pending: None }
     }
 
     pub fn observe(&mut self, app: &str, now: f64) {
@@ -256,6 +367,11 @@ impl Recording {
     }
 
     pub fn cancel(self) {}
+
+    /// How many applications have been settled so far (for the recording status view).
+    pub fn count(&self) -> usize {
+        self.apps.len()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -425,5 +541,63 @@ mod tests {
         let state = ReplayState::new(vec![WorkflowStep::OpenApp { app: "terminal".into() }], 0.0);
         assert!(!state.timed_out(5.0, 20.0));
         assert!(state.timed_out(21.0, 20.0));
+    }
+
+    #[test]
+    fn a_routine_records_context_outcome_and_bounded_history() {
+        let mut workflows = Workflows::default();
+        let steps = vec![
+            WorkflowStep::OpenApp { app: "terminal".into() },
+            WorkflowStep::Manual { app: "editor".into(), note: "Open notes".into() },
+            WorkflowStep::OpenApp { app: "browser".into() },
+        ];
+        let saved = workflows.record_steps("Morning", steps.clone(), 10.0).unwrap();
+        assert_eq!(saved.context.start_app.as_deref(), Some("terminal"));
+        assert_eq!(saved.context.apps, vec!["terminal", "editor", "browser"]);
+        let outcome = saved.outcome.as_ref().unwrap();
+        assert_eq!(outcome.app, "browser");
+        assert!(outcome.check_foreground);
+        for i in 0..(MAX_HISTORY + 5) {
+            workflows.outcome_with_error(saved.id, i % 2 == 0, if i % 2 == 0 { None } else { Some("stopped".into()) }, 100.0 + i as f64);
+        }
+        let saved = workflows.get(saved.id).unwrap();
+        assert_eq!(saved.history.len(), MAX_HISTORY);
+        assert_eq!(saved.history.last().unwrap().ts, 100.0 + (MAX_HISTORY + 4) as f64);
+        assert_eq!(saved.history.last().unwrap().error, None);
+        assert_eq!(saved.history[saved.history.len() - 2].error.as_deref(), Some("stopped"));
+        let restored: Workflows = serde_json::from_str(&serde_json::to_string(&workflows).unwrap()).unwrap();
+        assert_eq!(restored.get(saved.id).unwrap().context, saved.context);
+        assert_eq!(restored.get(saved.id).unwrap().history, saved.history);
+    }
+
+    #[test]
+    fn editing_keeps_identity_history_and_recomputes_context_and_outcome() {
+        let mut workflows = Workflows::default();
+        let saved = workflows.record_steps("First", vec![WorkflowStep::OpenApp { app: "a".into() }], 5.0).unwrap();
+        workflows.outcome(saved.id, true, 6.0);
+        let edited = workflows
+            .update_steps(
+                saved.id,
+                "Second",
+                vec![WorkflowStep::Manual { app: "b".into(), note: "Do it".into() }, WorkflowStep::OpenApp { app: "c".into() }],
+            )
+            .unwrap();
+        assert_eq!(edited.id, saved.id);
+        assert_eq!(edited.name, "Second");
+        assert_eq!(edited.created_at, 5.0);
+        assert_eq!((edited.runs, edited.successes), (1, 1));
+        assert_eq!(edited.outcome.as_ref().unwrap().app, "c");
+        assert_eq!(edited.context.apps, vec!["b", "c"]);
+        assert!(workflows.update_steps(99, "x", vec![WorkflowStep::OpenApp { app: "c".into() }]).is_err());
+    }
+
+    #[test]
+    fn older_stored_routines_read_with_default_context_and_history() {
+        let old = r#"{"items":[{"id":1,"name":"Morning","apps":["a","b"],"steps":[{"kind":"open_app","app":"a"},{"kind":"open_app","app":"b"}],"created_at":1.0}],"next_id":1}"#;
+        let restored: Workflows = serde_json::from_str(old).unwrap();
+        let w = restored.list().first().unwrap();
+        assert!(w.context.apps.is_empty());
+        assert!(w.outcome.is_none());
+        assert!(w.history.is_empty());
     }
 }

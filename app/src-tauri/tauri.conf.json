@@ -16,10 +16,10 @@
         "label": "panel",
         "title": "Golden Retriever",
         "url": "index.html",
-        "width": 920,
-        "height": 640,
-        "minWidth": 720,
-        "minHeight": 480,
+        "width": 1080,
+        "height": 740,
+        "minWidth": 800,
+        "minHeight": 560,
         "center": true,
         "visible": true
       },
@@ -45,7 +45,9 @@
       "csp": "default-src 'self' ipc: http://ipc.localhost; img-src 'self' data: http://asset.localhost asset:; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://asset.localhost asset:",
       "assetProtocol": {
         "enable": true,
-        "scope": ["$RESOURCE/dog/**"]
+        "scope": [
+          "$RESOURCE/dog/**"
+        ]
       },
       "freezePrototype": true
     }

@@ -206,16 +206,30 @@ async fn run_call(call: &ToolCall, registry: &ToolRegistry, limits: &Limits, on_
         Ok(args) => args,
         Err(detail) => return (error_result("invalid_arguments", Some(&detail)), false),
     };
+    // Consent is not a tool execution: the per-call timeout starts only after it is granted,
+    // so a person taking their time is never mistaken for a hung server. The turn's own
+    // cancellation still drops this future while it waits.
+    if let Err(error) = handler.approve(&args).await {
+        return (tool_error_content(error), true);
+    }
     match tokio::time::timeout(limits.per_call, handler.call(&args)).await {
         Err(_) => (error_result("timeout", None), true),
-        Ok(Err(ToolError::UnknownTool)) => (error_result("unknown_tool", None), true),
-        Ok(Err(ToolError::InvalidArguments(detail))) => (error_result("invalid_arguments", Some(&detail)), true),
-        Ok(Err(ToolError::Timeout)) => (error_result("timeout", None), true),
-        Ok(Err(ToolError::Failed(detail))) => (error_result("failed", Some(&detail)), true),
+        Ok(Err(error)) => (tool_error_content(error), true),
         Ok(Ok(result)) => {
             on_event(ModelEvent::ToolUsed { name: spec.name.to_string() });
             (cut_result(result, limits.max_result_bytes), true)
         }
+    }
+}
+
+/// The model-facing content for a handler error: one short code and, where the contract
+/// allows it, a short detail. Shared by the consent step and the call itself.
+fn tool_error_content(error: ToolError) -> String {
+    match error {
+        ToolError::UnknownTool => error_result("unknown_tool", None),
+        ToolError::InvalidArguments(detail) => error_result("invalid_arguments", Some(&detail)),
+        ToolError::Timeout => error_result("timeout", None),
+        ToolError::Failed(detail) => error_result("failed", Some(&detail)),
     }
 }
 
@@ -641,6 +655,31 @@ mod tests {
             })
             .collect();
         assert_eq!(used, ["buddy_state"], "only the executed call reports a tool use");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn waiting_for_consent_is_not_cut_by_the_per_call_timeout() {
+        struct NeedsConsent;
+        impl ToolHandler for NeedsConsent {
+            fn spec(&self) -> ToolSpec {
+                spec("gated", json!({"type": "object"}))
+            }
+            fn approve<'a>(&'a self, _args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'a>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    Ok(())
+                })
+            }
+            fn call<'a>(&'a self, _args: &'a Map<String, Value>) -> Pin<Box<dyn Future<Output = Result<String, ToolError>> + Send + 'a>> {
+                Box::pin(async { Ok("ran".to_owned()) })
+            }
+        }
+        let limits = Limits { per_call: Duration::from_millis(10), ..Limits::default() };
+        let mut driver = FakeDriver::new(vec![tool_call_round(vec![call("c_gated", "gated", "{}")]), round("done", Vec::new())]);
+        let (_, on_event) = collector();
+        let registry = ToolRegistry::new(vec![Arc::new(NeedsConsent) as Arc<dyn ToolHandler>]);
+        run_turn(&mut driver, &registry, &limits, user("hi"), &on_event).await.unwrap();
+        assert_eq!(tool_contents(&driver.seen[1])[0], "ran", "the person's answer is not a hung tool call");
     }
 
     #[tokio::test(start_paused = true)]
