@@ -17,6 +17,11 @@ export const en = {
     account: "Account",
     settings: "Settings",
   },
+  navGroups: {
+    together: "With him",
+    desktop: "On your desktop",
+    models: "Models and account",
+  },
   common: {
     refresh: "Refresh",
     retry: "Try again",
@@ -31,7 +36,7 @@ export const en = {
     offline: "Golden Retriever's core is not answering. Try again in a moment.",
   },
   home: {
-    title: "{name} is {activity}",
+    title: "He's {activity}",
     age: "{days} days old · {stage}",
     needs: "How he is",
     actions: "Look after him",
@@ -41,6 +46,17 @@ export const en = {
     privacy: "Privacy mode",
     hidden: "He is hidden",
     dataDir: "His memory is kept in {path}",
+    // His body's seven quiet signals, in his words rather than dashboard percentages. The
+    // thresholds match the meter: low is content, mid is a wish, high is a need he shows.
+    needStates: {
+      fatigue: { low: "rested", mid: "getting sleepy", high: "tired" },
+      hunger: { low: "full", mid: "a little hungry", high: "hungry" },
+      thirst: { low: "watered", mid: "could use a drink", high: "thirsty" },
+      boredom: { low: "amused", mid: "restless", high: "bored" },
+      social: { low: "content on his own", mid: "would like company", high: "missing you" },
+      itch: { low: "comfortable", mid: "a little itchy", high: "itchy" },
+      stiffness: { low: "limber", mid: "a little stiff", high: "stiff" },
+    },
   },
   needs: {
     fatigue: "Tiredness",
@@ -141,7 +157,6 @@ export const en = {
     name: "His name",
     currentName: "He answers to {name}.",
     known: "What he knows",
-    noWords: "He has not learned any words yet.",
     loadFailed: "His training could not be read. Try again in a moment.",
     strength: "Strength {percent}",
     counts: "{rewards} rewards · {corrections} corrections",
@@ -931,7 +946,8 @@ export const en = {
     bad_name: "A name needs 1 to 40 characters.",
     unknown_model: "That model is not in the list. Refresh and choose again.",
     // SC-66: the gateway answered 404 for this model; the refreshed list no longer has it.
-    model_gone: "This model is no longer offered",
+    // A wrong connection address 404s the same way, so the sentence names Settings too.
+    model_gone: "This model is no longer offered. If you changed the connection address, check Settings.",
     local_runtime_not_running: "The local runtime is not running.",
     local_model_missing: "That model is not installed on this computer.",
     gateway_not_configured: "The connection service is not set up yet.",

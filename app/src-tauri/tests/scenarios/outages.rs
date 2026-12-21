@@ -231,6 +231,38 @@ async fn sc_65_a_route_with_sales_off_keeps_the_other_routes() {
     assert_clean(&fixture.sim);
 }
 
+// A catalogue read that fails (a wrong address, a server error) is not an empty catalogue:
+// the last known list stays and the paid routes read the gateway as unreachable. A later
+// successful refresh replaces the list and brings the gateway back.
+#[tokio::test]
+async fn a_failed_model_list_keeps_the_known_models_and_blocks_the_paid_routes() {
+    let fixture = Fixture::start("list-failure", support::sim_config()).await;
+    let state = fixture.state();
+    testing::refresh_models(&state).await;
+    assert!(testing::remote_models(&state).iter().any(|model| model.id == support::METERED_MODEL), "the list is seeded");
+    assert_eq!(testing::ai_overview(&state)["gateway"]["state"], "reachable");
+
+    fixture
+        .sim
+        .control()
+        .set_fault(Fault::Status { path: "models/v1/models".into(), code: 404, retry_after: None })
+        .await
+        .expect("fail the model list like a wrong address");
+    testing::refresh_models(&state).await;
+    assert!(
+        testing::remote_models(&state).iter().any(|model| model.id == support::METERED_MODEL),
+        "a failed read does not erase the models the person was using"
+    );
+    let overview = testing::ai_overview(&state);
+    assert_eq!(overview["gateway"]["state"], "unreachable", "the failed read is not a reachable empty catalogue");
+    assert_eq!(overview["routes"]["metered"]["blocker"], "gateway_unreachable");
+    assert_eq!(overview["routes"]["time_pass"]["blocker"], "gateway_unreachable");
+
+    fixture.sim.control().clear_faults().await.expect("clear the fault");
+    testing::refresh_models(&state).await;
+    assert_eq!(testing::ai_overview(&state)["gateway"]["state"], "reachable", "the list returns when the address is fixed");
+}
+
 // SC-66: a paid route's service is switched off; its models disappear, a direct request is a
 // gone model, existing passes keep their time, and the other routes are unaffected.
 #[tokio::test]

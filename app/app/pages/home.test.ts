@@ -91,6 +91,39 @@ describe("Home", () => {
     wrapper.unmount();
   });
 
+  // The redesign: his name is the page's statement, and each need reads in his own words
+  // (rested, a little itchy, stiff) rather than as a dashboard percentage.
+  it("puts his name first and words each need as a plain signal", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "",
+      settings_file_exists: false,
+      model_gateway: { state: "not_configured" },
+      payment_gateway: { state: "not_configured" },
+      identity: { state: "not_configured" },
+      language: "en",
+    });
+    apiMock.lifeStatus.mockResolvedValue(STATUS);
+
+    const wrapper = await mountSuspended(App, { route: "/" });
+    await flushPromises();
+
+    expect(wrapper.find("h1").text()).toBe("Rex");
+    expect(wrapper.find(".home-now").text()).toBe("He's standing");
+    const needs = wrapper.findAll(".needs-ledger li").map((row) => row.text());
+    expect(needs).toEqual([
+      "Hungerfull",
+      "Thirstwatered",
+      "Tirednessrested",
+      "Boredomrestless",
+      "Wants companywould like company",
+      "Itcha little itchy",
+      "Stiffnessstiff",
+    ]);
+    expect(wrapper.find("meter").attributes("aria-label")).toBe("Hunger: full");
+    expect(wrapper.find(".needs-ledger").text()).not.toMatch(/[0-9]+%/);
+    wrapper.unmount();
+  });
+
   // D-039: with the desktop dog off, the hide/show action would change nothing on screen,
   // so the panel does not offer it; turning the setting on brings the action back.
   it("offers the hide/show action only while the desktop dog is on", async () => {

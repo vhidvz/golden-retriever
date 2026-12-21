@@ -19,6 +19,7 @@ const apiMock = vi.hoisted(() => ({
   habitRevoke: vi.fn(),
   skillRun: vi.fn(),
   skillConfirm: vi.fn(),
+  skillApprovalRevoke: vi.fn(),
   skillUndo: vi.fn(),
   helperDryRun: vi.fn(),
   helperRun: vi.fn(),
@@ -40,6 +41,7 @@ vi.mock("~/lib/api", () => ({
     habitRevoke: apiMock.habitRevoke,
     skillRun: apiMock.skillRun,
     skillConfirm: apiMock.skillConfirm,
+    skillApprovalRevoke: apiMock.skillApprovalRevoke,
     skillUndo: apiMock.skillUndo,
     helperDryRun: apiMock.helperDryRun,
     helperRun: apiMock.helperRun,
@@ -162,6 +164,7 @@ beforeEach(() => {
   apiMock.habitRevoke.mockResolvedValue({ ...STATE, standing: [] });
   apiMock.skillRun.mockResolvedValue({ state: "done", result: FOUND });
   apiMock.skillConfirm.mockResolvedValue({ state: "done", result: NOTED });
+  apiMock.skillApprovalRevoke.mockResolvedValue(true);
   apiMock.skillUndo.mockResolvedValue({ ...NOTED, code: "note_taken_back", can_undo: false });
   apiMock.helperDryRun.mockResolvedValue({
     helper: "build",
@@ -396,6 +399,35 @@ describe("Skills", () => {
 
     expect(apiMock.skillConfirm).toHaveBeenCalledWith("run_command", { command: "echo hello" }, true);
     expect(card(wrapper, "Approved commands").text()).toContain("echo hello");
+    wrapper.unmount();
+  });
+
+  it("withdraws a waiting approval when the person cancels it", async () => {
+    apiMock.skillRun.mockResolvedValue({
+      state: "needs_approval",
+      skill: "make_note",
+      arguments: { text: "not yet" },
+      code: "would_make_note",
+      command: null,
+      details: null,
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const runner = card(wrapper, "Try a skill");
+    await runner.find("select").setValue("make_note");
+    await runner.find("input").setValue("not yet");
+    await runner.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+    expect(runner.text()).toContain("Shall he go ahead?");
+
+    const cancel = runner.findAll("button").find((button) => button.text() === "Cancel");
+    expect(cancel).toBeDefined();
+    await cancel!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledTimes(1);
+    expect(runner.text()).not.toContain("Shall he go ahead?");
     wrapper.unmount();
   });
 

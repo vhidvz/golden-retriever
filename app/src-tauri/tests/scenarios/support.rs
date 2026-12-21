@@ -175,6 +175,7 @@ fn is_loopback_url(url: &Url) -> bool {
 
 /// Every scenario test the suite runs, sorted by name.
 pub const ALL_SCENARIOS: &[&str] = &[
+    "a_failed_model_list_keeps_the_known_models_and_blocks_the_paid_routes",
     "a_purchase_refreshes_once_after_an_expired_access_token",
     "refresh_tokens_never_reach_a_file_or_log",
     "sc_01_a_checkout_is_created_once",
@@ -240,6 +241,7 @@ pub const ALL_SCENARIOS: &[&str] = &[
 /// The scenarios that inject a `Fault`, sorted by name. They need the sim's fault control,
 /// which the real services do not have, so a staging run skips them and lists them as skipped.
 pub const FAULT_SCENARIOS: &[&str] = &[
+    "a_failed_model_list_keeps_the_known_models_and_blocks_the_paid_routes",
     "a_purchase_refreshes_once_after_an_expired_access_token",
     "sc_01_a_checkout_is_created_once",
     "sc_07_duplicate_and_reordered_webhooks_fulfil_once",

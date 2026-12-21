@@ -115,6 +115,14 @@ pub enum Undo {
     DropNote { file: PathBuf, line: String },
 }
 
+/// Where the last change's way back is kept between launches. The store owns the document;
+/// a failed read or write is logged and never stops a skill from running (the person simply
+/// loses the ability to undo after a restart).
+pub trait UndoArchive: Send + Sync {
+    fn load(&self) -> Option<Undo>;
+    fn save(&self, undo: Option<&Undo>);
+}
+
 /// The person's grants. One JSON document in the store; no schema table.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]

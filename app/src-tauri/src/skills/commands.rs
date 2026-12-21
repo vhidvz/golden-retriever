@@ -5,7 +5,7 @@
 //! sends a name, arguments and the person's answers.
 
 use super::helpers::{self, HelperPreview, HelperView};
-use super::{Permissions, Policy, PrivateSkill, Risk, SKILLS, SkillFailure, SkillResult, Undo, execute, skill, undo};
+use super::{Permissions, Policy, PrivateSkill, Risk, SKILLS, SkillFailure, SkillResult, Undo, UndoArchive, execute, skill, undo};
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::warning;
@@ -69,6 +69,8 @@ struct Pending {
 /// The one-at-a-time run state, the last result and the way back.
 pub struct Skills {
     data_dir: PathBuf,
+    /// Where the last undo survives a restart; the store is the archive.
+    archive: Arc<dyn UndoArchive>,
     last: Mutex<Option<SkillResult>>,
     undo: Mutex<Option<Undo>>,
     pending: Mutex<Option<Pending>>,
@@ -80,8 +82,9 @@ fn failed(skill: &str, failure: SkillFailure) -> SkillResult {
 }
 
 impl Skills {
-    pub fn new(data_dir: PathBuf) -> Skills {
-        Skills { data_dir, last: Mutex::new(None), undo: Mutex::new(None), pending: Mutex::new(None), busy: Mutex::new(()) }
+    pub fn new(data_dir: PathBuf, archive: Arc<dyn UndoArchive>) -> Skills {
+        let undo = archive.load();
+        Skills { data_dir, archive, last: Mutex::new(None), undo: Mutex::new(undo), pending: Mutex::new(None), busy: Mutex::new(()) }
     }
 
     fn helpers_dir(&self) -> PathBuf {
@@ -140,8 +143,9 @@ impl Skills {
         let result = match execute(name, args, permissions, &self.data_dir, opener) {
             Ok(executed) => {
                 // A look or a non-undoable change does not erase the last change's way back.
-                if executed.undo.is_some() {
-                    *self.undo.lock().unwrap_or_else(|p| p.into_inner()) = executed.undo;
+                if let Some(step_back) = executed.undo {
+                    self.archive.save(Some(&step_back));
+                    *self.undo.lock().unwrap_or_else(|p| p.into_inner()) = Some(step_back);
                 }
                 executed.result
             }
@@ -233,6 +237,7 @@ impl Skills {
         let Some(what) = slot.take() else { return Err(SkillFailure::new("nothing_to_undo", "")) };
         match undo(&what) {
             Ok(result) => {
+                self.archive.save(None);
                 self.remember_last(result.clone());
                 Ok(result)
             }
@@ -241,6 +246,12 @@ impl Skills {
                 Err(error)
             }
         }
+    }
+
+    /// Takes back a pending approval the person has not answered yet, so its card's Cancel
+    /// really withdraws it instead of only hiding it from the page.
+    pub fn revoke_pending(&self) -> bool {
+        self.pending.lock().unwrap_or_else(|p| p.into_inner()).take().is_some()
     }
 
     pub fn helper_dry_run(&self, name: &str, values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
@@ -623,6 +634,11 @@ pub fn skill_confirm(
 }
 
 #[tauri::command]
+pub fn skill_approval_revoke(state: State<'_, Arc<AppState>>) -> bool {
+    state.skills.revoke_pending()
+}
+
+#[tauri::command]
 pub fn skill_undo(state: State<'_, Arc<AppState>>) -> Result<SkillResult, CmdError> {
     undo_in(&state)
 }
@@ -856,6 +872,44 @@ mod tests {
         assert_eq!(undone.code, "note_taken_back");
         assert_eq!(state_of(&state).last.unwrap().code, "note_taken_back");
         assert_eq!(undo_in(&state).unwrap_err().code, "nothing_to_undo");
+    }
+
+    #[test]
+    fn the_last_undo_survives_a_restart_and_remains_single_use() {
+        let dir = TempDir::new();
+        let opener = TestOpener::new();
+        let args = json!({ "text": "still here after a restart" });
+        {
+            let state = AppState::new(dir.paths(), None).unwrap();
+            run_in(&state, "make_note", &args, &opener).unwrap();
+            confirm_in(&state, "make_note", &args, false, &opener).unwrap();
+            assert!(state_of(&state).can_undo);
+        }
+        let restarted = AppState::new(dir.paths(), None).unwrap();
+        assert!(state_of(&restarted).can_undo, "the way back is kept in the store");
+        let undone = undo_in(&restarted).unwrap();
+        assert_eq!(undone.code, "note_taken_back");
+        assert!(!state_of(&restarted).can_undo, "taken back once and gone");
+        let note = dir.0.join("data").join("notes.md");
+        let text = fs::read_to_string(&note).unwrap_or_default();
+        assert!(!text.contains("still here after a restart"), "the note is really gone from the file");
+        assert_eq!(undo_in(&restarted).unwrap_err().code, "nothing_to_undo");
+        drop(restarted);
+        let again = AppState::new(dir.paths(), None).unwrap();
+        assert!(!state_of(&again).can_undo, "a spent undo is not brought back by another restart");
+    }
+
+    #[test]
+    fn revoking_a_pending_approval_withdraws_it() {
+        let (_dir, state) = state();
+        let opener = TestOpener::new();
+        let args = json!({ "text": "should never be written" });
+        assert!(matches!(run_in(&state, "make_note", &args, &opener).unwrap(), SkillOutcome::NeedsApproval { .. }));
+        assert!(state.skills.revoke_pending(), "the waiting approval was withdrawn");
+        let error = confirm_in(&state, "make_note", &args, false, &opener).unwrap_err();
+        assert_eq!(error.code, "no_pending_approval", "a withdrawn approval cannot be confirmed");
+        assert!(!state.paths.data_dir.join("notes.md").exists(), "nothing ran");
+        assert!(!state.skills.revoke_pending(), "nothing left to revoke");
     }
 
     #[cfg(unix)]

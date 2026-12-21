@@ -12,7 +12,7 @@ use crate::log::{info, warning};
 use crate::settings::Setup;
 use buddy_ai::{AccessInputs, Availability, GatewayState, LocalModel, LocalRuntime, LocalState, ModelEvent, Route, availability};
 use buddy_usage::{RequestState, Settlement, UsageRecord, UsageRoute};
-use gateway_models::{AccessClass, ChatMessage, ModelRecord};
+use gateway_models::{AccessClass, ChatMessage, ErrorKind, ModelRecord};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -287,11 +287,12 @@ pub(crate) async fn refresh(state: &AppState) {
         }
         Some(Err(e)) => {
             warning!("model list failed: {:?} {}", e.kind, e.detail);
-            // A configured gateway that answered with an error is reachable; only a
-            // transport failure is "unreachable".
-            let reachable = e.status.is_some();
-            cache.gateway_state = Some(if reachable { GatewayState::Reachable } else { GatewayState::Unreachable });
-            cache.remote_models.clear();
+            // A catalogue that could not be read is not an empty catalogue. Keep the last
+            // known list (a failed refresh must not erase models the person was using) and
+            // mark the gateway unreachable so the paid routes read why. An auth refusal is a
+            // reachable gateway with a session problem, which the route's own rules word.
+            let auth = matches!(e.kind, ErrorKind::Unauthorized | ErrorKind::Forbidden);
+            cache.gateway_state = Some(if auth { GatewayState::Reachable } else { GatewayState::Unreachable });
         }
     }
 }
@@ -321,7 +322,7 @@ pub(crate) async fn refresh_remote_after_model_gone(state: &AppState) {
     }
 }
 
-fn overview(state: &AppState) -> AiOverview {
+pub(crate) fn overview(state: &AppState) -> AiOverview {
     let connections = state.connections();
     let gateway = state.ai.gateway_state(&connections.models);
     let entitlements = state.account.entitlements();

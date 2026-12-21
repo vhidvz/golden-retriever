@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lookForEvent, nextClip, paceClip } from "./selection";
+import { lookForEvent, nextClip, paceClip, targetClip } from "./selection";
 import { state } from "./__fixtures__/state";
 
 describe("paceClip", () => {
@@ -65,6 +65,27 @@ describe("nextClip", () => {
     expect(nextClip({ state: state({ activity: "walk", variant: 0, speed_px: 231 }), now: 10,
       previous: "walk", previousElapsed: 1, lookUntil: 12, lookGaze: "left" }).clip)
       .toBe("walk");
+  });
+
+  it("settles a one-shot activity into its posture idle after the clip ends", () => {
+    // A 9 s greeting outlasts the 3 s greet clip: after the greeting he stands instead of
+    // holding its last frame (the known gap the pilot review left open).
+    const early = state({ activity: "greet", variant: 0, started: 991, planned_secs: 9 });
+    expect(targetClip(early, "stand", 992).clip).toBe("greet");
+    expect(targetClip(early, "stand", 995).clip).toBe("stand_idle");
+    const bow = state({ activity: "play_bow", started: 990, planned_secs: 5 });
+    expect(targetClip(bow, "stand", 992).clip).toBe("play_bow");
+    expect(targetClip(bow, "stand", 994.5).clip).toBe("stand_idle");
+    // A yawn returns to the posture it was drawn in.
+    const sit = state({ activity: "yawn", started: 990, planned_secs: 3 });
+    expect(targetClip(sit, "sit", 991).clip).toBe("yawn_sit");
+    expect(targetClip(sit, "sit", 993).clip).toBe("sit_idle");
+    const lie = state({ activity: "yawn", started: 990, planned_secs: 3 });
+    expect(targetClip(lie, "lie", 991).clip).toBe("yawn_lie");
+    expect(targetClip(lie, "lie", 993).clip).toBe("lie_chin");
+    // A progress clip keeps following the activity instead of settling early.
+    const stretch = state({ activity: "stretch", started: 990, planned_secs: 6 });
+    expect(targetClip(stretch, "stand", 995).clip).toBe("stretch");
   });
 
   it("plays a posture transition before taking a look", () => {

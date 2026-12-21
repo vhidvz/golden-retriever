@@ -239,7 +239,6 @@ function forgetMemory(memory: MemoryView): void {
     <h2>{{ t.train.known }}</h2>
     <p v-if="loadFailed && !training" role="alert" class="warn">{{ t.train.loadFailed }}</p>
     <p v-else-if="!training" class="muted">{{ t.common.loading }}</p>
-    <p v-else-if="known.length === 0" class="muted">{{ t.train.noWords }}</p>
     <ul v-else class="known">
       <li v-for="word in known" :key="`${word.cue}:${word.trick}`">
         <span class="cue" dir="auto">{{ cueLabel(word.cue) }}</span>

@@ -304,7 +304,9 @@ describe("Train", () => {
     wrapper.unmount();
   });
 
-  it("shows the empty states when he knows and remembers nothing", async () => {
+  // The list holds only what the shell sends; the dead "no words yet" copy was removed
+  // because every trick always carries an instinct row in the real core.
+  it("stays usable when he knows and remembers nothing", async () => {
     apiMock.trainingState.mockResolvedValue({ known: [], tricks: TRICKS });
     apiMock.memoriesList.mockResolvedValue([]);
 
@@ -312,7 +314,8 @@ describe("Train", () => {
     await flushPromises();
 
     const text = wrapper.text();
-    expect(text).toContain("He has not learned any words yet.");
+    expect(wrapper.findAll(".known li")).toHaveLength(0);
+    expect(text).not.toContain("He has not learned any words yet.");
     expect(text).toContain("Nothing to remember yet.");
     // The teach session stays usable with nothing known.
     expect(wrapper.find(".teach").exists()).toBe(true);

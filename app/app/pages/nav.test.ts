@@ -135,6 +135,12 @@ describe("The sidebar", () => {
       "Settings",
     ]);
     expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/senses", "/skills", "/workflows", "/apps", "/models", "/account", "/settings"]);
+    // The twelve links are read in three groups without changing their order.
+    expect(wrapper.findAll("nav.sidebar .nav-group").map((group) => group.text())).toEqual([
+      "With him",
+      "On your desktop",
+      "Models and account",
+    ]);
 
     wrapper.unmount();
   });
@@ -173,6 +179,11 @@ describe("The sidebar", () => {
       "مدل‌ها",
       "حساب",
       "تنظیمات",
+    ]);
+    expect(wrapper.findAll("nav.sidebar .nav-group").map((group) => group.text())).toEqual([
+      "با او",
+      "روی رایانه",
+      "مدل‌ها و حساب",
     ]);
     wrapper.unmount();
 

@@ -18,6 +18,11 @@ export const fa: Dictionary = {
     account: "حساب",
     settings: "تنظیمات",
   },
+  navGroups: {
+    together: "با او",
+    desktop: "روی رایانه",
+    models: "مدل‌ها و حساب",
+  },
   common: {
     refresh: "به‌روزرسانی",
     retry: "دوباره امتحان کنید",
@@ -32,7 +37,7 @@ export const fa: Dictionary = {
     offline: "هستهٔ گلدن ریتریور پاسخ نمی‌دهد. کمی بعد دوباره امتحان کنید.",
   },
   home: {
-    title: "{name} {activity}",
+    title: "{activity}",
     age: "{days} روزه · {stage}",
     needs: "حالش چطور است",
     actions: "از او مراقبت کنید",
@@ -42,6 +47,15 @@ export const fa: Dictionary = {
     privacy: "حالت حریم خصوصی",
     hidden: "پنهان است",
     dataDir: "حافظه‌اش در {path} نگه داشته می‌شود",
+    needStates: {
+      fatigue: { low: "سرحال است", mid: "کم‌کم خوابش می‌آید", high: "خسته است" },
+      hunger: { low: "سیر است", mid: "کمی گرسنه است", high: "گرسنه است" },
+      thirst: { low: "سیراب است", mid: "دلش آب می‌خواهد", high: "تشنه است" },
+      boredom: { low: "سرگرم است", mid: "بی‌قرار است", high: "حوصله‌اش سر رفته" },
+      social: { low: "از تنهایی راضی است", mid: "دلش همراهی می‌خواهد", high: "دلتنگ است" },
+      itch: { low: "راحت است", mid: "کمی خارش دارد", high: "خارش دارد" },
+      stiffness: { low: "بدنش نرم است", mid: "کمی خشک شده", high: "بدنش خشک شده است" },
+    },
   },
   needs: {
     fatigue: "خستگی",
@@ -141,7 +155,6 @@ export const fa: Dictionary = {
     name: "نامش",
     currentName: "به «{name}» جواب می‌دهد.",
     known: "آنچه می‌داند",
-    noWords: "هنوز واژه‌ای یاد نگرفته است.",
     loadFailed: "آموزشش خوانده نشد. کمی بعد دوباره امتحان کنید.",
     strength: "قدرت {percent}",
     counts: "{rewards} پاداش · {corrections} اصلاح",
@@ -919,7 +932,7 @@ export const fa: Dictionary = {
     amount_above_maximum: "بیشتر از حداکثر مجاز است.",
     bad_name: "نام باید بین ۱ تا ۴۰ نویسه باشد.",
     unknown_model: "این مدل در فهرست نیست. به‌روزرسانی کنید و دوباره انتخاب کنید.",
-    model_gone: "این مدل دیگر ارائه نمی‌شود",
+    model_gone: "این مدل دیگر ارائه نمی‌شود. اگر نشانی اتصال را تغییر داده‌اید، آن را در تنظیمات بررسی کنید.",
     local_runtime_not_running: "اجراکنندهٔ محلی اجرا نمی‌شود.",
     local_model_missing: "این مدل روی این رایانه نصب نیست.",
     gateway_not_configured: "سرویس اتصال هنوز راه‌اندازی نشده است.",

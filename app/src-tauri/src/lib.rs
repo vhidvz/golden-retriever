@@ -100,7 +100,7 @@ impl AppState {
         let developer = session.is_some();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
         let senses = senses::SensesHost::new(Arc::clone(&life), Arc::new(senses::RealPlatform));
-        let skills = skills::Skills::new(paths.data_dir.clone());
+        let skills = skills::Skills::new(paths.data_dir.clone(), Arc::clone(&life) as Arc<dyn skills::UndoArchive>);
         let mcp = mcp::McpHost::new();
         let connections = Connections::load(&paths.settings_file(), session.as_ref());
         let account = account::Account::open(paths.purchases());
@@ -460,6 +460,7 @@ pub fn run() {
             skills::commands::habit_revoke,
             skills::commands::skill_run,
             skills::commands::skill_confirm,
+            skills::commands::skill_approval_revoke,
             skills::commands::skill_undo,
             skills::commands::helper_dry_run,
             skills::commands::helper_run,
@@ -565,6 +566,11 @@ pub mod testing {
     /// The remote catalogue as the last refresh left it.
     pub fn remote_models(state: &AppState) -> Vec<RemoteModel> {
         state.ai.cached_remote_models()
+    }
+
+    /// The model overview as the Models page receives it.
+    pub fn ai_overview(state: &AppState) -> serde_json::Value {
+        serde_json::to_value(crate::models::overview(state)).expect("a model overview is JSON")
     }
 
     /// `Paths` under `root`, with an explicit settings file so a scenario never reads the

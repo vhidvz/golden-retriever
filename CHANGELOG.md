@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Home is a portrait of him: his name large, needs in plain words, three sidebar groups and his face as the mark. @vhidvz
+- The last undo is kept across restarts, so a move or note can be taken back after reopening the app. @vhidvz
 - Talk lets a local model propose one of your helpers, shows its exact command, and runs it only on your Run. @vhidvz
 - Life simulation (`buddy-core`): the previous behaviour, file paths from the host. @vhidvz
 - Tauri 2 app: panel, click-through overlay and tray; English and Persian, RTL and Persian digits. @vhidvz
@@ -89,6 +91,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A failed model-list read keeps the known models and marks the gateway unreachable instead of empty. @vhidvz
+- A gone-model message now also points to the connection address in Settings. @vhidvz
+- A long greeting, play bow or yawn settles into standing or lying instead of holding its last frame. @vhidvz
+- The Train page no longer carries the unreachable "no words yet" empty copy. @vhidvz
 - The overlay window loads its own generated document, so the canvas opens on first load. @vhidvz
 - Scratching and tail-chasing repeat, and stretches, shakes, rolls and turns span the activity. @vhidvz
 - A release without baked pictures draws the vector dog; the development fixture is not drawn. @vhidvz
@@ -110,7 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- An export never carries the permissions, an approved command or a notice card. @vhidvz
+- An export never carries the permissions, an approved command, a notice card or the last undo. @vhidvz
+- A cancelled skill or helper approval is withdrawn at once and can no longer run later. @vhidvz
 - Setting a skill to Deny stops an open confirmation and a waiting card at once. @vhidvz
 - A helper edited after its preview is refused; the approval is bound to the exact argv shown. @vhidvz
 - Senses and the desktop agent journal only action kinds, counts and outcomes, never text or frames. @vhidvz

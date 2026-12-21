@@ -843,6 +843,28 @@ impl Life {
     }
 }
 
+/// The last change's way back is kept in the store beside his other documents, so closing the
+/// app no longer loses it. It never enters an export (the store excludes the document).
+impl crate::skills::UndoArchive for Life {
+    fn load(&self) -> Option<crate::skills::Undo> {
+        let inner = self.lock();
+        match inner.store.load::<Option<crate::skills::Undo>>("skills_undo") {
+            Ok(value) => value.flatten(),
+            Err(error) => {
+                warning!("the last undo could not be read ({error:#}); starting without one");
+                None
+            }
+        }
+    }
+
+    fn save(&self, undo: Option<&crate::skills::Undo>) {
+        let inner = self.lock();
+        if let Err(error) = inner.store.save("skills_undo", &undo, now() as i64) {
+            warning!("could not save the last undo: {error:#}");
+        }
+    }
+}
+
 fn persist(inner: &Inner, at: f64) -> Result<()> {
     let t = at as i64;
     inner.store.save("identity", &inner.sim.identity, t)?;

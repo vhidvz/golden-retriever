@@ -105,6 +105,17 @@ describe("DogEngine", () => {
     expect(later.clipElapsed).toBeCloseTo(2.1, 2);
   });
 
+  it("settles a long greeting into standing instead of freezing on the last frame", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const s = state({ activity: "greet", variant: 0, started: 999.5, planned_secs: 9 });
+    const first = engine.advance(0.02, s, []);
+    expect(first.clip).toBe("greet");
+    // Watch the greeting play; past the greet clip's 3 s the selector settles him into idle.
+    let shot = first;
+    for (let i = 0; i < 16; i++) shot = engine.advance(0.25, s, []);
+    expect(shot.clip).toBe("stand_idle");
+  });
+
   it("turns invite variant 2 once, then continues as invite", () => {
     const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
     const s = state({ activity: "invite", variant: 2, started: 999, planned_secs: 5 });

@@ -1,11 +1,17 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, errorCode, type LifeAction, type LifeStatus, type Needs } from "~/lib/api";
-import { fill, formatNumber, formatPercent } from "~/lib/i18n";
+import { fill, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const NEED_KEYS: Array<keyof Needs> = ["hunger", "thirst", "fatigue", "boredom", "social", "itch", "stiffness"];
 const CARE_ACTIONS = ["pet", "praise", "feed", "water", "play"] as const;
+type NeedLevel = "low" | "mid" | "high";
+
+/** The same thresholds the meter uses: content, a wish, or a need he shows. */
+function needLevel(value: number): NeedLevel {
+  return value >= 0.7 ? "high" : value >= 0.4 ? "mid" : "low";
+}
 
 const { lang, t } = useI18n();
 
@@ -63,6 +69,16 @@ const asleep = computed(() => {
   return !!current && (current.state.activity === "sleep" || current.asleep_by_user);
 });
 
+/** A need in his words, never a raw percentage on the page. */
+function needSentence(key: keyof Needs): string {
+  const value = status.value?.needs[key] ?? 0;
+  return t.value.home.needStates[key][needLevel(value)];
+}
+
+function needAria(key: keyof Needs): string {
+  return `${t.value.needs[key]}: ${needSentence(key)}`;
+}
+
 // The switches are controlled by the server's answer: a click flips the box natively, then
 // the command's result is written back. Vue will not rewrite an unchanged `:checked` prop,
 // so a failed command must put the box back explicitly, as React's controlled input did.
@@ -88,9 +104,10 @@ async function togglePrivacy(event: Event): Promise<void> {
   <p v-else-if="!status">{{ t.common.loading }}</p>
 
   <template v-else-if="status">
-    <header class="page-head">
-      <h1>{{ fill(t.home.title, { name: status.state.name, activity }) }}</h1>
-      <p class="muted">
+    <header class="home-hero">
+      <h1 class="home-name" dir="auto">{{ status.state.name }}</h1>
+      <p class="home-now">{{ fill(t.home.title, { activity }) }}</p>
+      <p class="home-age muted">
         {{
           fill(t.home.age, {
             days: formatNumber(lang, Math.floor(status.state.age_days)),
@@ -98,15 +115,17 @@ async function togglePrivacy(event: Event): Promise<void> {
           })
         }}
       </p>
+      <p v-if="status.state.hidden" class="muted small">{{ t.home.hidden }}</p>
       <p v-if="offline" role="alert" class="warn">{{ t.common.offline }}</p>
     </header>
 
-    <section class="card">
+    <section class="card home-needs">
       <h2>{{ t.home.needs }}</h2>
-      <ul class="needs">
-        <li v-for="key in NEED_KEYS" :key="key">
-          <span>{{ t.needs[key] }}</span>
-          <span class="meter">
+      <ul class="needs-ledger">
+        <li v-for="key in NEED_KEYS" :key="key" :class="`need-${needLevel(status.needs[key])}`">
+          <span class="need-name">{{ t.needs[key] }}</span>
+          <span class="need-say">{{ needSentence(key) }}</span>
+          <span class="need-meter">
             <meter
               :min="0"
               :max="1"
@@ -114,18 +133,17 @@ async function togglePrivacy(event: Event): Promise<void> {
               :high="0.7"
               :optimum="0"
               :value="status.needs[key]"
-              :aria-label="t.needs[key]"
+              :aria-label="needAria(key)"
             />
-            <span class="value">{{ formatPercent(lang, status.needs[key]) }}</span>
           </span>
         </li>
       </ul>
     </section>
 
-    <section class="card">
+    <section class="card home-care">
       <h2>{{ t.home.actions }}</h2>
-      <div class="actions">
-        <button v-for="action in CARE_ACTIONS" :key="action" @click="act(action)">
+      <div class="actions care-actions">
+        <button v-for="action in CARE_ACTIONS" :key="action" class="care" @click="act(action)">
           {{ t.actions[action] }}
         </button>
         <button @click="act(asleep ? 'wake' : 'sleep')">
@@ -145,8 +163,14 @@ async function togglePrivacy(event: Event): Promise<void> {
           {{ t.home.privacy }}
         </label>
       </div>
-      <form class="inline" @submit.prevent="rename">
-        <input v-model="name" maxlength="40" :placeholder="t.home.renamePlaceholder" dir="auto" />
+      <form class="inline home-rename" @submit.prevent="rename">
+        <input
+          v-model="name"
+          maxlength="40"
+          :placeholder="t.home.renamePlaceholder"
+          :aria-label="t.home.renamePlaceholder"
+          dir="auto"
+        />
         <button type="submit" :disabled="!name.trim()">{{ t.home.rename }}</button>
       </form>
       <p v-if="error" role="alert" class="warn">{{ t.errors[error] ?? t.errors.internal }}</p>

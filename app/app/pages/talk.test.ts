@@ -13,6 +13,7 @@ const apiMock = vi.hoisted(() => ({
   trainingFeedback: vi.fn(),
   memoryForget: vi.fn(),
   helperRun: vi.fn(),
+  skillApprovalRevoke: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -25,6 +26,7 @@ vi.mock("~/lib/api", () => ({
     trainingFeedback: apiMock.trainingFeedback,
     memoryForget: apiMock.memoryForget,
     helperRun: apiMock.helperRun,
+    skillApprovalRevoke: apiMock.skillApprovalRevoke,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -95,6 +97,7 @@ beforeEach(() => {
   apiMock.aiCancel.mockResolvedValue(undefined);
   apiMock.trainingFeedback.mockResolvedValue({ heard: { kind: "praise" }, trick: null, strength: null, memory: null, message: "praised" });
   apiMock.memoryForget.mockResolvedValue(true);
+  apiMock.skillApprovalRevoke.mockResolvedValue(true);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -512,6 +515,7 @@ describe("Talk", () => {
     await cancel!.trigger("click");
     await flushPromises();
     expect(apiMock.helperRun).not.toHaveBeenCalled();
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledTimes(1);
     expect(wrapper.find(".confirm").exists()).toBe(false);
     expect(wrapper.text()).toContain("Cancelled. Nothing ran.");
     wrapper.unmount();

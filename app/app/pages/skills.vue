@@ -156,8 +156,21 @@ function revokeStanding(key: string): void {
 
 function choose(): void {
   fields.value = {};
-  approval.value = null;
+  cancelApproval();
   remember.value = false;
+}
+
+/** Withdraws the shell's waiting approval; hiding the card alone would leave it live. */
+function cancelApproval(): void {
+  const had = approval.value !== null;
+  approval.value = null;
+  if (had) void api.skillApprovalRevoke?.().catch(() => {});
+}
+
+function cancelHelper(): void {
+  const had = helperApproval.value !== null;
+  helperApproval.value = null;
+  if (had) void api.skillApprovalRevoke?.().catch(() => {});
 }
 
 async function run(): Promise<void> {
@@ -431,7 +444,7 @@ async function confirmHelper(): Promise<void> {
         <p v-if="approval.can_remember" class="muted small">{{ t.skills.confirm.rememberWarning }}</p>
         <div class="actions">
           <button :disabled="busy" @click="confirmRun">{{ t.skills.confirm.run }}</button>
-          <button class="link" @click="approval = null">{{ t.skills.confirm.cancel }}</button>
+          <button class="link" @click="cancelApproval">{{ t.skills.confirm.cancel }}</button>
         </div>
       </div>
     </section>
@@ -519,7 +532,7 @@ async function confirmHelper(): Promise<void> {
         <p v-if="helperApproval.sandbox" class="small muted">{{ t.skills.helpers.sandbox }}</p>
         <div class="actions">
           <button :disabled="busy" @click="confirmHelper">{{ t.skills.helpers.run }}</button>
-          <button class="link" @click="helperApproval = null">{{ t.skills.confirm.cancel }}</button>
+          <button class="link" @click="cancelHelper">{{ t.skills.confirm.cancel }}</button>
         </div>
       </div>
     </section>

@@ -495,7 +495,9 @@ describe("Models", () => {
     await flushPromises();
 
     expect(apiMock.aiOverview).toHaveBeenCalledTimes(2);
-    expect(wrapper.find("[role='alert']").text()).toBe("This model is no longer offered");
+    expect(wrapper.find("[role='alert']").text()).toBe(
+      "This model is no longer offered. If you changed the connection address, check Settings.",
+    );
     expect(wrapper.text()).not.toContain("Metered X");
     expect(wrapper.findAll("select option").map((o) => o.text())).toEqual([
       "Choose a model",
@@ -531,7 +533,9 @@ describe("Models", () => {
     await flushPromises();
 
     expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.find("[role='alert']").text()).toBe("این مدل دیگر ارائه نمی‌شود");
+    expect(wrapper.find("[role='alert']").text()).toBe(
+      "این مدل دیگر ارائه نمی‌شود. اگر نشانی اتصال را تغییر داده‌اید، آن را در تنظیمات بررسی کنید.",
+    );
     expect(wrapper.text()).not.toContain("This model is no longer offered");
     expect(wrapper.text()).not.toContain("Metered X");
     wrapper.unmount();

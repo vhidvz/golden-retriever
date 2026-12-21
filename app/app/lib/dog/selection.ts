@@ -148,7 +148,18 @@ export function targetClip(state: StateMsg, restingPosture: Posture, now: number
   }
   // A one-shot clip takes the resting posture for the clips the posture picks (a yawn).
   const clip = baseClip(state.activity, state.variant, restingPosture);
-  return { clip, posture: spec(clip).posture };
+  const info = spec(clip);
+  // A one-shot the activity outlasts settles into the posture's idle after its authored end
+  // instead of holding the last frame (a greeting, a play bow, a yawn). The progress and
+  // repeat clips are spread or restarted by the engine over the activity's own clock.
+  if (!info.loop && !PROGRESS_CLIPS.has(clip) && !REPEAT_CLIPS.has(clip)) {
+    const elapsed = activityElapsed(state, now);
+    if (elapsed !== null && elapsed >= info.seconds) {
+      const idle = info.posture === "sit" ? "sit_idle" : info.posture === "lie" ? "lie_chin" : "stand_idle";
+      return { clip: idle, posture: info.posture };
+    }
+  }
+  return { clip, posture: info.posture };
 }
 
 /**

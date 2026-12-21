@@ -5,6 +5,7 @@ import { direction, formatNumber } from "~/lib/i18n";
 import { initialize, useI18n } from "~/composables/useI18n";
 
 type NavItem = { to: string; label: string; badge?: number };
+type NavGroup = { label: string; items: NavItem[] };
 
 const route = useRoute();
 const { lang, t } = useI18n();
@@ -25,19 +26,36 @@ async function loadUnread(): Promise<void> {
   }
 }
 
-const nav = computed<NavItem[]>(() => [
-  { to: "/", label: t.value.nav.home },
-  { to: "/notices", label: t.value.nav.notices, badge: unread.value },
-  { to: "/talk", label: t.value.nav.talk },
-  { to: "/train", label: t.value.nav.train },
-  { to: "/journal", label: t.value.nav.journal },
-  { to: "/senses", label: t.value.nav.senses },
-  { to: "/skills", label: t.value.nav.skills },
-  { to: "/workflows", label: t.value.nav.workflows },
-  { to: "/apps", label: t.value.nav.apps },
-  { to: "/models", label: t.value.nav.models },
-  { to: "/account", label: t.value.nav.account },
-  { to: "/settings", label: t.value.nav.settings },
+// Twelve destinations, read in three groups: the time you spend with him, what he reaches
+// on the desktop, and the paid and account pages. The links and their order are unchanged.
+const nav = computed<NavGroup[]>(() => [
+  {
+    label: t.value.navGroups.together,
+    items: [
+      { to: "/", label: t.value.nav.home },
+      { to: "/notices", label: t.value.nav.notices, badge: unread.value },
+      { to: "/talk", label: t.value.nav.talk },
+      { to: "/train", label: t.value.nav.train },
+      { to: "/journal", label: t.value.nav.journal },
+    ],
+  },
+  {
+    label: t.value.navGroups.desktop,
+    items: [
+      { to: "/senses", label: t.value.nav.senses },
+      { to: "/skills", label: t.value.nav.skills },
+      { to: "/workflows", label: t.value.nav.workflows },
+      { to: "/apps", label: t.value.nav.apps },
+    ],
+  },
+  {
+    label: t.value.navGroups.models,
+    items: [
+      { to: "/models", label: t.value.nav.models },
+      { to: "/account", label: t.value.nav.account },
+      { to: "/settings", label: t.value.nav.settings },
+    ],
+  },
 ]);
 
 const isActive = (to: string) => route.path === to;
@@ -126,30 +144,42 @@ onUnmounted(() => {
     <nav class="sidebar" :aria-label="t.appName">
       <div class="brand">
         <span class="brand-mark" aria-hidden="true">
+          <!-- His own face: a retriever's floppy ears, eyes and muzzle, cut out to the amber
+               ground. The mark replaces the generic paw the panel started with. -->
           <svg viewBox="0 0 24 24" focusable="false">
-            <path d="M12 20.2c-3.7 0-6.3-2-6.3-4.7 0-1.9 1.5-3.1 3.1-3.1.9 0 1.7.4 2.2 1 .5-.6 1.3-1 2.2-1 1.6 0 3.1 1.2 3.1 3.1 0 2.7-2.6 4.7-6.3 4.7Z" />
-            <circle cx="6.7" cy="9.5" r="1.7" />
-            <circle cx="10.1" cy="6.4" r="1.7" />
-            <circle cx="13.9" cy="6.4" r="1.7" />
-            <circle cx="17.3" cy="9.5" r="1.7" />
+            <g fill="currentColor">
+              <path d="M8.4 5.4C6.2 5.6 4.7 7.8 4.4 10.8c-.2 2.6.5 4.4 1.8 4.8 1.1.3 2.1-.4 2.6-1.7.4-1 .5-2.3.6-3.7.1-1.7.1-3.3-.1-4.1-.1-.5-.4-.8-.9-.7Z" />
+              <path d="M15.6 5.4c2.2.2 3.7 2.4 4 5.4.2 2.6-.5 4.4-1.8 4.8-1.1.3-2.1-.4-2.6-1.7-.4-1-.5-2.3-.6-3.7-.1-1.7-.1-3.3.1-4.1.1-.5.4-.8.9-.7Z" />
+              <path d="M12 3.6c-3 0-5.5 2.2-5.5 5.6 0 1.5.2 3 .7 4.3.8 2.2 2.6 3.9 4.8 3.9s4-1.7 4.8-3.9c.5-1.3.7-2.8.7-4.3 0-3.4-2.5-5.6-5.5-5.6Z" />
+            </g>
+            <g class="mark-cut">
+              <ellipse cx="9.9" cy="9.3" rx="0.72" ry="0.82" />
+              <ellipse cx="14.1" cy="9.3" rx="0.72" ry="0.82" />
+              <ellipse cx="12" cy="13.9" rx="3" ry="2.1" />
+            </g>
+            <path d="M12 12.5c.85 0 1.45.5 1.45 1.12 0 .62-.65 1.2-1.45 1.2s-1.45-.58-1.45-1.2c0-.62.6-1.12 1.45-1.12Z" fill="currentColor" />
+            <path d="M12 14.8v.7M12 15.5c-.35.45-.85.6-1.35.45M12 15.5c.35.45.85.6 1.35.45" stroke="currentColor" stroke-width="0.42" stroke-linecap="round" fill="none" />
           </svg>
         </span>
         <span class="brand-name">{{ t.appName }}</span>
       </div>
-      <NuxtLink
-        v-for="item in nav"
-        :key="item.to"
-        :to="item.to"
-        class="nav"
-        :class="{ active: isActive(item.to) }"
-        :aria-current="isActive(item.to) ? 'page' : undefined"
-      >
-        <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
-          <path :d="icon(item.to)" />
-        </svg>
-        <span class="nav-label">{{ item.label }}</span>
-        <span v-if="item.badge" class="badge">{{ formatNumber(lang, item.badge) }}</span>
-      </NuxtLink>
+      <template v-for="group in nav" :key="group.label">
+        <div class="nav-group">{{ group.label }}</div>
+        <NuxtLink
+          v-for="item in group.items"
+          :key="item.to"
+          :to="item.to"
+          class="nav"
+          :class="{ active: isActive(item.to) }"
+          :aria-current="isActive(item.to) ? 'page' : undefined"
+        >
+          <svg class="nav-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+            <path :d="icon(item.to)" />
+          </svg>
+          <span class="nav-label">{{ item.label }}</span>
+          <span v-if="item.badge" class="badge">{{ formatNumber(lang, item.badge) }}</span>
+        </NuxtLink>
+      </template>
     </nav>
     <main class="content">
       <McpApproval v-if="pendingCalls[0]" :call="pendingCalls[0]" :busy="answeringCall" @answer="answerCall" />

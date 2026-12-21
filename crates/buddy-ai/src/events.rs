@@ -65,8 +65,10 @@ pub enum FailureCode {
     RateLimited,
     Unavailable,
     /// The model this turn asked for is gone from the gateway (a 404 on a chat): its route's
-    /// service is switched off, or the model was withdrawn. The interface refreshes the list
-    /// and reads it as no longer offered (SC-66). Never used for a bug on this side.
+    /// service is switched off, the model was withdrawn, or the configured address does not
+    /// carry that path. The interface refreshes the list and says the model is no longer
+    /// offered, pointing at the connection settings as the other cause (SC-66). Never used
+    /// for a bug on this side.
     ModelGone,
     Timeout,
     Interrupted,

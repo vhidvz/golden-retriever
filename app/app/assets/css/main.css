@@ -135,6 +135,12 @@ summary:focus-visible {
     fill: currentColor;
   }
 
+  /* The eyes and muzzle are cut out to the amber ground (a CSS fill, not a var() in an SVG
+     presentation attribute, so every WebView paints them the same). */
+  .brand-mark .mark-cut {
+    fill: var(--amber);
+  }
+
   .nav {
     display: flex;
     align-items: center;
@@ -169,6 +175,25 @@ summary:focus-visible {
   .nav:hover {
     background: rgb(255 255 255 / 0.09);
     color: #fff;
+  }
+
+  .nav-group {
+    margin-block: 14px 4px;
+    padding-inline: 11px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    letter-spacing: 0.1em;
+    text-transform: uppercase;
+    color: rgb(247 243 232 / 0.5);
+  }
+
+  .brand + .nav-group {
+    margin-block-start: 2px;
+  }
+
+  [dir="rtl"] .nav-group {
+    letter-spacing: 0;
+    text-transform: none;
   }
 
   .nav.active {
@@ -443,76 +468,140 @@ summary:focus-visible {
     margin-block: 8px;
   }
 
-  .needs {
+  /* Home is a portrait of him, not a dashboard: his name at poster scale, then his needs as
+     a quiet ledger of plain sentences (never raw percentages) with hairline bars. */
+  .home-hero {
+    padding: 6px 2px 26px;
+    margin-block-end: 18px;
+    border-block-end: 1px solid var(--line-2);
+  }
+
+  .home-name {
+    margin: 0;
+    font-size: clamp(2.5rem, 5.2vw, 3.5rem);
+    line-height: 1.02;
+    font-weight: 780;
+    letter-spacing: -0.04em;
+    color: var(--forest-deep);
+    overflow-wrap: anywhere;
+  }
+
+  [dir="rtl"] .home-name {
+    letter-spacing: 0;
+  }
+
+  .home-now {
+    margin: 10px 0 6px;
+    font-size: 1.14rem;
+    font-weight: 560;
+    color: var(--forest-2);
+  }
+
+  .home-age {
+    margin: 0;
+    font-size: 0.9rem;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .care-actions button.care {
+    padding: 10px 17px;
+    border-radius: 999px;
+    background: var(--amber-wash);
+    border-color: var(--amber-soft);
+    color: var(--forest-deep);
+    box-shadow: var(--shadow-xs);
+  }
+
+  .care-actions button.care:hover:not(:disabled) {
+    background: var(--amber-soft);
+    border-color: var(--amber);
+    color: var(--forest-deep);
+  }
+
+  .home-rename {
+    margin-block-start: 12px;
+  }
+
+  .needs-ledger {
     list-style: none;
     padding: 0;
-    margin: 4px 0 0;
+    margin: 6px 0 0;
+  }
+
+  .needs-ledger li {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(235px, 1fr));
-    gap: 9px 12px;
-  }
-
-  .needs li {
-    display: flex;
-    justify-content: space-between;
+    grid-template-columns: minmax(6.5rem, 9.5rem) minmax(0, 1fr) clamp(7rem, 22vw, 12rem);
     align-items: center;
-    gap: 10px;
-    padding: 8px 11px;
-    border-radius: var(--radius-sm);
-    background: var(--paper);
-    border: 1px solid rgb(229 222 208 / 0.75);
+    gap: 4px 18px;
+    padding: 11px 2px;
+    border-block-end: 1px dashed var(--line);
   }
 
-  .needs li > span:first-child {
-    font-size: 0.88rem;
-    color: #435047;
-    font-weight: 500;
+  .needs-ledger li:last-child {
+    border-block-end: 0;
   }
 
-  .needs meter {
+  .need-name {
+    font-size: 0.82rem;
+    color: var(--muted);
+  }
+
+  .need-say {
+    font-size: 1rem;
+    font-weight: 580;
+    color: var(--ink);
+  }
+
+  .need-mid .need-say {
+    color: #7d5512;
+  }
+
+  .need-high .need-say {
+    color: var(--warn);
+  }
+
+  .need-meter {
+    display: block;
+  }
+
+  .needs-ledger meter {
     -webkit-appearance: none;
     appearance: none;
-    inline-size: 98px;
-    block-size: 8px;
+    inline-size: 100%;
+    block-size: 6px;
     border: 0;
     border-radius: 999px;
     background: #e7e1d5;
     overflow: hidden;
   }
 
-  .needs meter::-webkit-meter-bar {
+  .needs-ledger meter::-webkit-meter-bar {
     background: #e7e1d5;
     border: 0;
     border-radius: 999px;
   }
 
-  .needs meter::-webkit-meter-optimum-value {
+  .needs-ledger meter::-webkit-meter-optimum-value {
     background: var(--forest-3);
     border-radius: 999px;
   }
 
-  .needs meter::-webkit-meter-suboptimum-value {
+  .needs-ledger meter::-webkit-meter-suboptimum-value {
     background: var(--amber);
     border-radius: 999px;
   }
 
-  .needs meter::-webkit-meter-even-less-good-value {
+  .needs-ledger meter::-webkit-meter-even-less-good-value {
     background: var(--warn);
     border-radius: 999px;
   }
 
-  .needs .meter {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-  }
-
-  .needs .value {
-    min-inline-size: 3.6ch;
-    text-align: end;
-    font-variant-numeric: tabular-nums;
-    font-size: 0.82rem;
-    color: var(--muted);
+  @media (max-width: 660px) {
+    .needs-ledger li {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-block: 10px;
+    }
   }
 
   /* Shared list pattern for Models, Train, Journal, Skills, Senses, Notices and Connected apps.

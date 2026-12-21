@@ -205,6 +205,8 @@ function cancelHelper(turn: Turn): void {
   turn.task = null;
   turn.helperCancelled = true;
   if (turn.heard) turn.heard = { ...turn.heard, message: "task" };
+  // Withdraw the shell's stored approval too; hiding the card alone would leave it live.
+  void api.skillApprovalRevoke?.().catch(() => {});
 }
 
 function send(): void {

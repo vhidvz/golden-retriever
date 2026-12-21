@@ -32,9 +32,9 @@ const JOURNAL_KEPT: i64 = 5_000;
 const BACKUPS_KEPT: usize = 7;
 
 /// State documents the export never carries: a permission may hold a command the person typed,
-/// and a notice may hold the object of a spoken request. Both are personal, and neither belongs
-/// in a file meant to be handed to someone.
-const EXPORT_EXCLUDED: [&str; 2] = ["permissions", "notices"];
+/// a notice may hold the object of a spoken request, and the last undo names a file path and a
+/// note's words. They are personal, and none belongs in a file meant to be handed to someone.
+const EXPORT_EXCLUDED: [&str; 3] = ["permissions", "notices", "skills_undo"];
 
 pub struct Store {
     conn: Connection,
@@ -496,19 +496,23 @@ mod tests {
         assert_eq!(civil_date(1_794_441_600), (2026, 11, 12));
     }
 
-    // The export walks every state key; permissions may hold a command the person typed, and
-    // notices may hold the object of a spoken request. Neither leaves the machine in the file.
+    // The export walks every state key; permissions may hold a command the person typed,
+    // notices may hold the object of a spoken request, and the last undo may name a note's
+    // words and a file path. None leaves the machine in the file.
     #[test]
-    fn the_export_never_carries_permissions_or_notices() {
+    fn the_export_never_carries_permissions_notices_or_the_last_undo() {
         let path = temp_db("export-exclusions");
         let store = Store::open(&path).unwrap();
         store.save("permissions", &json!({ "commands": ["echo secret"] }), 0).unwrap();
         store.save("notices", &json!({ "notices": [{ "key": "need-hunger" }] }), 0).unwrap();
+        store.save("skills_undo", &json!({ "DropNote": { "file": "notes.md", "line": "private thought" } }), 0).unwrap();
         store.save("identity", &Identity { name: "Buddy".into(), born_at: 1 }, 0).unwrap();
         let export = store.export(10).unwrap();
         assert!(export["state"].get("permissions").is_none(), "no permissions in the export");
         assert!(export["state"].get("notices").is_none(), "no notices in the export");
+        assert!(export["state"].get("skills_undo").is_none(), "no undo document in the export");
         assert_eq!(export["state"]["identity"]["name"], "Buddy", "the rest is still there");
         assert!(!export.to_string().contains("echo secret"), "the command text never leaves");
+        assert!(!export.to_string().contains("private thought"), "the last note text never leaves");
     }
 }
