@@ -471,9 +471,14 @@ summary:focus-visible {
   /* Home is a portrait of him, not a dashboard: his name at poster scale, then his needs as
      a quiet ledger of plain sentences (never raw percentages) with hairline bars. */
   .home-hero {
-    padding: 6px 2px 26px;
-    margin-block-end: 18px;
+    padding: 2px 2px 18px;
+    margin-block-end: 14px;
     border-block-end: 1px solid var(--line-2);
+  }
+
+  .home-needs.card,
+  .home-care.card {
+    padding-block: 16px;
   }
 
   .home-name {
@@ -491,7 +496,7 @@ summary:focus-visible {
   }
 
   .home-now {
-    margin: 10px 0 6px;
+    margin: 8px 0 4px;
     font-size: 1.14rem;
     font-weight: 560;
     color: var(--forest-2);
@@ -533,7 +538,7 @@ summary:focus-visible {
     grid-template-columns: minmax(6.5rem, 9.5rem) minmax(0, 1fr) clamp(7rem, 22vw, 12rem);
     align-items: center;
     gap: 4px 18px;
-    padding: 11px 2px;
+    padding: 8px 2px;
     border-block-end: 1px dashed var(--line);
   }
 
