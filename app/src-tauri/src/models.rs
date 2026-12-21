@@ -39,7 +39,29 @@ struct Cache {
     local_version: Option<String>,
     local_models: Vec<LocalModel>,
     gateway_state: Option<GatewayState>,
+    /// The base URL and contract that produced `remote_models`, so a failed read against a
+    /// changed gateway never offers the previous gateway's catalogue.
+    gateway_source: Option<String>,
     remote_models: Vec<RemoteModel>,
+}
+
+/// Identifies the configured model gateway's source (the address and the contract).
+fn gateway_key(gateway: &gateway_models::ModelGateway) -> String {
+    let config = gateway.config();
+    format!("{}|{}", config.base_url, config.contract)
+}
+
+/// Applies a failed catalogue read to the cache: keep the last known models only while they
+/// came from this gateway, and mark the gateway unreachable unless the answer was an auth
+/// refusal (a reachable gateway with a session problem). Never clears into an empty reachable
+/// catalogue.
+fn failed_catalogue(cache: &mut Cache, key: &str, kind: ErrorKind) {
+    if cache.gateway_source.as_deref() != Some(key) {
+        cache.remote_models.clear();
+        cache.gateway_source = None;
+    }
+    let auth = matches!(kind, ErrorKind::Unauthorized | ErrorKind::Forbidden);
+    cache.gateway_state = Some(if auth { GatewayState::Reachable } else { GatewayState::Unreachable });
 }
 
 pub struct Ai {
@@ -259,7 +281,7 @@ pub(crate) async fn refresh(state: &AppState) {
     let (version, models) = tokio::join!(ai.local.version(), ai.local.models());
     let connections = state.connections();
     let remote = match &connections.model_gateway {
-        Some(gateway) => Some(gateway.list_models().await),
+        Some(gateway) => Some((gateway_key(gateway), gateway.list_models().await)),
         None => None,
     };
     let mut cache = ai.cache();
@@ -279,20 +301,17 @@ pub(crate) async fn refresh(state: &AppState) {
     match remote {
         None => {
             cache.gateway_state = None;
+            cache.gateway_source = None;
             cache.remote_models.clear();
         }
-        Some(Ok(records)) => {
+        Some((key, Ok(records))) => {
             cache.gateway_state = Some(GatewayState::Reachable);
+            cache.gateway_source = Some(key);
             cache.remote_models = records.into_iter().filter_map(RemoteModel::from_record).collect();
         }
-        Some(Err(e)) => {
+        Some((key, Err(e))) => {
             warning!("model list failed: {:?} {}", e.kind, e.detail);
-            // A catalogue that could not be read is not an empty catalogue. Keep the last
-            // known list (a failed refresh must not erase models the person was using) and
-            // mark the gateway unreachable so the paid routes read why. An auth refusal is a
-            // reachable gateway with a session problem, which the route's own rules word.
-            let auth = matches!(e.kind, ErrorKind::Unauthorized | ErrorKind::Forbidden);
-            cache.gateway_state = Some(if auth { GatewayState::Reachable } else { GatewayState::Unreachable });
+            failed_catalogue(&mut cache, &key, e.kind);
         }
     }
 }
@@ -307,18 +326,26 @@ pub(crate) async fn refresh_remote_after_model_gone(state: &AppState) {
         // No remote catalogue is configured: there is nothing to read and nothing to keep.
         return;
     };
+    let key = gateway_key(&gateway);
     let read = tokio::time::timeout(MODEL_GONE_REFRESH_TIMEOUT, gateway.list_models()).await;
     let mut cache = state.ai.cache();
+    // The page re-reads the overview after the failure; a cache marked fresh keeps that
+    // re-read from triggering another list request, whether this read answered or not.
+    cache.refreshed = true;
     match read {
         Ok(Ok(records)) => {
             cache.gateway_state = Some(GatewayState::Reachable);
+            cache.gateway_source = Some(key);
             cache.remote_models = records.into_iter().filter_map(RemoteModel::from_record).collect();
-            // The page re-reads the overview after the failure; a cache marked fresh keeps
-            // that re-read from triggering another list request.
-            cache.refreshed = true;
         }
-        Ok(Err(e)) => warning!("model list refresh after a gone model failed: {:?} {}", e.kind, e.detail),
-        Err(_) => warning!("model list refresh after a gone model timed out; keeping the last list"),
+        Ok(Err(e)) => {
+            warning!("model list refresh after a gone model failed: {:?} {}", e.kind, e.detail);
+            failed_catalogue(&mut cache, &key, e.kind);
+        }
+        Err(_) => {
+            warning!("model list refresh after a gone model timed out; keeping the last list");
+            failed_catalogue(&mut cache, &key, ErrorKind::Timeout);
+        }
     }
 }
 

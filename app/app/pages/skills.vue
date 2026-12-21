@@ -32,7 +32,14 @@ const remember = ref(false);
 
 const helperFields = ref<Record<string, Record<string, string>>>({});
 const previews = ref<Record<string, HelperPreview>>({});
-const helperApproval = ref<{ name: string; values: Record<string, string>; argv: string[]; cwd: string; sandbox: boolean } | null>(null);
+const helperApproval = ref<{
+  name: string;
+  values: Record<string, string>;
+  arguments: Record<string, unknown>;
+  argv: string[];
+  cwd: string;
+  sandbox: boolean;
+} | null>(null);
 
 const privateSkills = computed(() => state.value?.private_skills ?? []);
 const skillForm = reactive({ id: null as number | null, title: "", description: "", body: "" });
@@ -126,8 +133,9 @@ async function apply(work: Promise<SkillsState>): Promise<void> {
 
 function setPolicy(skill: SkillView, event: Event): void {
   const policy = (event.target as HTMLSelectElement).value as SkillPolicy;
-  // A deny closes an open confirmation for the same skill at once; the shell refuses it too.
-  if (policy === "deny" && approval.value?.skill === skill.name) approval.value = null;
+  // A deny closes an open confirmation for the same skill at once and withdraws it in the
+  // shell; the shell refuses it too.
+  if (policy === "deny" && approval.value?.skill === skill.name) void cancelApproval();
   void apply(api.skillPolicy(skill.name, policy));
 }
 
@@ -156,21 +164,31 @@ function revokeStanding(key: string): void {
 
 function choose(): void {
   fields.value = {};
-  cancelApproval();
+  void cancelApproval();
   remember.value = false;
 }
 
-/** Withdraws the shell's waiting approval; hiding the card alone would leave it live. */
-function cancelApproval(): void {
-  const had = approval.value !== null;
-  approval.value = null;
-  if (had) void api.skillApprovalRevoke?.().catch(() => {});
+/** Withdraws the matching waiting approval; hiding the card alone would leave it live. */
+async function cancelApproval(): Promise<void> {
+  const current = approval.value;
+  if (!current) return;
+  try {
+    await api.skillApprovalRevoke(current.skill, current.arguments);
+    approval.value = null;
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  }
 }
 
-function cancelHelper(): void {
-  const had = helperApproval.value !== null;
-  helperApproval.value = null;
-  if (had) void api.skillApprovalRevoke?.().catch(() => {});
+async function cancelHelper(): Promise<void> {
+  const current = helperApproval.value;
+  if (!current) return;
+  try {
+    await api.skillApprovalRevoke("run_helper", current.arguments);
+    helperApproval.value = null;
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  }
 }
 
 async function run(): Promise<void> {
@@ -180,6 +198,9 @@ async function run(): Promise<void> {
   try {
     const outcome = await api.skillRun(chosen.value, fields.value);
     if (outcome.state === "needs_approval") {
+      // The shell has one pending slot: the new approval owns it, so an older helper card
+      // on this page no longer names it.
+      helperApproval.value = null;
       approval.value = outcome;
       remember.value = false;
     } else {
@@ -301,9 +322,13 @@ async function runHelper(helper: HelperView): Promise<void> {
     const outcome = await api.helperRun(helper.name, helperValues(helper), false);
     if (outcome.state === "needs_approval") {
       const details = (outcome.details ?? {}) as { argv?: string[]; cwd?: string; sandbox?: boolean };
+      // The new helper approval owns the shell's single pending slot.
+      approval.value = null;
+      remember.value = false;
       helperApproval.value = {
         name: helper.name,
         values: helperValues(helper),
+        arguments: outcome.arguments,
         argv: details.argv ?? [],
         cwd: details.cwd ?? "",
         sandbox: Boolean(details.sandbox),
@@ -444,7 +469,7 @@ async function confirmHelper(): Promise<void> {
         <p v-if="approval.can_remember" class="muted small">{{ t.skills.confirm.rememberWarning }}</p>
         <div class="actions">
           <button :disabled="busy" @click="confirmRun">{{ t.skills.confirm.run }}</button>
-          <button class="link" @click="cancelApproval">{{ t.skills.confirm.cancel }}</button>
+          <button class="link" :disabled="busy" @click="cancelApproval">{{ t.skills.confirm.cancel }}</button>
         </div>
       </div>
     </section>
@@ -532,15 +557,17 @@ async function confirmHelper(): Promise<void> {
         <p v-if="helperApproval.sandbox" class="small muted">{{ t.skills.helpers.sandbox }}</p>
         <div class="actions">
           <button :disabled="busy" @click="confirmHelper">{{ t.skills.helpers.run }}</button>
-          <button class="link" @click="cancelHelper">{{ t.skills.confirm.cancel }}</button>
+          <button class="link" :disabled="busy" @click="cancelHelper">{{ t.skills.confirm.cancel }}</button>
         </div>
       </div>
     </section>
 
-    <section v-if="state.last" class="card">
+    <section v-if="state.last || state.can_undo" class="card">
       <h2>{{ t.skills.last.title }}</h2>
-      <p :class="state.last.ok ? 'ok' : 'warn'">{{ resultText(state.last) }}</p>
-      <pre v-if="state.last.detail" class="detail" dir="auto">{{ state.last.detail }}</pre>
+      <template v-if="state.last">
+        <p :class="state.last.ok ? 'ok' : 'warn'">{{ resultText(state.last) }}</p>
+        <pre v-if="state.last.detail" class="detail" dir="auto">{{ state.last.detail }}</pre>
+      </template>
       <button v-if="state.can_undo" :disabled="busy" @click="undo">{{ t.skills.last.undo }}</button>
     </section>
   </template>

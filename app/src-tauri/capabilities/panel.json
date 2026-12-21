@@ -38,6 +38,7 @@
     "allow-habit-revoke",
     "allow-skill-run",
     "allow-skill-confirm",
+    "allow-skill-approval-revoke",
     "allow-skill-undo",
     "allow-helper-dry-run",
     "allow-helper-run",

@@ -919,6 +919,11 @@ mod tests {
         let remote = state.ai.cached_remote_models();
         assert!(remote.iter().any(|model| model.id == "vanished-model"), "a failed remote read keeps the previous list: {remote:?}");
         assert!(remote.iter().any(|model| model.id == "still-offered"), "the whole previous list survives: {remote:?}");
+        // A failed catalogue read marks the gateway unreachable, so the paid routes stop
+        // offering the stale list instead of reading as reachable.
+        let overview = serde_json::to_value(crate::models::overview(&state)).unwrap();
+        assert_eq!(overview["gateway"]["state"], "unreachable");
+        assert_eq!(overview["routes"]["metered"]["blocker"], "gateway_unreachable");
     }
 
     /// SC-66 timing: the chat's remote refresh is bounded, so a list read that never answers
@@ -953,6 +958,9 @@ mod tests {
         );
         let remote = state.ai.cached_remote_models();
         assert!(remote.iter().any(|model| model.id == "vanished-model"), "the previous list survives the timeout: {remote:?}");
+        let overview = serde_json::to_value(crate::models::overview(&state)).unwrap();
+        assert_eq!(overview["gateway"]["state"], "unreachable", "a timed-out list refresh marks the gateway unreachable");
+        assert_eq!(overview["routes"]["time_pass"]["blocker"], "gateway_unreachable");
     }
 
     #[tokio::test]

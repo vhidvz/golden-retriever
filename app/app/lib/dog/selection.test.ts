@@ -88,6 +88,17 @@ describe("nextClip", () => {
     expect(targetClip(stretch, "stand", 995).clip).toBe("stretch");
   });
 
+  it("never settles the clips that spread, repeat or turn", () => {
+    const late = (activity: string, variant = 0) => state({ activity, variant, started: 900, planned_secs: 20 });
+    expect(targetClip(late("stretch"), "stand", 1_000).clip).toBe("stretch");
+    expect(targetClip(late("shake"), "stand", 1_000).clip).toBe("shake");
+    expect(targetClip(late("roll"), "lie", 1_000).clip).toBe("roll");
+    expect(targetClip(late("greet", 1), "stand", 1_000).clip).toBe("greet_turn");
+    expect(targetClip(late("scratch"), "sit", 1_000).clip).toBe("scratch_l");
+    expect(targetClip(late("tail_chase"), "stand", 1_000).clip).toBe("tail_chase");
+    expect(targetClip(late("invite", 2), "stand", 1_000).clip).toBe("invite");
+  });
+
   it("plays a posture transition before taking a look", () => {
     const input = { state: state({ activity: "sit" }), now: 5, previous: "stand_idle",
       previousElapsed: 1, lookUntil: 12, lookGaze: "front" as const };

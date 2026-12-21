@@ -426,8 +426,60 @@ describe("Skills", () => {
     expect(cancel).toBeDefined();
     await cancel!.trigger("click");
     await flushPromises();
-    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledTimes(1);
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledWith("make_note", { text: "not yet" });
     expect(runner.text()).not.toContain("Shall he go ahead?");
+    wrapper.unmount();
+  });
+
+  it("withdraws a waiting helper approval when the person cancels it", async () => {
+    const approvalArguments = {
+      helper: "build",
+      values: { path: "/home/person/project" },
+      argv: ["/usr/bin/cargo", "build", "/home/person/project"],
+      cwd: "/home/person/project",
+      sandbox: false,
+      verify: null,
+      timeout_secs: 300,
+    };
+    apiMock.helperRun.mockResolvedValueOnce({
+      state: "needs_approval",
+      skill: "run_helper",
+      arguments: approvalArguments,
+      code: "would_run_helper",
+      command: null,
+      details: { helper: "build", argv: approvalArguments.argv, cwd: approvalArguments.cwd, sandbox: false, risk: "changes" },
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const section = card(wrapper, "Helpers");
+    const build = section.findAll(".known li").find((row) => row.text().includes("Build the project"))!;
+    await build.find("input").setValue("/home/person/project");
+    await section.findAll("button").filter((button) => button.text() === "Run").pop()!.trigger("click");
+    await flushPromises();
+    expect(section.text()).toContain("Run this helper?");
+
+    const cancel = section.findAll("button").find((button) => button.text() === "Cancel");
+    expect(cancel).toBeDefined();
+    await cancel!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledWith("run_helper", approvalArguments);
+    expect(section.text()).not.toContain("Run this helper?");
+    wrapper.unmount();
+  });
+
+  it("offers the kept undo after a restart even with no last result", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, last: null, can_undo: true });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const last = card(wrapper, "The last result");
+    const undo = last.find("button");
+    expect(undo.text()).toBe("Undo the last change");
+    await undo.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillUndo).toHaveBeenCalled();
     wrapper.unmount();
   });
 

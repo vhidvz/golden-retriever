@@ -515,7 +515,7 @@ describe("Talk", () => {
     await cancel!.trigger("click");
     await flushPromises();
     expect(apiMock.helperRun).not.toHaveBeenCalled();
-    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledTimes(1);
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledWith("run_helper", { helper: "echo", values: { word: "hello" } });
     expect(wrapper.find(".confirm").exists()).toBe(false);
     expect(wrapper.text()).toContain("Cancelled. Nothing ran.");
     wrapper.unmount();

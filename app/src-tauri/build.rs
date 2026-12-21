@@ -40,6 +40,7 @@ const COMMANDS: &[&str] = &[
     "habit_revoke",
     "skill_run",
     "skill_confirm",
+    "skill_approval_revoke",
     "skill_undo",
     "helper_dry_run",
     "helper_run",

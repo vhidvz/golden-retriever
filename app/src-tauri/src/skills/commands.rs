@@ -77,6 +77,17 @@ pub struct Skills {
     busy: Mutex<()>,
 }
 
+/// Whether a card's identity names the stored approval. A helper card knows its helper and
+/// values (the stored approval also carries the previewed argv, folder and limits, which the
+/// host checks again on confirm); every other card carries the exact arguments.
+fn pending_matches(p: &Pending, arguments: &Value) -> bool {
+    if p.skill == "run_helper" {
+        p.arguments.get("helper") == arguments.get("helper") && p.arguments.get("values") == arguments.get("values")
+    } else {
+        p.arguments == *arguments
+    }
+}
+
 fn failed(skill: &str, failure: SkillFailure) -> SkillResult {
     SkillResult { skill: skill.to_string(), ok: false, code: failure.code.to_string(), data: Value::Null, detail: failure.detail, can_undo: false }
 }
@@ -231,8 +242,10 @@ impl Skills {
         }
     }
 
-    /// Takes the last change back, once. A failure puts the way back again.
+    /// Takes the last change back, once. A failure puts the way back again. Serialized with
+    /// new runs so a concurrent change cannot save an undo the archive then clears.
     pub fn undo_last(&self) -> Result<SkillResult, SkillFailure> {
+        let _guard = self.busy.try_lock().map_err(|_| SkillFailure::new("busy", ""))?;
         let mut slot = self.undo.lock().unwrap_or_else(|p| p.into_inner());
         let Some(what) = slot.take() else { return Err(SkillFailure::new("nothing_to_undo", "")) };
         match undo(&what) {
@@ -249,9 +262,16 @@ impl Skills {
     }
 
     /// Takes back a pending approval the person has not answered yet, so its card's Cancel
-    /// really withdraws it instead of only hiding it from the page.
-    pub fn revoke_pending(&self) -> bool {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner()).take().is_some()
+    /// really withdraws it instead of only hiding it from the page. It only clears the
+    /// approval that matches the card the person cancelled: the page can hold an old card
+    /// while a newer approval owns the one pending slot.
+    pub fn revoke_pending(&self, skill: &str, arguments: &Value) -> bool {
+        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+        let matched = pending.as_ref().is_some_and(|p| p.skill == skill && pending_matches(p, arguments));
+        if matched {
+            pending.take();
+        }
+        matched
     }
 
     pub fn helper_dry_run(&self, name: &str, values: &BTreeMap<String, String>, permissions: &Permissions) -> Result<HelperPreview, SkillFailure> {
@@ -634,8 +654,8 @@ pub fn skill_confirm(
 }
 
 #[tauri::command]
-pub fn skill_approval_revoke(state: State<'_, Arc<AppState>>) -> bool {
-    state.skills.revoke_pending()
+pub fn skill_approval_revoke(state: State<'_, Arc<AppState>>, skill: String, arguments: Value) -> bool {
+    state.skills.revoke_pending(&skill, &arguments)
 }
 
 #[tauri::command]
@@ -900,16 +920,24 @@ mod tests {
     }
 
     #[test]
-    fn revoking_a_pending_approval_withdraws_it() {
+    fn revoking_a_pending_approval_withdraws_it_and_refuses_another_cards_identity() {
         let (_dir, state) = state();
         let opener = TestOpener::new();
         let args = json!({ "text": "should never be written" });
         assert!(matches!(run_in(&state, "make_note", &args, &opener).unwrap(), SkillOutcome::NeedsApproval { .. }));
-        assert!(state.skills.revoke_pending(), "the waiting approval was withdrawn");
+        // A different card (other arguments, or another skill) does not withdraw this approval.
+        assert!(!state.skills.revoke_pending("make_note", &json!({ "text": "something else" })));
+        assert!(!state.skills.revoke_pending("open_app", &args));
+        assert_eq!(
+            confirm_in(&state, "open_app", &json!({ "name": "x" }), false, &opener).unwrap_err().code,
+            "no_pending_approval",
+            "the other card was not withdrawn"
+        );
+        assert!(state.skills.revoke_pending("make_note", &args), "the matching waiting approval was withdrawn");
         let error = confirm_in(&state, "make_note", &args, false, &opener).unwrap_err();
         assert_eq!(error.code, "no_pending_approval", "a withdrawn approval cannot be confirmed");
         assert!(!state.paths.data_dir.join("notes.md").exists(), "nothing ran");
-        assert!(!state.skills.revoke_pending(), "nothing left to revoke");
+        assert!(!state.skills.revoke_pending("make_note", &args), "nothing left to revoke");
     }
 
     #[cfg(unix)]

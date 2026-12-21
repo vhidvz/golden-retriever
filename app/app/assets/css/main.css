@@ -184,7 +184,7 @@ summary:focus-visible {
     font-weight: 700;
     letter-spacing: 0.1em;
     text-transform: uppercase;
-    color: rgb(247 243 232 / 0.5);
+    color: rgb(247 243 232 / 0.66);
   }
 
   .brand + .nav-group {

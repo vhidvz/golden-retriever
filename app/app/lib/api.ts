@@ -742,8 +742,9 @@ export const api = {
   skillRun: (name: string, args: Record<string, string>) => invoke<SkillOutcome>("skill_run", { name, arguments: args }),
   skillConfirm: (name: string, args: Record<string, unknown>, remember: boolean) =>
     invoke<SkillOutcome>("skill_confirm", { name, arguments: args, remember }),
-  /** Withdraws a waiting approval the person cancelled, so it cannot run later. */
-  skillApprovalRevoke: () => invoke<boolean>("skill_approval_revoke"),
+  /** Withdraws the matching waiting approval the person cancelled, so it cannot run later. */
+  skillApprovalRevoke: (skill: string, args: Record<string, unknown>) =>
+    invoke<boolean>("skill_approval_revoke", { skill, arguments: args }),
   skillUndo: () => invoke<SkillResult>("skill_undo"),
   helperDryRun: (name: string, args: Record<string, string>) => invoke<HelperPreview>("helper_dry_run", { name, arguments: args }),
   helperRun: (name: string, args: Record<string, string>, confirmed: boolean) =>

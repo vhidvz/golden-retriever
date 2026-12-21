@@ -200,13 +200,19 @@ async function approveHelper(turn: Turn): Promise<void> {
   }
 }
 
-function cancelHelper(turn: Turn): void {
+async function cancelHelper(turn: Turn): Promise<void> {
   if (!turn.task || turn.task.state !== "helper_waiting") return;
+  const task = turn.task;
+  try {
+    // Withdraw the matching stored approval too; hiding the card alone would leave it live.
+    await api.skillApprovalRevoke("run_helper", { helper: task.helper, values: task.arguments });
+  } catch (e) {
+    failure.value = errorCode(e);
+    return;
+  }
   turn.task = null;
   turn.helperCancelled = true;
   if (turn.heard) turn.heard = { ...turn.heard, message: "task" };
-  // Withdraw the shell's stored approval too; hiding the card alone would leave it live.
-  void api.skillApprovalRevoke?.().catch(() => {});
 }
 
 function send(): void {
