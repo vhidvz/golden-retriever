@@ -9,13 +9,10 @@
 //! and expire when not reinforced for a month.
 
 use crate::AppState;
-use crate::chat::{self, ChatTurn};
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::models;
-use buddy_ai::{FailureCode, ModelEvent, Route};
 use buddy_core::reflection::{Note, NoteProposal, Reflection};
-use gateway_models::ChatMessage;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -258,53 +255,6 @@ pub fn parse_notes(text: &str) -> Vec<NoteProposal> {
     out
 }
 
-fn failure_code(code: FailureCode) -> &'static str {
-    match code {
-        FailureCode::LocalRuntimeNotRunning => "local_runtime_not_running",
-        FailureCode::LocalModelMissing => "local_model_missing",
-        FailureCode::GatewayNotConfigured => "gateway_not_configured",
-        FailureCode::GatewayUnreachable => "gateway_unreachable",
-        FailureCode::NotSignedIn => "not_signed_in",
-        FailureCode::Unauthorized => "unauthorized",
-        FailureCode::SignInUnreachable => "sign_in_unreachable",
-        FailureCode::IdentityNotConfigured => "identity_not_configured",
-        FailureCode::IdentityInvalid => "identity_invalid",
-        FailureCode::TimePassRequired => "time_pass_required",
-        FailureCode::AllowanceExhausted => "allowance_exhausted",
-        FailureCode::CreditsRequired => "credits_required",
-        FailureCode::Refused => "refused",
-        FailureCode::RateLimited => "rate_limited",
-        FailureCode::Unavailable => "unavailable",
-        FailureCode::ModelGone => "model_gone",
-        FailureCode::Timeout => "timeout",
-        FailureCode::Interrupted => "interrupted",
-        FailureCode::Cancelled => "cancelled",
-        FailureCode::Internal => "internal",
-    }
-}
-
-/// One silent local model call, no tools, fixed to the local route. The model never gets a
-/// gateway, an account or the network here.
-async fn ask_local(state: &AppState, model: &str, prompt: String) -> Result<String, &'static str> {
-    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }];
-    let request_id = uuid::Uuid::new_v4().to_string();
-    let turn = ChatTurn { request_id: request_id.clone(), route: Route::Local, model: model.to_owned(), messages, tools: false };
-    let cancel = state.ai.begin_request(&request_id);
-    let answer = Mutex::new(String::new());
-    let failed = Mutex::new(None::<FailureCode>);
-    let send = |event: ModelEvent| match event {
-        ModelEvent::Delta { text } => answer.lock().unwrap_or_else(|p| p.into_inner()).push_str(&text),
-        ModelEvent::Failed { code, .. } => *failed.lock().unwrap_or_else(|p| p.into_inner()) = Some(code),
-        _ => {}
-    };
-    chat::run_turn(state, turn, &send, cancel).await;
-    state.ai.end_request(&request_id);
-    if let Some(code) = failed.lock().unwrap_or_else(|p| p.into_inner()).take() {
-        return Err(failure_code(code));
-    }
-    Ok(answer.into_inner().unwrap_or_else(|p| p.into_inner()))
-}
-
 /// Runs one reflection now and returns the updated document. The caller holds the running
 /// flag. Only the local route is called; a failure leaves the notes and last-run time as
 /// they were.
@@ -323,7 +273,7 @@ async fn run_reflection(state: &AppState) -> Result<Reflection, CmdError> {
     let language = state.life.language().unwrap_or_else(|| "en".into());
     let existing: Vec<String> = doc.visible(now).into_iter().map(|note| note.text).collect();
     let prompt = reflection_prompt(&facts, &existing, &language);
-    let text = ask_local(state, &model, prompt).await.map_err(CmdError::new)?;
+    let text = models::ask_local(state, &model, prompt).await.map_err(CmdError::new)?;
     let proposals = parse_notes(&text);
     let saved = state
         .life

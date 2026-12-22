@@ -7,6 +7,7 @@
     "allow-life-status",
     "allow-dog-assets-base",
     "allow-overlay-pet",
+    "allow-overlay-listen",
     "allow-overlay-drag",
     "allow-overlay-drop",
     "allow-overlay-context-menu",

@@ -9,7 +9,7 @@ use crate::senses::voice::{TARGET_RATE, VoiceActivity, VoiceEvent, resample_line
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, Sample, SampleFormat};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, channel};
 use std::time::Duration;
 
@@ -30,6 +30,7 @@ where
 /// supported sample format is available.
 pub fn run_microphone(
     stop: Arc<AtomicBool>,
+    reset: Arc<AtomicU64>,
     on_level: Arc<dyn Fn(f64) + Send + Sync>,
     on_utterance: Arc<dyn Fn(Vec<u8>) + Send + Sync>,
 ) -> Result<(), String> {
@@ -80,9 +81,24 @@ pub fn run_microphone(
     stream.play().map_err(|e| format!("microphone could not start: {e}"))?;
     let mut vad = VoiceActivity::new(TARGET_RATE);
     let mut last_level = 0.0;
+    let mut generation = reset.load(Ordering::Relaxed);
     while !stop.load(Ordering::Relaxed) {
         match rx.recv_timeout(Duration::from_millis(100)) {
             Ok(chunk) => {
+                // A pet-to-talk gesture (D-064) resets the detector: speech that began before
+                // the gesture is dropped, and queued audio from before it is discarded. Only
+                // speech after the reset can become an utterance.
+                let current = reset.load(Ordering::Relaxed);
+                if current != generation {
+                    generation = current;
+                    vad = VoiceActivity::new(TARGET_RATE);
+                    while rx.try_recv().is_ok() {}
+                    if last_level > 0.0 {
+                        last_level = 0.0;
+                        on_level(0.0);
+                    }
+                    continue;
+                }
                 let mono = to_mono(&chunk, channels);
                 let resampled = resample_linear(&mono, rate, TARGET_RATE);
                 for event in vad.feed(&resampled) {

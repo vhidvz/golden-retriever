@@ -86,6 +86,7 @@
     "allow-desktop-cancel",
     "allow-desktop-stop",
     "allow-desktop-voice",
+    "allow-pet-talk-toggle",
     "dialog:allow-open",
     "allow-account-overview",
     "allow-account-refresh",

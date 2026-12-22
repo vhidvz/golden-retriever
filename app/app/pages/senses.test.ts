@@ -23,6 +23,7 @@ const apiMock = vi.hoisted(() => ({
   desktopCancel: vi.fn(),
   desktopStop: vi.fn(),
   desktopVoice: vi.fn(),
+  petTalkToggle: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -66,6 +67,8 @@ const BASE: SensesView = {
   privacy: false,
   desktop_control: false,
   desktop_listen: false,
+  pet_talk: false,
+  pet_talk_reply: null,
   camera_vision: false,
   vision_route: "local",
   vision_model: "gemma4:e4b",
@@ -147,6 +150,7 @@ beforeEach(() => {
   };
   apiMock.desktopStop.mockResolvedValue(STOPPED);
   apiMock.desktopVoice.mockResolvedValue({ ...BASE, desktop_listen: true, state: "listening" });
+  apiMock.petTalkToggle.mockResolvedValue({ ...BASE, pet_talk: true, senses: { ...BASE.senses, microphone: true } });
 });
 
 describe("Senses", () => {
@@ -337,5 +341,68 @@ describe("Senses", () => {
     await flushPromises();
     expect(wrapper.text()).toContain("Camera presence: Someone is here (movement seen).");
     wrapper.unmount();
+  });
+
+  it("opens and cancels pet-to-talk from the Senses page", async () => {
+    const MIC: SensesView = { ...BASE, senses: { ...BASE.senses, microphone: true } };
+    apiMock.sensesState.mockResolvedValue(MIC);
+    apiMock.petTalkToggle.mockResolvedValueOnce({ ...MIC, pet_talk: true });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+
+    const section = card(wrapper, "Talk to him");
+    const button = section.find(".pet-talk-toggle");
+    expect(button.text()).toBe("Talk to him");
+    await button.trigger("click");
+    await flushPromises();
+    expect(apiMock.petTalkToggle).toHaveBeenCalledTimes(1);
+    const listening = card(wrapper, "Talk to him");
+    expect(listening.text()).toContain("Listening… say something.");
+    expect(listening.find(".pet-talk-toggle").text()).toBe("Stop listening");
+
+    apiMock.petTalkToggle.mockResolvedValueOnce(MIC);
+    await listening.find(".pet-talk-toggle").trigger("click");
+    await flushPromises();
+    expect(card(wrapper, "Talk to him").text()).not.toContain("Listening…");
+    wrapper.unmount();
+  });
+
+  it("says in one plain line why pet-to-talk could not open", async () => {
+    const MIC: SensesView = { ...BASE, senses: { ...BASE.senses, microphone: true } };
+    apiMock.sensesState.mockResolvedValue(MIC);
+    apiMock.petTalkToggle.mockRejectedValueOnce({ code: "pet_talk_quiet" });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+
+    await card(wrapper, "Talk to him").find(".pet-talk-toggle").trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toContain("Quiet mode is on. Turn it off in the panel to talk to him.");
+    wrapper.unmount();
+  });
+
+  it("shows the last pet-to-talk answer as the panel's answer", async () => {
+    apiMock.sensesState.mockResolvedValue({ ...BASE, pet_talk_reply: "Nothing urgent today." });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const section = card(wrapper, "Talk to him");
+    expect(section.text()).toContain("An answer");
+    expect(section.find(".pet-talk-reply").text()).toBe("Nothing urgent today.");
+    wrapper.unmount();
+  });
+
+  it("disables the pet-to-talk button without the microphone sense and cancels with Esc", async () => {
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    expect(card(wrapper, "Talk to him").find(".pet-talk-toggle").attributes("disabled")).toBeDefined();
+    wrapper.unmount();
+
+    apiMock.sensesState.mockResolvedValue({ ...BASE, pet_talk: true, senses: { ...BASE.senses, microphone: true } });
+    apiMock.petTalkToggle.mockResolvedValueOnce({ ...BASE, pet_talk: false });
+    const open = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushPromises();
+    expect(apiMock.petTalkToggle).toHaveBeenCalledTimes(1);
+    open.unmount();
   });
 });

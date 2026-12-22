@@ -67,7 +67,7 @@ fn task_request(heard: &Heard) -> Option<(&'static str, Value)> {
 
 /// Carries out one computer request under the person's policy: a deny is final, an allow runs
 /// it, and ask leaves a proposal card that waits for the person's yes.
-fn run_skill_task(state: &AppState, skill: &str, arguments: &Value, opener: &dyn Opener) -> TaskOutcome {
+pub(crate) fn run_skill_task(state: &AppState, skill: &str, arguments: &Value, opener: &dyn Opener) -> TaskOutcome {
     let permissions = state.life.permissions();
     match permissions.policy(skill) {
         Policy::Deny => TaskOutcome::Denied,
@@ -96,7 +96,7 @@ fn run_skill_task(state: &AppState, skill: &str, arguments: &Value, opener: &dyn
 
 /// Runs a spoken request his own vocabulary understood, or turns it into a proposal card when
 /// the policy asks first.
-fn run_task(state: &AppState, heard: &Heard, opener: &dyn Opener) -> Option<TaskOutcome> {
+pub(crate) fn run_task(state: &AppState, heard: &Heard, opener: &dyn Opener) -> Option<TaskOutcome> {
     let (skill, arguments) = task_request(heard)?;
     Some(run_skill_task(state, skill, &arguments, opener))
 }
@@ -134,7 +134,7 @@ fn run_helper_task(state: &AppState, helper: &str, values: &BTreeMap<String, Str
     }
 }
 
-fn task_message(outcome: &TaskOutcome) -> &'static str {
+pub(crate) fn task_message(outcome: &TaskOutcome) -> &'static str {
     match outcome {
         TaskOutcome::Ran { result } if result.ok => "task_done",
         TaskOutcome::Ran { .. } => "task_failed",

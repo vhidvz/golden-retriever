@@ -84,6 +84,14 @@ let pointer: Pointer | null = null;
 /** A click that reaches the webview twice through the shaped window still pets him once. */
 let lastPetAt = 0;
 let lastMenuAt = 0;
+/** The last settled click, for a deliberate double pet (D-064) and duplicate delivery. */
+let lastClickAt = -Infinity;
+let lastClickX = 0;
+let lastClickY = 0;
+/** After a pet that cancelled an open window, the second click of a double pet must not reopen it. */
+let swallowNextDouble = false;
+/** While now is before this, the pet-to-talk listening cue is drawn. */
+let listenUntil = -Infinity;
 
 /** The strip fraction under a client x, the inverse of `targetX`'s margin. */
 function dragFraction(clientX: number): number {
@@ -146,10 +154,27 @@ function onPointerUp(event: PointerEvent): void {
     void invoke("overlay_drop").catch(() => {});
   } else if (performance.now() - p.started < 600) {
     const now = performance.now();
+    // A duplicate delivery of the same click arrives at once; a deliberate second click a
+    // moment later on the same spot opens the pet-to-talk listening window (D-064). After a
+    // pet that cancelled an open window, the second click of a double pet stays swallowed so
+    // the gesture closes the window instead of reopening it.
+    if (now - lastClickAt < 120) return;
+    const swallow = swallowNextDouble;
+    swallowNextDouble = false;
+    const isDouble = now - lastClickAt <= 600 && Math.hypot(event.clientX - lastClickX, event.clientY - lastClickY) <= 28;
+    lastClickAt = now;
+    lastClickX = event.clientX;
+    lastClickY = event.clientY;
+    if (isDouble) {
+      if (!swallow) void invoke("overlay_listen").catch(() => {});
+      return;
+    }
+    const wasListening = now < listenUntil;
     if (now - lastPetAt >= 250) {
       lastPetAt = now;
       void invoke("overlay_pet").catch(() => {});
     }
+    if (wasListening) swallowNextDouble = true;
   }
 }
 
@@ -273,6 +298,31 @@ function drawShadow(context: CanvasRenderingContext2D, s: StateMsg, x: number, h
     context.fill();
   }
   context.restore();
+}
+
+/**
+ * A soft amber listening arc above his head while a pet-to-talk window is open (D-064).
+ * It is part of him, not chrome: no text, no button, no focus.
+ */
+function drawListening(s: StateMsg, now: number): void {
+  if (!ctx || now >= listenUntil) return;
+  const height = window.innerHeight;
+  const bodyHeight = Math.max(24, s.size_px * s.scale);
+  const ground = groundY(height);
+  const headX = shownX + bodyHeight * 0.16;
+  const headY = ground - bodyHeight * 1.0;
+  const pulse = 0.55 + 0.35 * Math.sin(now / 180);
+  ctx.save();
+  ctx.strokeStyle = "#d99a2b";
+  ctx.lineWidth = Math.max(1.5, bodyHeight * 0.012);
+  ctx.globalAlpha = pulse;
+  for (let i = 0; i < 3; i += 1) {
+    const radius = bodyHeight * (0.14 + 0.09 * i);
+    ctx.beginPath();
+    ctx.arc(headX, headY, radius, -Math.PI * 0.78, -Math.PI * 0.22);
+    ctx.stroke();
+  }
+  ctx.restore();
 }
 
 /** Draw one decoded frame, mirrored around its own centre when the dog faces left. */
@@ -420,6 +470,7 @@ function draw(now: number): void {
   clear();
   drawShadow(ctx, s, shownX, height);
   drawShot(s, shot, now);
+  drawListening(s, now);
 }
 
 /** Read and validate a manifest; any failure (network, HTTP, schema) rejects. */
@@ -489,6 +540,7 @@ async function initialize(): Promise<void> {
         // Nothing queued while the loop is stopped may fire on wake: a look from before the
         // hide is stale, and the engine would replay it as if it had just happened.
         events = [];
+        listenUntil = -Infinity;
         stopLoop();
         clear();
       } else {
@@ -507,6 +559,14 @@ async function initialize(): Promise<void> {
   try {
     stopEvent = await listen<BuddyEvent>("buddy-event", (event) => {
       const payload = event.payload;
+      // Pet to talk (D-064): the shell opens or clears the listening cue for a few seconds.
+      if (payload.name === "listen") {
+        const secs = payload.args?.secs;
+        const value = typeof secs === "number" && Number.isFinite(secs) ? secs : 0;
+        listenUntil = value > 0 ? performance.now() + value * 1000 : -Infinity;
+        if (value > 0) swallowNextDouble = false;
+        return;
+      }
       // A look that arrives while he is hidden or ducked would only replay on wake; it is
       // stale by then, so it is dropped rather than queued.
       if (payload.name === "look" && state !== null && (state.hidden || state.ducked)) return;

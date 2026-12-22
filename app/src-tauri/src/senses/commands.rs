@@ -135,6 +135,8 @@ fn build_view(state: &AppState) -> SensesView {
         privacy: settings.privacy_mode,
         desktop_control: settings.desktop_control,
         desktop_listen: settings.desktop_listen,
+        pet_talk: state.senses.pet_talk_open(),
+        pet_talk_reply: state.senses.pet_talk_reply(),
         camera_vision: settings.camera_vision,
         vision_route: settings.vision_route.clone(),
         vision_model: settings.vision_model.clone(),
@@ -394,6 +396,14 @@ pub fn desktop_stop(state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdEr
     Ok(build_view(&state))
 }
 
+/// Opens or cancels the pet-to-talk window from the Senses page (D-064). A refusal is the
+/// error code the page words in one line.
+#[tauri::command]
+pub fn pet_talk_toggle(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdError> {
+    crate::pet_talk::open_or_cancel(&state, &app).map_err(CmdError::new)?;
+    Ok(build_view(&state))
+}
+
 #[tauri::command]
 pub fn desktop_voice(state: State<'_, Arc<AppState>>, on: bool) -> Result<SensesView, CmdError> {
     let settings = state.life.settings();
@@ -494,7 +504,8 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
 }
 
 /// Keeps capture and the agent consistent with the settings as privacy and senses change.
-pub async fn supervisor(state: Arc<AppState>) {
+pub async fn supervisor(state: Arc<AppState>, handle: AppHandle) {
+    let mut pet_talk_was_open = false;
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
         let settings = state.life.settings();
@@ -502,6 +513,13 @@ pub async fn supervisor(state: Arc<AppState>) {
             state.workflows.stop();
         }
         state.senses.sync();
+        // A window closed by privacy, quiet, the microphone switch or a timeout clears the
+        // overlay's listening cue too (D-064).
+        let pet_talk_open = state.senses.pet_talk_open();
+        if pet_talk_was_open && !pet_talk_open {
+            crate::life::pet_talk_listening(&handle, 0.0);
+        }
+        pet_talk_was_open = pet_talk_open;
     }
 }
 
@@ -540,8 +558,22 @@ pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
     }
 }
 
-fn handle_transcript(state: &Arc<AppState>, text: &str) {
+fn handle_transcript(state: &Arc<AppState>, text: &str, seq: u64, handle: &AppHandle) {
     state.senses.set_last_heard(Some(text.to_string()));
+    if let Some(generation) = state.senses.take_pet_talk(seq) {
+        // Pet to talk (D-064): this utterance is addressed to him without his name. The cue
+        // ends now; his own vocabulary answers first and a local interpreter handles the
+        // rest, off the loop.
+        crate::life::pet_talk_listening(handle, 0.0);
+        let state = Arc::clone(state);
+        let text = text.to_string();
+        let handle = handle.clone();
+        tauri::async_runtime::spawn(async move {
+            let opener = crate::ports::AppOpener::new(handle);
+            crate::pet_talk::handle_utterance(&state, &text, &opener, generation).await;
+        });
+        return;
+    }
     let settings = state.life.settings();
     if settings.desktop_listen && settings.desktop_control && !settings.privacy_mode {
         if let Err(error) = start_task(state, text.to_string(), None)
@@ -563,7 +595,7 @@ fn handle_transcript(state: &Arc<AppState>, text: &str) {
 }
 
 /// Transcribes captured utterances locally through the chosen audio model and routes them.
-pub async fn voice_loop(state: Arc<AppState>) {
+pub async fn voice_loop(state: Arc<AppState>, handle: AppHandle) {
     loop {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let settings = state.life.settings();
@@ -571,7 +603,7 @@ pub async fn voice_loop(state: Arc<AppState>) {
             state.senses.clear_utterances();
             continue;
         }
-        let Some(wav) = state.senses.take_utterance() else { continue };
+        let Some((seq, wav)) = state.senses.take_utterance() else { continue };
         let usage_id = state.usage.as_ref().and_then(|store| {
             store
                 .begin(NewRecord {
@@ -593,7 +625,7 @@ pub async fn voice_loop(state: Arc<AppState>) {
                 let text = text.trim().to_string();
                 if !text.is_empty() {
                     state.senses.clear_audio_error();
-                    handle_transcript(&state, &text);
+                    handle_transcript(&state, &text, seq, &handle);
                 }
             }
             Err(error) => {
@@ -605,6 +637,12 @@ pub async fn voice_loop(state: Arc<AppState>) {
                 let code = local_error_code(&error);
                 warning!("transcription failed: {code}");
                 state.senses.set_audio_error(code);
+                if state.senses.take_pet_talk(seq).is_some() {
+                    // The person asked to talk and the capture or model failed: the cue
+                    // ends and one plain line joins the Senses page's own error.
+                    crate::life::pet_talk_listening(&handle, 0.0);
+                    state.life.notice_error(code);
+                }
             }
         }
     }
@@ -985,6 +1023,24 @@ mod tests {
         assert_eq!(state.senses.runtime_view().state, AgentState::Stopped);
         state.senses.finish_task(task_id, AgentState::Stopped, None);
         assert!(!state.senses.is_busy());
+    }
+
+    #[test]
+    fn the_senses_view_reports_pet_talk_and_privacy_clears_it() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        save_settings(&state, |settings| settings.senses.microphone = true).unwrap();
+        state.senses.open_pet_talk(crate::senses::PET_TALK_WINDOW);
+        state.senses.set_pet_talk_reply(Some("An answer".into()));
+        let view = build_view(&state);
+        assert!(view.pet_talk);
+        assert_eq!(view.pet_talk_reply.as_deref(), Some("An answer"));
+
+        save_settings(&state, |settings| settings.privacy_mode = true).unwrap();
+        state.senses.sync();
+        let view = build_view(&state);
+        assert!(!view.pet_talk, "privacy closes the window");
+        assert_eq!(view.pet_talk_reply, None, "privacy clears the answer from memory");
     }
 
     #[test]

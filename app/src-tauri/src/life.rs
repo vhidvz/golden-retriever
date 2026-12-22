@@ -1043,6 +1043,20 @@ fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent
     events
 }
 
+/// Tells the overlay to show (or clear, for `secs <= 0`) the pet-to-talk listening cue and
+/// turns his gaze to the person for the same time (D-064). Never a sound, never focus.
+pub(crate) fn pet_talk_listening(app: &AppHandle, secs: f64) {
+    let events = if secs > 0.0 {
+        vec![
+            RendererEvent { name: "look", args: json!({ "at": "you", "secs": secs }) },
+            RendererEvent { name: "listen", args: json!({ "secs": secs }) },
+        ]
+    } else {
+        vec![RendererEvent { name: "listen", args: json!({ "secs": 0.0 }) }]
+    };
+    emit_all(app, events);
+}
+
 pub(crate) fn emit_all(app: &AppHandle, events: Vec<RendererEvent>) {
     for event in events {
         let _ = app.emit("buddy-event", event);

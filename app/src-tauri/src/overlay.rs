@@ -174,11 +174,25 @@ pub async fn interaction_loop(app: AppHandle) {
     }
 }
 
-/// A click on the desktop dog: the same pet action as the Home page and the tray.
+/// A click on the desktop dog: the same pet action as the Home page and the tray. A single
+/// pet while a pet-to-talk window is open cancels the window first (D-064).
 #[tauri::command]
 pub fn overlay_pet(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), CmdError> {
     info!("overlay pet");
+    if state.senses.pet_talk_open() {
+        state.senses.cancel_pet_talk();
+        crate::life::pet_talk_listening(&app, 0.0);
+    }
     state.life.apply(&app, Command::Pet);
+    Ok(())
+}
+
+/// A double pet on the desktop dog opens (or cancels) the one-utterance pet-to-talk window.
+/// A refusal is one plain line in the panel's notices (D-064).
+#[tauri::command]
+pub fn overlay_listen(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<(), CmdError> {
+    info!("overlay listen");
+    crate::pet_talk::request(&state, &app);
     Ok(())
 }
 

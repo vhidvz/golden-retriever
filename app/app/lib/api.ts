@@ -312,6 +312,10 @@ export interface SensesView {
   privacy: boolean;
   desktop_control: boolean;
   desktop_listen: boolean;
+  /** Whether a pet-to-talk one-utterance listening window is open now (D-064). */
+  pet_talk: boolean;
+  /** The local interpreter's last conversational answer for pet-to-talk, memory only. */
+  pet_talk_reply: string | null;
   camera_vision: boolean;
   vision_route: string;
   vision_model: string;
@@ -882,6 +886,7 @@ export const api = {
   desktopCancel: () => invoke<SensesView>("desktop_cancel"),
   desktopStop: () => invoke<SensesView>("desktop_stop"),
   desktopVoice: (on: boolean) => invoke<SensesView>("desktop_voice", { on }),
+  petTalkToggle: () => invoke<SensesView>("pet_talk_toggle"),
 
   noticesList: () => invoke<NoticesView>("notices_list"),
   noticesAction: (key: string, action: string) => invoke<NoticesView>("notices_action", { key, action }),

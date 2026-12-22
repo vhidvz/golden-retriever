@@ -970,6 +970,14 @@ export const en = {
       rounds: "Rounds: {n}",
       audioLevel: "Microphone level",
     },
+    petTalk: {
+      title: "Talk to him",
+      start: "Talk to him",
+      stop: "Stop listening",
+      hint: "Pet him twice on the desktop, or press this, then say one thing. His own cues answer first; a local model handles the rest.",
+      listening: "Listening… say something.",
+      replyLabel: "An answer",
+    },
     actions: {
       move: "Move pointer to {x}, {y}",
       click: "Click {button} at {x}, {y}",
@@ -1057,6 +1065,12 @@ export const en = {
     protocol: "The service answered in a way this version does not understand.",
     unknown_note: "That note is no longer there. Refresh and try again.",
     busy: "He is busy with another request.",
+    privacy_on: "Privacy mode is on. Turn it off first.",
+    pet_talk_quiet: "Quiet mode is on. Turn it off in the panel to talk to him.",
+    asleep: "He is asleep. Wake him first.",
+    microphone_sense_off: "The microphone sense is off. Turn it on in Senses first.",
+    microphone_unavailable: "The microphone is not available.",
+    transcription_failed: "The speech could not be transcribed.",
   } as Record<string, string>,
 };
 

@@ -211,6 +211,12 @@ function toggleListen(): void {
   void apply(api.desktopVoice(!view.value.desktop_listen));
 }
 
+/** Opens or cancels the one-utterance pet-to-talk window (D-064). */
+function togglePetTalk(): void {
+  if (!view.value) return;
+  void apply(api.petTalkToggle());
+}
+
 async function lookAt(kind: "screen" | "camera"): Promise<void> {
   looking.value = kind;
   lookError.value = null;
@@ -266,6 +272,11 @@ function clearObservations(): void {
 
 function onKey(event: KeyboardEvent): void {
   if (event.key !== "Escape" || !view.value) return;
+  // Esc cancels an open pet-to-talk window (D-064); the desktop agent keeps its double Esc.
+  if (view.value.pet_talk) {
+    void apply(api.petTalkToggle());
+    return;
+  }
   const now = Date.now();
   if (now - lastEscape < 700 && (working.value || listening.value)) {
     lastEscape = 0;
@@ -491,6 +502,26 @@ onUnmounted(() => {
             <li v-for="(kind, index) in view.last_actions" :key="index">{{ actionKindLabel(kind) }}</li>
           </ul>
         </div>
+      </div>
+    </section>
+
+    <section class="card pet-talk">
+      <h2>{{ t.senses.petTalk.title }}</h2>
+      <p class="muted small">{{ t.senses.petTalk.hint }}</p>
+      <div class="actions">
+        <button
+          type="button"
+          class="pet-talk-toggle"
+          :disabled="busy || view.privacy || !view.senses.microphone"
+          @click="togglePetTalk"
+        >
+          {{ view.pet_talk ? t.senses.petTalk.stop : t.senses.petTalk.start }}
+        </button>
+      </div>
+      <p v-if="view.pet_talk" class="pet-talk-listening" role="status">{{ t.senses.petTalk.listening }}</p>
+      <div v-if="view.pet_talk_reply" class="detail" dir="auto">
+        <p class="small muted">{{ t.senses.petTalk.replyLabel }}</p>
+        <p class="pet-talk-reply">{{ view.pet_talk_reply }}</p>
       </div>
     </section>
   </template>

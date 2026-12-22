@@ -35,6 +35,8 @@ pub const APPROVAL_TIMEOUT: Duration = Duration::from_secs(600);
 pub const APPROVED_TASK: Duration = Duration::from_secs(900);
 /// How many finished utterances may wait for the transcription loop.
 const MAX_PENDING_UTTERANCES: usize = 4;
+/// How long a pet-to-talk window waits for the one utterance (D-064).
+pub const PET_TALK_WINDOW: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -114,6 +116,10 @@ pub struct SensesView {
     pub privacy: bool,
     pub desktop_control: bool,
     pub desktop_listen: bool,
+    /// Whether a pet-to-talk one-utterance listening window is open now (D-064).
+    pub pet_talk: bool,
+    /// The local interpreter's last conversational answer for pet-to-talk, memory only.
+    pub pet_talk_reply: Option<String>,
     pub camera_vision: bool,
     pub vision_route: String,
     pub vision_model: String,
@@ -354,12 +360,31 @@ pub struct RuntimeView {
     pub audio_error: Option<String>,
 }
 
+/// One open pet-to-talk window: the deadline, and the last utterance sequence that existed
+/// when the gesture was made, so a transcript from before the gesture cannot consume it.
+#[derive(Clone, Copy)]
+struct PetTalkWindow {
+    after_seq: u64,
+    until: Instant,
+}
+
 pub struct SensesHost {
     pub life: Arc<Life>,
     platform: RwLock<Arc<dyn Platform>>,
     runtime: Mutex<Runtime>,
     audio: Mutex<AudioController>,
-    utterances: Mutex<VecDeque<Vec<u8>>>,
+    utterances: Mutex<VecDeque<(u64, Vec<u8>)>>,
+    /// Pet-to-talk: the open one-utterance window and the utterance sequence at the gesture
+    /// (D-064), and the interpreter's last answer (memory only).
+    pet_talk: Mutex<Option<PetTalkWindow>>,
+    utterance_seq: AtomicU64,
+    pet_talk_reply: Mutex<Option<String>>,
+    /// Bumped on every open and every cancel (privacy, quiet, the microphone switch, another
+    /// pet), so an interpreter call in flight can tell its window is gone (D-064).
+    pet_talk_gen: AtomicU64,
+    /// Bumped by a pet-to-talk open so the capture thread resets its VAD and drops speech
+    /// that began before the gesture.
+    audio_reset: Arc<AtomicU64>,
     caps: Mutex<HashMap<String, Vec<String>>>,
     caps_fetched: Mutex<Option<Instant>>,
     hardware: Mutex<Option<(Instant, SensesCapabilities)>>,
@@ -377,6 +402,11 @@ impl SensesHost {
             runtime: Mutex::new(Runtime::default()),
             audio: Mutex::new(AudioController::default()),
             utterances: Mutex::new(VecDeque::new()),
+            pet_talk: Mutex::new(None),
+            utterance_seq: AtomicU64::new(0),
+            pet_talk_reply: Mutex::new(None),
+            pet_talk_gen: AtomicU64::new(0),
+            audio_reset: Arc::new(AtomicU64::new(0)),
             caps: Mutex::new(HashMap::new()),
             caps_fetched: Mutex::new(None),
             hardware: Mutex::new(None),
@@ -689,19 +719,93 @@ impl SensesHost {
     }
 
     fn push_utterance(&self, wav: Vec<u8>) {
+        let seq = self.utterance_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let mut queue = self.utterances.lock().unwrap_or_else(|p| p.into_inner());
         while queue.len() >= MAX_PENDING_UTTERANCES {
             queue.pop_front();
         }
-        queue.push_back(wav);
+        queue.push_back((seq, wav));
     }
 
-    pub fn take_utterance(&self) -> Option<Vec<u8>> {
+    pub fn take_utterance(&self) -> Option<(u64, Vec<u8>)> {
         self.utterances.lock().unwrap_or_else(|p| p.into_inner()).pop_front()
     }
 
     pub fn clear_utterances(&self) {
         self.utterances.lock().unwrap_or_else(|p| p.into_inner()).clear();
+    }
+
+    /// Queues a finished utterance as the capture thread does, for tests of the queue and the
+    /// pet-to-talk window (D-064).
+    #[cfg(test)]
+    pub(crate) fn push_utterance_for_test(&self, wav: Vec<u8>) {
+        self.push_utterance(wav);
+    }
+
+    /// Opens a pet-to-talk listening window: the next utterance captured after this gesture,
+    /// within `window`, is addressed to him without his name (D-064). Queued speech and the
+    /// previous answer are dropped so only new speech is heard.
+    pub fn open_pet_talk(&self, window: Duration) {
+        self.clear_utterances();
+        *self.pet_talk_reply.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        let after_seq = self.utterance_seq.load(Ordering::SeqCst);
+        self.pet_talk_gen.fetch_add(1, Ordering::SeqCst);
+        self.audio_reset.fetch_add(1, Ordering::SeqCst);
+        *self.pet_talk.lock().unwrap_or_else(|p| p.into_inner()) = Some(PetTalkWindow { after_seq, until: Instant::now() + window });
+    }
+
+    pub fn cancel_pet_talk(&self) {
+        self.pet_talk_gen.fetch_add(1, Ordering::SeqCst);
+        *self.pet_talk.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// The current pet-to-talk generation; an in-flight interpreter compares it with the one
+    /// its window had when consumed.
+    pub fn pet_talk_generation(&self) -> u64 {
+        self.pet_talk_gen.load(Ordering::SeqCst)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn audio_reset_generation(&self) -> u64 {
+        self.audio_reset.load(Ordering::SeqCst)
+    }
+
+    /// Whether a pet-to-talk window is open now; an expired window is cleared.
+    pub fn pet_talk_open(&self) -> bool {
+        let mut guard = self.pet_talk.lock().unwrap_or_else(|p| p.into_inner());
+        match *guard {
+            Some(PetTalkWindow { until, .. }) if Instant::now() < until => true,
+            Some(_) => {
+                *guard = None;
+                false
+            }
+            None => false,
+        }
+    }
+
+    /// Consumes the open pet-to-talk window for an utterance with sequence `seq`. Only an
+    /// utterance captured after the gesture counts; a transcript still in flight from before
+    /// the gesture leaves the window open for the person's new speech.
+    pub fn take_pet_talk(&self, seq: u64) -> Option<u64> {
+        let mut guard = self.pet_talk.lock().unwrap_or_else(|p| p.into_inner());
+        let window = (*guard)?;
+        if Instant::now() >= window.until {
+            *guard = None;
+            return None;
+        }
+        if seq <= window.after_seq {
+            return None;
+        }
+        *guard = None;
+        Some(self.pet_talk_generation())
+    }
+
+    pub fn set_pet_talk_reply(&self, text: Option<String>) {
+        *self.pet_talk_reply.lock().unwrap_or_else(|p| p.into_inner()) = text;
+    }
+
+    pub fn pet_talk_reply(&self) -> Option<String> {
+        self.pet_talk_reply.lock().unwrap_or_else(|p| p.into_inner()).clone()
     }
 
     /// Cached model capabilities from `/api/show`, filled by the Senses state command.
@@ -749,6 +853,12 @@ impl SensesHost {
         if settings.privacy_mode {
             self.clear_utterances();
         }
+        if settings.privacy_mode || !settings.senses.microphone {
+            self.cancel_pet_talk();
+            self.set_pet_talk_reply(None);
+        } else if settings.quiet {
+            self.cancel_pet_talk();
+        }
         if settings.privacy_mode || !settings.desktop_listen {
             let mut r = self.runtime();
             if r.state == AgentState::Listening {
@@ -793,8 +903,9 @@ impl SensesHost {
         let host_error = Arc::clone(self);
         let on_level: Arc<dyn Fn(f64) + Send + Sync> = Arc::new(move |level| host_level.set_audio_level(level));
         let on_utterance: Arc<dyn Fn(Vec<u8>) + Send + Sync> = Arc::new(move |wav| host_utterance.push_utterance(wav));
+        let reset_child = Arc::clone(&self.audio_reset);
         let handle = std::thread::Builder::new().name("senses-audio".into()).spawn(move || {
-            if let Err(error) = audio::run_microphone(stop_child, on_level, on_utterance) {
+            if let Err(error) = audio::run_microphone(stop_child, reset_child, on_level, on_utterance) {
                 warning!("microphone capture stopped: {error}");
                 host_error.set_audio_error("microphone_unavailable");
             }

@@ -28,6 +28,7 @@ struct Words {
     privacy_on: &'static str,
     privacy_off: &'static str,
     stop: &'static str,
+    listen: &'static str,
     settings: &'static str,
     quit: &'static str,
 }
@@ -49,6 +50,7 @@ const EN: Words = Words {
     privacy_on: "Privacy mode on",
     privacy_off: "Privacy mode off",
     stop: "Stop desktop control",
+    listen: "Talk to him",
     settings: "Settings",
     quit: "Quit",
 };
@@ -70,6 +72,7 @@ const FA: Words = Words {
     privacy_on: "حالت حریم خصوصی روشن",
     privacy_off: "حالت حریم خصوصی خاموش",
     stop: "توقف کنترل دسکتاپ",
+    listen: "با او حرف بزن",
     settings: "تنظیمات",
     quit: "خروج",
 };
@@ -101,6 +104,8 @@ fn entries(language: Option<&str>, quiet: bool, privacy: bool, show_desktop_dog:
         ("play", w.play),
         if asleep { ("wake", w.wake) } else { ("sleep", w.sleep) },
     ]));
+    // Pet to talk (D-064): the same one-utterance listening window as a double pet.
+    list.push(Entry::Item("listen", w.listen));
     // With the desktop dog off (D-039), hiding or showing him would change nothing on
     // screen, so the item is left out rather than offered as a dead click.
     if show_desktop_dog {
@@ -213,6 +218,10 @@ pub fn create(app: &AppHandle) -> tauri::Result<()> {
                     state.senses.set_listening(false);
                     refresh(app);
                 }
+                "listen" => {
+                    crate::pet_talk::request(&state, app);
+                    refresh(app);
+                }
                 id => {
                     if let Ok(command) = crate::life::command_for(id) {
                         state.life.apply(app, command);
@@ -261,7 +270,10 @@ mod tests {
     fn the_tray_offers_quick_care_privacy_and_settings() {
         let list = entries(Some("en"), false, false, true, false, false);
         let all = ids(&entries(Some("en"), false, false, true, false, false));
-        assert_eq!(all, ["open", "pet", "praise", "feed", "water", "play", "sleep", "hide", "quiet_on", "privacy_on", "stop", "settings", "quit"]);
+        assert_eq!(
+            all,
+            ["open", "pet", "praise", "feed", "water", "play", "sleep", "listen", "hide", "quiet_on", "privacy_on", "stop", "settings", "quit"]
+        );
         assert_eq!(
             list[1],
             Entry::Care(vec![
@@ -313,7 +325,10 @@ mod tests {
     #[test]
     fn the_tray_is_bilingual() {
         let all = ids(&entries(Some("fa"), false, false, true, false, false));
-        assert_eq!(all, ["open", "pet", "praise", "feed", "water", "play", "sleep", "hide", "quiet_on", "privacy_on", "stop", "settings", "quit"]);
+        assert_eq!(
+            all,
+            ["open", "pet", "praise", "feed", "water", "play", "sleep", "listen", "hide", "quiet_on", "privacy_on", "stop", "settings", "quit"]
+        );
         let list = entries(Some("fa"), false, false, true, false, false);
         assert!(matches!(&list[0], Entry::Item("open", label) if label.contains("پنل")));
         assert!(matches!(&list[1], Entry::Care(items) if items[0].1 == "نوازش"));
@@ -325,7 +340,7 @@ mod tests {
     fn the_right_click_menu_keeps_care_privacy_and_quit_without_panel_items() {
         let list = context_entries(Some("en"), false, false, true, false, false);
         let all = ids(&list);
-        for expected in ["pet", "praise", "feed", "water", "play", "sleep", "hide", "quiet_on", "privacy_on", "quit"] {
+        for expected in ["pet", "praise", "feed", "water", "play", "sleep", "listen", "hide", "quiet_on", "privacy_on", "quit"] {
             assert!(all.contains(&expected), "{expected}: {all:?}");
         }
         for absent in ["open", "stop", "settings"] {

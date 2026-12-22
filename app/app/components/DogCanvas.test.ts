@@ -504,6 +504,105 @@ describe("DogCanvas", () => {
     expect(cancelled).toContain(FRAME_ID);
   });
 
+  it("opens the pet-to-talk window on a double pet, and a single click still only pets him", async () => {
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+      if (command === "dog_assets_base") return Promise.resolve("/dog");
+      if (command === "overlay_pet" || command === "overlay_listen" || command === "overlay_drag" || command === "overlay_drop")
+        return Promise.resolve();
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    const canvas = wrapper.find("canvas");
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 1 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 1 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet")).toHaveLength(1);
+
+    // A deliberate second click on the same spot, a moment later, opens listening; it is
+    // not a second pet.
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await canvas.trigger("pointerdown", { button: 0, clientX: 401, clientY: 399, pointerId: 2 });
+    await canvas.trigger("pointerup", { clientX: 401, clientY: 399, pointerId: 2 });
+    await flushPromises();
+    expect(tauri.invoke).toHaveBeenCalledWith("overlay_listen");
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet")).toHaveLength(1);
+
+    // A duplicate delivery of that second click must be ignored: it must not pet him and
+    // cancel the window that was just opened.
+    await canvas.trigger("pointerdown", { button: 0, clientX: 401, clientY: 399, pointerId: 3 });
+    await canvas.trigger("pointerup", { clientX: 401, clientY: 399, pointerId: 3 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet")).toHaveLength(1);
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_listen")).toHaveLength(1);
+
+    wrapper.unmount();
+  });
+
+  it("a double pet while listening cancels the window instead of reopening it", async () => {
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+      if (command === "dog_assets_base") return Promise.resolve("/dog");
+      if (command === "overlay_pet" || command === "overlay_listen" || command === "overlay_drag" || command === "overlay_drop")
+        return Promise.resolve();
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    const onEvent = listener("buddy-event");
+    onEvent({ payload: { name: "listen", args: { secs: 5 } } });
+    const canvas = wrapper.find("canvas");
+    // First click pets him, which closes the open window; the second click of the double
+    // pet a moment later must not reopen it.
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 1 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 1 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet")).toHaveLength(1);
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 2 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 2 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_listen")).toHaveLength(0);
+
+    wrapper.unmount();
+  });
+
+  it("draws a listening cue only while the shell's listen event is active", async () => {
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    const onEvent = listener("buddy-event");
+    const body = Math.max(24, STATUS.state.size_px * STATUS.state.scale);
+    const listeningArcs = () => context.arc.mock.calls.filter((call: unknown[]) => Number(call[2]) > body * 0.1).length;
+
+    nextFrame()(performance.now() + 16);
+    await flushPromises();
+    const before = listeningArcs();
+
+    onEvent({ payload: { name: "listen", args: { secs: 2 } } });
+    nextFrame()(performance.now() + 32);
+    await flushPromises();
+    expect(listeningArcs()).toBeGreaterThanOrEqual(before + 3);
+
+    const shown = listeningArcs();
+    onEvent({ payload: { name: "listen", args: { secs: 0 } } });
+    nextFrame()(performance.now() + 48);
+    await flushPromises();
+    expect(listeningArcs()).toBe(shown);
+    wrapper.unmount();
+  });
+
   it("pets him on a click and drags him on a move, sending only overlay commands", async () => {
     tauri.invoke.mockImplementation((command: string) => {
       if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));

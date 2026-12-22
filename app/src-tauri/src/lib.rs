@@ -18,6 +18,7 @@ mod models;
 mod notices;
 mod overlay;
 mod paths;
+mod pet_talk;
 mod ports;
 mod purchase;
 mod reconcile;
@@ -336,8 +337,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // settled ones past their keep.
     state.startup_maintenance(state.now_unix());
     state.life.spawn(handle.clone());
-    tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state)));
-    tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state)));
+    tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::focus_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::system_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::glance_loop(Arc::clone(&state), handle.clone()));
@@ -379,6 +380,11 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             return;
         }
         let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+        if action == "listen" {
+            pet_talk::request(&state, app);
+            tray::refresh(app);
+            return;
+        }
         if let Ok(command) = life::command_for(action) {
             state.life.apply(app, command);
             tray::refresh(app);
@@ -438,6 +444,7 @@ pub fn run() {
             sign_out,
             assets::dog_assets_base,
             overlay::overlay_pet,
+            overlay::overlay_listen,
             overlay::overlay_drag,
             overlay::overlay_drop,
             overlay::overlay_context_menu,
@@ -514,6 +521,7 @@ pub fn run() {
             senses::commands::desktop_cancel,
             senses::commands::desktop_stop,
             senses::commands::desktop_voice,
+            senses::commands::pet_talk_toggle,
             account::account_overview,
             account::account_refresh,
             account::account_activity,

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Pet him twice, or choose Talk to him, to speak one sentence; his cues and a local model answer. @vhidvz
 - About you now reflects on the day with a local model and keeps editable, forgettable notes. @vhidvz
 - About you: see and forget what he has learned about you — memories, routines and taught words. @vhidvz
 - Remote MCP servers connect over Streamable HTTP; Connect signs you in through your browser. @vhidvz
