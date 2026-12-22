@@ -30,6 +30,7 @@ pub mod skills;
 mod talk;
 mod tools;
 mod tray;
+mod watch;
 mod workflows;
 
 use buddy_account::AccountSession;
@@ -73,6 +74,8 @@ pub struct AppState {
     pub workflows: workflows::WorkflowsHost,
     /// Whether a nightly reflection is running now (D-063).
     pub reflection: reflection::ReflectionHost,
+    /// The in-memory observer of accessible actions for routine shapes (D-066).
+    pub watch: std::sync::Mutex<watch::Tracker>,
     clock: Arc<dyn Clock>,
 }
 
@@ -130,6 +133,7 @@ impl AppState {
             senses,
             workflows: workflows::WorkflowsHost::new(),
             reflection: reflection::ReflectionHost::default(),
+            watch: std::sync::Mutex::new(watch::Tracker::default()),
             clock,
         })
     }
@@ -494,6 +498,8 @@ pub fn run() {
             workflows::workflow_replay,
             workflows::workflow_replay_continue,
             workflows::workflow_replay_abort,
+            workflows::workflow_dry_run,
+            workflows::workflow_draft_dismiss,
             mcp::mcp_state,
             mcp::mcp_refresh,
             mcp::mcp_set_enabled,

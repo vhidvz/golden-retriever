@@ -19,6 +19,8 @@ const apiMock = vi.hoisted(() => ({
   workflowReplay: vi.fn(),
   workflowReplayContinue: vi.fn(),
   workflowReplayAbort: vi.fn(),
+  workflowDryRun: vi.fn(),
+  workflowDraftDismiss: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -37,6 +39,8 @@ vi.mock("~/lib/api", () => ({
     workflowReplay: apiMock.workflowReplay,
     workflowReplayContinue: apiMock.workflowReplayContinue,
     workflowReplayAbort: apiMock.workflowReplayAbort,
+    workflowDryRun: apiMock.workflowDryRun,
+    workflowDraftDismiss: apiMock.workflowDraftDismiss,
   },
   errorCode: (error: unknown) =>
     error && typeof error === "object" && "code" in error ? String((error as { code: unknown }).code) : "internal",
@@ -68,6 +72,7 @@ const IDLE = {
   total_steps: 0,
   current: null,
   error: null,
+  dry_run: false,
 };
 
 const WORKFLOWS = [
@@ -114,7 +119,16 @@ const WORKFLOWS = [
   },
 ];
 
-const VIEW = { workflows: WORKFLOWS, recording: null, replay: IDLE };
+const VIEW = { workflows: WORKFLOWS, drafts: [], recording: null, replay: IDLE };
+
+const DRAFT = {
+  id: 3,
+  steps: [
+    { kind: "open_app", app: "browser" },
+    { kind: "type_text", app: "browser", frame: "Invoices", role: "text", name: "Reference", text: "" },
+  ],
+  created_at: 1_700_000_300,
+};
 
 function card(wrapper: VueWrapper, heading: string) {
   const found = wrapper.findAll(".card").find((section) => section.find("h2").text().startsWith(heading));
@@ -146,6 +160,7 @@ beforeEach(() => {
       total_steps: 2,
       current: { kind: "manual", app: "editor", note: "Open today's notes" },
       error: null,
+      dry_run: false,
     },
   });
   apiMock.workflowReplayContinue.mockResolvedValue({
@@ -159,6 +174,7 @@ beforeEach(() => {
       total_steps: 2,
       current: null,
       error: null,
+      dry_run: false,
     },
   });
   apiMock.workflowReplayAbort.mockResolvedValue({
@@ -172,8 +188,24 @@ beforeEach(() => {
       total_steps: 2,
       current: null,
       error: "stopped",
+      dry_run: false,
     },
   });
+  apiMock.workflowDryRun.mockResolvedValue({
+    ...VIEW,
+    replay: {
+      active: true,
+      status: "running",
+      workflow_id: 1,
+      workflow_name: "Morning",
+      step_index: 0,
+      total_steps: 2,
+      current: { kind: "open_app", app: "terminal" },
+      error: null,
+      dry_run: true,
+    },
+  });
+  apiMock.workflowDraftDismiss.mockResolvedValue(VIEW);
 });
 
 describe("Workflows", () => {
@@ -368,4 +400,89 @@ describe("Workflows", () => {
     expect(card(wrapper, "Build a routine")).toBeDefined();
     wrapper.unmount();
   });
+  it("shows a watched draft, opens it in the builder with empty text and discards it", async () => {
+    apiMock.workflowsState.mockResolvedValue({ ...VIEW, drafts: [DRAFT] });
+    apiMock.workflowDraftDismiss.mockResolvedValue(VIEW);
+    const wrapper = await mountSuspended(App, { route: "/workflows" });
+    await flushPromises();
+
+    const drafts = card(wrapper, "Drafts from what he watched");
+    expect(drafts.text()).toContain("Bring browser forward");
+    expect(drafts.text()).toContain("Type in Reference in browser");
+
+    await drafts.findAll("button").find((button) => button.text() === "Open in editor")!.trigger("click");
+    await flushPromises();
+    const builder = card(wrapper, "Build a routine");
+    expect((builder.find("#workflow-step-text-1").element as HTMLInputElement).value).toBe("");
+
+    const again = card(wrapper, "Drafts from what he watched");
+    await again.findAll("button").find((button) => button.text() === "Discard")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.workflowDraftDismiss).toHaveBeenCalledWith(3);
+    wrapper.unmount();
+  });
+
+  it("saves a draft only with its text filled and then dismisses it", async () => {
+    apiMock.workflowsState.mockResolvedValue({ ...VIEW, drafts: [DRAFT] });
+    apiMock.workflowSave.mockRejectedValueOnce({ code: "workflow_text_missing" });
+    apiMock.workflowDraftDismiss.mockResolvedValue(VIEW);
+    const wrapper = await mountSuspended(App, { route: "/workflows" });
+    await flushPromises();
+
+    await card(wrapper, "Drafts from what he watched").findAll("button").find((button) => button.text() === "Open in editor")!.trigger("click");
+    await flushPromises();
+    await card(wrapper, "Build a routine").find("#workflow-builder-name").setValue("Invoices");
+    await card(wrapper, "Build a routine").findAll("button").find((button) => button.text() === "Save routine")!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toContain("Fill in the text to type for every typing step.");
+    expect(apiMock.workflowDraftDismiss).not.toHaveBeenCalled();
+
+    await card(wrapper, "Build a routine").find("#workflow-step-text-1").setValue("INV-42");
+    await card(wrapper, "Build a routine").findAll("button").find((button) => button.text() === "Save routine")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.workflowSave).toHaveBeenLastCalledWith("Invoices", [
+      { kind: "open_app", app: "browser" },
+      { kind: "type_text", app: "browser", frame: "Invoices", role: "text", name: "Reference", text: "INV-42" },
+    ]);
+    expect(apiMock.workflowDraftDismiss).toHaveBeenCalledWith(3);
+    wrapper.unmount();
+  });
+
+  it("dry-runs a routine without acting and asks before the live run", async () => {
+    const wrapper = await mountSuspended(App, { route: "/workflows" });
+    await flushPromises();
+
+    const list = card(wrapper, "Saved routines");
+    await list.findAll("button").find((button) => button.text() === "Dry run")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.workflowDryRun).toHaveBeenCalledWith(1);
+    const checking = card(wrapper, "Checking");
+    expect(checking.text()).toContain("Checking each target; nothing is activated or typed yet.");
+    expect(checking.text()).toContain("Bring terminal forward");
+
+    apiMock.workflowsState.mockResolvedValue({
+      ...VIEW,
+      replay: {
+        active: false,
+        status: "done",
+        workflow_id: 1,
+        workflow_name: "Morning",
+        step_index: 1,
+        total_steps: 2,
+        current: null,
+        error: null,
+        dry_run: true,
+      },
+    });
+    // The page polls the view while a dry run is active.
+    await new Promise((resolve) => setTimeout(resolve, 800));
+    await flushPromises();
+    const checked = card(wrapper, "Checking");
+    expect(checked.text()).toContain("Every target was checked. Start it live when you are ready.");
+    await checked.findAll("button").find((button) => button.text() === "Run it live")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.workflowReplay).toHaveBeenCalledWith(1);
+    wrapper.unmount();
+  });
+
 });

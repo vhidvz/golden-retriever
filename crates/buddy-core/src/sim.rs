@@ -104,6 +104,13 @@ pub enum Output {
         at: &'static str,
         secs: f64,
     },
+    /// He has seen the same routine shape often enough and would like to prepare a workflow
+    /// draft for the person to review (D-066). `key` names the shape; `steps` are semantic
+    /// locators only (no typed text).
+    WorkflowOffer {
+        key: String,
+        steps: Vec<WorkflowStep>,
+    },
 }
 
 fn journal(kind: &'static str, data: Value) -> Output {
@@ -1204,6 +1211,13 @@ impl Sim {
     /// privacy mode is on, the desktop sense is off, to an empty room, while asleep,
     /// in quiet mode, at night, over a full-screen or overview screen, while typing or
     /// when he reads you as busy.
+    /// Whether any offer (an application habit or a workflow draft) was made in the last ten
+    /// minutes; both kinds share the one gap (FR-PAT-2).
+    fn offer_gap_open(&self, now: f64) -> bool {
+        let latest = self.patterns.latest_offer().unwrap_or(0.0).max(self.workflows.learning().latest_offer());
+        latest > 0.0 && now - latest < 600.0
+    }
+
     fn maybe_offer_help(&mut self, now: f64) {
         if self.settings.privacy_mode || !self.settings.senses.desktop {
             self.patterns.pause();
@@ -1222,7 +1236,7 @@ impl Sim {
             || typing
             || self.busy >= 0.7
             || night
-            || self.patterns.latest_offer().is_some_and(|last| now - last < 600.0)
+            || self.offer_gap_open(now)
         {
             return;
         }
@@ -1280,6 +1294,112 @@ impl Sim {
         }
         self.out.push(journal("offer_answered", json!({ "habit": habit, "answer": format!("{answer:?}").to_lowercase() })));
         std::mem::take(&mut self.out)
+    }
+
+    /// Records one finished observed routine shape (D-066): application switches and edits to
+    /// allowed accessible fields, semantic only and never typed text. When it becomes a habit
+    /// and the moment allows, he offers to prepare a workflow draft; the journal notes the
+    /// habit once.
+    pub fn learn_shape(&mut self, steps: Vec<WorkflowStep>, now: f64) -> Vec<Output> {
+        let Ok(steps) = crate::workflow::clean_draft_steps(steps) else { return Vec::new() };
+        let key = crate::workflow::shape_key(&steps);
+        let update = self.workflows.learning_mut().record(&key, &steps, now);
+        if update.became_habit
+            && let Some(record) = self.workflows.learning().shape(&key).cloned()
+        {
+            self.out.push(journal("shape_noticed", json!({ "times": record.times, "days": record.days })));
+        }
+        self.maybe_offer_workflow(&key, &steps, now);
+        std::mem::take(&mut self.out)
+    }
+
+    /// Offers a workflow draft from a habit shape, with the same gating as an application-order
+    /// offer (D-023, FR-PAT-2): never in privacy, quiet, away, asleep, over a full screen,
+    /// at night, while typing or busy; at most one offer in ten minutes and one about the same
+    /// shape per hour; not after it was accepted, refused three times or silenced.
+    fn maybe_offer_workflow(&mut self, key: &str, steps: &[WorkflowStep], now: f64) {
+        if self.settings.privacy_mode || !self.settings.senses.desktop || !self.settings.senses.accessibility || !self.settings.senses.context {
+            return;
+        }
+        let night = night_pressure(self.hour - self.settings.night_shift_hours) > 0.3;
+        let typing = self.typing.as_ref().is_some_and(|(at, _, _)| now - at < 15.0);
+        if self.user_away
+            || self.activity == Activity::Sleep
+            || self.settings.quiet
+            || self.fullscreen
+            || self.overview
+            || typing
+            || self.busy >= 0.7
+            || night
+        {
+            return;
+        }
+        let Some(record) = self.workflows.learning().shape(key).cloned() else { return };
+        // Only three refusals or one "never" stop a shape (FR-PAT-2).
+        if !record.is_habit() || record.never || record.declined >= 3 {
+            return;
+        }
+        // A saved routine or a waiting draft of the same shape already covers it.
+        if self.workflows.has_shape(key) {
+            return;
+        }
+        if record.standing_yes {
+            // "Always prepare it": a recurrence prepares the draft again without asking; it is
+            // still never installed or run silently.
+            if let Ok(Some(draft)) = self.workflows.add_draft(steps.to_vec(), now) {
+                self.out.push(journal("workflow_draft", json!({ "id": draft.id })));
+                self.mood.lift(0.05, 0.1);
+            }
+            return;
+        }
+        if self.offer_gap_open(now) {
+            return;
+        }
+        if record.last_offer > 0.0 && now - record.last_offer < 3600.0 {
+            return;
+        }
+        self.workflows.learning_mut().mark_offered(key, now);
+        if self.activity != Activity::Sleep {
+            self.finish(now);
+            self.begin(Activity::Invite, "he saw a routine he could prepare", now);
+        }
+        self.look("you", 4.0, now);
+        self.out.push(Output::WorkflowOffer { key: key.to_string(), steps: steps.to_vec() });
+    }
+
+    /// How the person answered a workflow-draft offer. Yes or always prepares a draft for the
+    /// Workflows page (never installed or run silently); no and never follow the habit rules.
+    pub fn answer_workflow_offer(&mut self, key: &str, answer: Answer, now: f64) -> Vec<Output> {
+        self.workflows.learning_mut().answer(key, answer);
+        match answer {
+            Answer::Yes | Answer::Always => {
+                self.mood.lift(0.15, 0.15);
+                self.look("you", 2.5, now);
+                if let Some(steps) = self.workflows.learning().shape(key).map(|record| record.steps.clone())
+                    && let Ok(Some(draft)) = self.workflows.add_draft(steps, now)
+                {
+                    self.out.push(journal("workflow_draft", json!({ "id": draft.id })));
+                }
+            }
+            Answer::No | Answer::Never => {
+                if self.activity == Activity::Invite {
+                    self.finish(now);
+                    self.begin(Activity::Sit, "you said no thanks", now);
+                }
+            }
+            Answer::Ignored => {}
+        }
+        self.out.push(journal("workflow_offer_answered", json!({ "answer": format!("{answer:?}").to_lowercase() })));
+        std::mem::take(&mut self.out)
+    }
+
+    /// Routine drafts prepared from watched shapes, newest last.
+    pub fn workflow_drafts(&self) -> &[crate::workflow::WorkflowDraft] {
+        &self.workflows.drafts
+    }
+
+    pub fn dismiss_workflow_draft(&mut self, id: u64) -> bool {
+        self.workflows.dismiss_draft(id)
     }
 
     /// He is waiting for you to say yes or no to something: sitting, eyes on you.
@@ -2204,5 +2324,136 @@ mod tests {
         assert!(Workflows::has_actions(&workflow));
         assert!(Workflows::needs_accessibility(&workflow));
         assert!(!s.has_action_recording());
+    }
+    #[test]
+    fn a_repeated_watched_shape_becomes_a_habit_then_a_draft_after_a_yes() {
+        let mut s = sim(0);
+        s.settings.senses.accessibility = true;
+        s.settings.senses.context = true;
+        s.settings.senses.desktop = true;
+        let steps = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Invoices".into(),
+                role: "text".into(),
+                name: "Reference".into(),
+                text: String::new(),
+            },
+        ];
+        let day = 86_400.0;
+        let mut offers = Vec::new();
+        let mut noticed = 0;
+        for index in 0..5u32 {
+            let now = 36_000.0 + day * f64::from(index.min(2)) + f64::from(index) * 600.0;
+            let outputs = s.learn_shape(steps.clone(), now);
+            for output in outputs {
+                match output {
+                    Output::WorkflowOffer { key, steps: offered } => {
+                        assert_eq!(offered, steps);
+                        assert!(!key.is_empty());
+                        offers.push(key);
+                    }
+                    Output::Journal(entry) if entry.kind == "shape_noticed" => noticed += 1,
+                    _ => {}
+                }
+            }
+            s.out.clear();
+        }
+        assert_eq!(noticed, 1, "the habit is announced once");
+        assert_eq!(offers.len(), 1, "one offer when the shape becomes a habit");
+        let key = offers[0].clone();
+        // The same shape is not offered again while the hourly cooldown holds.
+        let offer_at = 36_000.0 + day * 2.0 + 2_400.0;
+        let again = s.learn_shape(steps.clone(), offer_at + 600.0);
+        assert!(!again.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        // Yes prepares a draft for review; nothing is saved as a runnable routine.
+        let outputs = s.answer_workflow_offer(&key, Answer::Yes, offer_at + 630.0);
+        assert!(outputs.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "workflow_draft")));
+        assert_eq!(s.workflow_drafts().len(), 1);
+        assert_eq!(s.workflow_drafts()[0].steps, steps);
+        assert_eq!(s.workflows.items.len(), 0, "a draft is never installed silently");
+        assert_eq!(s.workflows.learning().shape(&key).unwrap().accepted, 1);
+        // Once accepted, the same shape is not offered again.
+        for index in 0..6u32 {
+            let now = 36_000.0 + day * 4.0 + f64::from(index) * 700.0;
+            let outputs = s.learn_shape(steps.clone(), now);
+            assert!(!outputs.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        }
+    }
+
+    #[test]
+    fn a_workflow_offer_waits_for_quiet_away_privacy_and_three_refusals_stop_it() {
+        let mut s = sim(0);
+        s.settings.senses.accessibility = true;
+        let steps = vec![WorkflowStep::OpenApp { app: "browser".into() }, WorkflowStep::OpenApp { app: "editor".into() }];
+        // Five occurrences across two days while quiet: habit forms, no offer.
+        for index in 0..5u32 {
+            let now = 36_000.0 + 86_400.0 * f64::from(index.min(1)) + f64::from(index) * 400.0;
+            s.settings.quiet = true;
+            let outputs = s.learn_shape(steps.clone(), now);
+            assert!(!outputs.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })), "quiet holds the offer");
+        }
+        let key = crate::workflow::shape_key(&steps);
+        assert!(s.workflows.learning().shape(&key).unwrap().is_habit());
+        // Privacy mode and stepping away hold the offer too.
+        s.settings.privacy_mode = true;
+        assert!(!s.learn_shape(steps.clone(), 300_000.0).iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        s.settings.privacy_mode = false;
+        s.user_away = true;
+        assert!(!s.learn_shape(steps.clone(), 300_001.0).iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        s.user_away = false;
+        // The typing context sense is required for the watch and the offer.
+        s.settings.senses.context = false;
+        assert!(!s.learn_shape(steps.clone(), 300_002.0).iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        s.settings.senses.context = true;
+        // With the moment allowed, the habit offers a draft once.
+        s.settings.quiet = false;
+        let offered = s.learn_shape(steps.clone(), 400_000.0);
+        assert!(offered.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })), "the moments allow the offer");
+        s.out.clear();
+        // Three refusals stop the shape.
+        s.answer_workflow_offer(&key, Answer::No, 400_010.0);
+        s.answer_workflow_offer(&key, Answer::No, 400_011.0);
+        assert!(!s.workflows.learning().shape(&key).unwrap().never);
+        s.answer_workflow_offer(&key, Answer::No, 400_012.0);
+        assert!(s.workflows.learning().shape(&key).unwrap().never);
+        s.workflows.learning_mut().mark_offered(&key, 0.0);
+        let outputs = s.learn_shape(steps, 500_000.0);
+        assert!(!outputs.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })), "a stopped shape is never offered again");
+    }
+
+    #[test]
+    fn always_prepares_the_draft_again_on_recurrence_and_a_saved_routine_stops_it() {
+        let mut s = sim(0);
+        s.settings.senses.accessibility = true;
+        s.settings.senses.context = true;
+        s.settings.senses.desktop = true;
+        let steps = vec![WorkflowStep::OpenApp { app: "browser".into() }, WorkflowStep::OpenApp { app: "editor".into() }];
+        let key = crate::workflow::shape_key(&steps);
+        let day = 86_400.0;
+        for index in 0..5u32 {
+            let now = 36_000.0 + day * f64::from(index.min(1)) + f64::from(index) * 300.0;
+            s.learn_shape(steps.clone(), now);
+            s.out.clear();
+        }
+        // The person answers "always" on the offer: a draft waits, still not installed.
+        s.answer_workflow_offer(&key, Answer::Always, 36_000.0 + day + 1_400.0);
+        assert_eq!(s.workflow_drafts().len(), 1);
+        assert!(s.workflows.items.is_empty());
+        // Discarding the draft and repeating the routine prepares a fresh draft silently.
+        let draft_id = s.workflow_drafts()[0].id;
+        assert!(s.dismiss_workflow_draft(draft_id));
+        let outputs = s.learn_shape(steps.clone(), 36_000.0 + day * 2.0);
+        assert!(outputs.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "workflow_draft")));
+        assert_eq!(s.workflow_drafts().len(), 1, "always prepares it again without a card");
+        // Saving a routine of the same shape stops drafts and offers.
+        let saved_steps = s.workflow_drafts()[0].steps.clone();
+        s.workflows.record_steps("Invoices", saved_steps, 36_000.0 + day * 2.0 + 10.0).unwrap();
+        let draft_id = s.workflow_drafts()[0].id;
+        assert!(s.dismiss_workflow_draft(draft_id));
+        let outputs = s.learn_shape(steps, 36_000.0 + day * 2.0 + 20.0);
+        assert!(!outputs.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
+        assert!(s.workflow_drafts().is_empty());
     }
 }

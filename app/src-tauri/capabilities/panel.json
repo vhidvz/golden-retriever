@@ -59,6 +59,8 @@
     "allow-workflow-replay",
     "allow-workflow-replay-continue",
     "allow-workflow-replay-abort",
+    "allow-workflow-dry-run",
+    "allow-workflow-draft-dismiss",
     "allow-mcp-state",
     "allow-mcp-refresh",
     "allow-mcp-set-enabled",

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- He can watch repeated app switches and typed fields, offer a workflow draft, and dry-run it. @vhidvz
 - The welcome-back card now sums up what waited while you were away, by kind and count. @vhidvz
 - Pet him twice, or choose Talk to him, to speak one sentence; his cues and a local model answer. @vhidvz
 - About you now reflects on the day with a local model and keeps editable, forgettable notes. @vhidvz

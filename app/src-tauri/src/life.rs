@@ -9,7 +9,7 @@ use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::skills::Permissions;
 use anyhow::Result;
-use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal};
+use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal, WorkflowOfferInput};
 use buddy_core::patterns::{HabitAnswer, LearnedHabit};
 use buddy_core::reflection::Reflection;
 use buddy_core::sim::Answer;
@@ -66,6 +66,8 @@ struct Inner {
     welcome_back_once: bool,
     /// An offer he just made and the person has not answered yet.
     pending_offer: Option<PendingOffer>,
+    /// A workflow-draft offer he just made and the person has not answered yet (D-066).
+    pending_workflow_offer: Option<PendingWorkflowOffer>,
 }
 
 /// One waiting offer: the card's id, the habit and app, and when it lapses.
@@ -75,6 +77,16 @@ struct PendingOffer {
     habit: String,
     app: String,
     standing: bool,
+    expires_at: f64,
+}
+
+/// One waiting workflow-draft offer: the card's id, the shape key, the semantic steps shown
+/// as the storyboard (no typed text), and when it lapses.
+#[derive(Clone, Debug)]
+struct PendingWorkflowOffer {
+    id: String,
+    key: String,
+    steps: Vec<WorkflowStep>,
     expires_at: f64,
 }
 
@@ -167,6 +179,7 @@ impl Life {
             last_notices: Instant::now(),
             welcome_back_once: away_secs >= WELCOME_BACK_AFTER,
             pending_offer: None,
+            pending_workflow_offer: None,
         };
         let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
         life.persist()?;
@@ -305,6 +318,7 @@ impl Life {
         let mut inner = self.lock();
         let at = now();
         drop_pending_offer(&mut inner, at);
+        drop_pending_workflow_offer(&mut inner, at);
         let changed = inner.notices.clear(at);
         if changed {
             save_notices(&inner, at);
@@ -344,6 +358,46 @@ impl Life {
         let _ = absorb(&mut inner, outputs, at);
         refresh_notices(&mut inner, at);
         save_mind(&inner);
+    }
+
+    /// One observed routine shape finished (D-066): he learns it and may offer a draft.
+    pub fn learn_workflow_shape(&self, steps: Vec<WorkflowStep>) {
+        let mut inner = self.lock();
+        let at = now();
+        let outputs = inner.sim.learn_shape(steps, at);
+        let _ = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        save_mind(&inner);
+    }
+
+    /// The person answered a workflow-draft offer: the card goes, the shape remembers the
+    /// answer, and yes or always prepares a draft on the Workflows page (never installed).
+    pub fn answer_workflow_offer(&self, notice_key: &str, id: &str, key: &str, answer: Answer) {
+        let mut inner = self.lock();
+        let at = now();
+        if inner.pending_workflow_offer.as_ref().is_some_and(|offer| offer.id == id) {
+            inner.pending_workflow_offer = None;
+        }
+        inner.notices.remove(notice_key);
+        let outputs = inner.sim.answer_workflow_offer(key, answer, at);
+        let _ = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        save_notices(&inner, at);
+        save_mind(&inner);
+    }
+
+    /// Drafts prepared from watched routines, waiting on the Workflows page.
+    pub fn workflow_drafts(&self) -> Vec<buddy_core::workflow::WorkflowDraft> {
+        self.lock().sim.workflow_drafts().to_vec()
+    }
+
+    pub fn dismiss_workflow_draft(&self, id: u64) -> bool {
+        let mut inner = self.lock();
+        let removed = inner.sim.dismiss_workflow_draft(id);
+        if removed {
+            save_mind(&inner);
+        }
+        removed
     }
 
     /// Takes a standing offer (the person already said "always"): the loop runs it without a card.
@@ -580,6 +634,15 @@ impl Life {
     #[cfg(test)]
     pub(crate) fn tracked_patterns_for_test(&self) -> usize {
         self.lock().sim.tracked_patterns()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn learn_shape_at_for_test(&self, steps: Vec<WorkflowStep>, at: f64) {
+        let mut inner = self.lock();
+        let outputs = inner.sim.learn_shape(steps, at);
+        let _ = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, now());
+        save_mind(&inner);
     }
 
     #[cfg(test)]
@@ -969,6 +1032,14 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
     if inner.pending_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
         drop_pending_offer(inner, at);
     }
+    if inner.pending_workflow_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
+        drop_pending_workflow_offer(inner, at);
+    }
+    let workflow_offer = inner.pending_workflow_offer.as_ref().map(|offer| WorkflowOfferInput {
+        id: offer.id.clone(),
+        shape: offer.key.clone(),
+        steps: offer.steps.clone(),
+    });
     let offer = inner.pending_offer.as_ref().filter(|offer| !offer.standing).map(|offer| OfferInput {
         id: offer.id.clone(),
         habit: offer.habit.clone(),
@@ -986,6 +1057,7 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
         water_out: mind.water_out,
         welcome_back: std::mem::take(&mut inner.welcome_back_once),
         offer,
+        workflow_offer,
     };
     if inner.notices.update(&input, at) {
         save_notices(inner, at);
@@ -997,6 +1069,15 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
 fn drop_pending_offer(inner: &mut Inner, at: f64) {
     if let Some(offer) = inner.pending_offer.take() {
         let outputs = inner.sim.offer_answered(Some(&offer.habit), Answer::Ignored, at);
+        let _ = absorb(inner, outputs, at);
+    }
+}
+
+/// An unanswered workflow-draft offer went away (lapse or clear all): the shape records the
+/// ignored answer, and no draft is prepared.
+fn drop_pending_workflow_offer(inner: &mut Inner, at: f64) {
+    if let Some(offer) = inner.pending_workflow_offer.take() {
+        let outputs = inner.sim.answer_workflow_offer(&offer.key, Answer::Ignored, at);
         let _ = absorb(inner, outputs, at);
     }
 }
@@ -1043,6 +1124,12 @@ fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent
                 let id = format!("{:.0}", at * 1000.0);
                 inner.pending_offer = Some(PendingOffer { id, habit: habit.clone(), app: app.clone(), standing, expires_at: at + OFFER_LAPSE_SECS });
                 inner.store.journal(at as i64, "offer_made", &json!({ "habit": habit, "app": app }))
+            }
+            Output::WorkflowOffer { key, steps } => {
+                let id = format!("{:.0}", at * 1000.0);
+                let count = steps.len();
+                inner.pending_workflow_offer = Some(PendingWorkflowOffer { id, key: key.clone(), steps, expires_at: at + OFFER_LAPSE_SECS });
+                inner.store.journal(at as i64, "workflow_offer_made", &json!({ "steps": count }))
             }
         };
         if let Err(e) = stored {
@@ -1384,6 +1471,53 @@ mod tests {
 
         let (notices, _unread, _quiet) = life.notices();
         assert!(notices.iter().any(|notice| notice.kind == NoticeKind::WelcomeBack), "the digest stays until dismissed");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn a_watched_shape_offer_yes_prepares_a_draft_only_after_the_answer() {
+        let dir = std::env::temp_dir().join(format!("gr-life-shape-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        life.update_settings(|settings| {
+            settings.senses.accessibility = true;
+            settings.senses.context = true;
+            settings.senses.desktop = true;
+        })
+        .unwrap();
+        let steps = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Invoices".into(),
+                role: "text".into(),
+                name: "Reference".into(),
+                text: String::new(),
+            },
+        ];
+        let base = now();
+        for index in 0..5u32 {
+            let at = base + 86_400.0 * f64::from(if index >= 3 { 1 } else { 0 }) + f64::from(index) * 400.0;
+            life.learn_shape_at_for_test(steps.clone(), at);
+        }
+        let (notices, _unread, _quiet) = life.notices();
+        let card = notices.iter().find(|notice| notice.kind == NoticeKind::WorkflowOffer).expect("the draft offer card");
+        assert_eq!(card.data["steps"], serde_json::json!(steps), "the card carries the semantic steps only");
+        let key = card.key.clone();
+        let id = card.data["id"].as_str().unwrap().to_string();
+        let shape = card.data["shape"].as_str().unwrap().to_string();
+        assert!(life.workflow_drafts().is_empty(), "nothing is prepared before the person answers");
+
+        life.answer_workflow_offer(&key, &id, &shape, Answer::Yes);
+        let (notices, _unread, _quiet) = life.notices();
+        assert!(notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer), "the offer card cleared");
+        let drafts = life.workflow_drafts();
+        assert_eq!(drafts.len(), 1);
+        assert_eq!(drafts[0].steps, steps);
+        assert!(life.workflows().is_empty(), "a draft is never installed or run silently");
+        assert!(life.dismiss_workflow_draft(drafts[0].id));
+        assert!(life.workflow_drafts().is_empty());
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }

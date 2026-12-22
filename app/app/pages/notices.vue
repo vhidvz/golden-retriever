@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
-import { api, errorCode, type Notice, type NoticesView } from "~/lib/api";
+import { api, errorCode, type Notice, type NoticesView, type WorkflowStep } from "~/lib/api";
 import { fill, formatDuration, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -73,6 +73,26 @@ function digestLines(notice: Notice): string[] {
   return lines;
 }
 
+/** One semantic step in words, the same wording the Workflows page uses (D-066). */
+function workflowStepText(step: WorkflowStep): string {
+  const templates = t.value.workflows.stepKinds;
+  switch (step.kind) {
+    case "open_app":
+      return fill(templates.open_app, { app: step.app });
+    case "activate":
+      return fill(templates.activate, { app: step.app, name: step.name });
+    case "type_text":
+      return fill(templates.type_text, { app: step.app, name: step.name });
+    case "manual":
+      return fill(templates.manual, { app: step.app, note: step.note });
+  }
+}
+
+function workflowStoryboard(notice: Notice): string {
+  const steps = Array.isArray(notice.data.steps) ? (notice.data.steps as WorkflowStep[]) : [];
+  return steps.map(workflowStepText).join(lang.value === "fa" ? "، " : ", ");
+}
+
 function noticeTitle(notice: Notice): string {
   switch (notice.kind) {
     case "need":
@@ -83,6 +103,8 @@ function noticeTitle(notice: Notice): string {
       return notice.data.ok ? t.value.notices.result.done : t.value.notices.result.failed;
     case "offer":
       return t.value.notices.offer.title;
+    case "workflow_offer":
+      return t.value.notices.workflowOffer.title;
     case "welcome_back":
       return t.value.notices.welcome.title;
     case "error":
@@ -106,6 +128,8 @@ function noticeBody(notice: Notice): string {
         habit: String(notice.data.habit ?? ""),
         app: String(notice.data.app ?? ""),
       });
+    case "workflow_offer":
+      return fill(t.value.notices.workflowOffer.body, { steps: workflowStoryboard(notice) });
     case "welcome_back":
       return [t.value.notices.welcome.body, ...digestLines(notice)].join(" ");
     case "error":
@@ -216,6 +240,12 @@ async function clearAll(): Promise<void> {
           <button :disabled="busy" @click="act(notice, 'always')">{{ t.notices.offer.always }}</button>
           <button class="link" :disabled="busy" @click="act(notice, 'not_now')">{{ t.notices.offer.notNow }}</button>
           <button class="link" :disabled="busy" @click="act(notice, 'never')">{{ t.notices.offer.never }}</button>
+        </template>
+        <template v-else-if="notice.kind === 'workflow_offer'">
+          <button :disabled="busy" @click="act(notice, 'yes')">{{ t.notices.workflowOffer.yes }}</button>
+          <button :disabled="busy" @click="act(notice, 'always')">{{ t.notices.workflowOffer.always }}</button>
+          <button class="link" :disabled="busy" @click="act(notice, 'not_now')">{{ t.notices.workflowOffer.notNow }}</button>
+          <button class="link" :disabled="busy" @click="act(notice, 'never')">{{ t.notices.workflowOffer.never }}</button>
         </template>
         <button
           v-else-if="notice.kind === 'welcome_back' || notice.kind === 'error'"

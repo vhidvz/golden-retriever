@@ -10,7 +10,7 @@ use crate::AppState;
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::senses::accessibility::{self, ControlTarget, MAX_TEXT_CHARS};
-use buddy_core::workflow::{Workflow, WorkflowStep, Workflows};
+use buddy_core::workflow::{Workflow, WorkflowDraft, WorkflowStep, Workflows};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -48,6 +48,9 @@ pub struct ReplayView {
     pub current: Option<WorkflowStep>,
     /// A stable code when the replay failed or stopped; never raw OS or tool text.
     pub error: Option<String>,
+    /// True while this is a dry run: each target is checked and nothing is activated or
+    /// typed (D-066).
+    pub dry_run: bool,
 }
 
 impl Default for ReplayView {
@@ -61,6 +64,7 @@ impl Default for ReplayView {
             total_steps: 0,
             current: None,
             error: None,
+            dry_run: false,
         }
     }
 }
@@ -74,6 +78,8 @@ pub struct RecordingView {
 #[derive(Clone, Debug, Serialize)]
 pub struct WorkflowsView {
     pub workflows: Vec<Workflow>,
+    /// Drafts prepared from watched routine shapes, waiting for review (D-066).
+    pub drafts: Vec<WorkflowDraft>,
     pub recording: Option<RecordingView>,
     pub replay: ReplayView,
 }
@@ -121,7 +127,7 @@ impl WorkflowsHost {
         crate::skills::platform::launch_app(&found).map_err(|error| error.code.to_string())
     }
 
-    fn begin(&self, workflow: &Workflow) -> bool {
+    fn begin(&self, workflow: &Workflow, dry_run: bool) -> bool {
         let mut runtime = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
         if runtime.view.active {
             return false;
@@ -136,6 +142,7 @@ impl WorkflowsHost {
             total_steps: workflow.steps.len() as u32,
             current: None,
             error: None,
+            dry_run,
         };
         true
     }
@@ -199,6 +206,7 @@ impl WorkflowsHost {
 fn view(state: &AppState) -> WorkflowsView {
     WorkflowsView {
         workflows: state.life.workflows(),
+        drafts: state.life.workflow_drafts(),
         recording: state.life.recording_progress().map(|(name, apps)| RecordingView { name, apps }),
         replay: state.workflows.replay(),
     }
@@ -259,10 +267,9 @@ async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, &'s
 }
 
 /// Waits for one accessible control to appear under the expected, allowed foreground
-/// application, then performs its semantic action (activate or text replacement) within the
-/// step timeout. The platform confirms the semantic event; no names or text are logged.
-async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
-    let deadline = Instant::now() + STEP_TIMEOUT;
+/// application, inside the step timeout, without acting on it. The dry run uses this to
+/// check each target (D-066).
+async fn locate_accessible(state: &Arc<AppState>, target: &ControlTarget, deadline: Instant) -> Result<(), &'static str> {
     let mut last_unavailable = false;
     loop {
         step_allowed(state, deadline, false)?;
@@ -288,7 +295,7 @@ async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Opt
             Err(_) => return Err(if last_unavailable { "accessibility_unavailable" } else { "step_timeout" }),
         };
         match result {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => return Ok(()),
             Ok(None) | Err("control_not_found") => {}
             // A restarted or briefly unavailable accessibility bus is retried until the bound.
             Err("accessibility_unavailable") => last_unavailable = true,
@@ -296,6 +303,14 @@ async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Opt
         }
         tokio::time::sleep(POLL).await;
     }
+}
+
+/// Waits for one accessible control, then performs its semantic action (activate or text
+/// replacement) within the step timeout. The platform confirms the semantic event; no names
+/// or text are logged.
+async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    locate_accessible(state, target, deadline).await?;
     step_allowed(state, deadline, true)?;
     let platform = state.senses.platform();
     let target = target.clone();
@@ -317,7 +332,7 @@ async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Opt
 /// Replays one workflow: each OpenApp step launches and must come to the front; each Manual
 /// step waits for Continue or Abort; each accessible step waits for its control and confirms
 /// its semantic event.
-pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
+pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow, dry_run: bool) {
     let mut error: Option<String> = None;
     for (index, step) in workflow.steps.iter().enumerate() {
         if state.workflows.should_stop() {
@@ -347,6 +362,9 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
                         break;
                     }
                 }
+            }
+            WorkflowStep::Manual { .. } if dry_run => {
+                state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
             }
             WorkflowStep::Manual { .. } => {
                 state.workflows.set_current(index as u32, step.clone(), ReplayStatus::WaitingManual);
@@ -380,7 +398,13 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
             WorkflowStep::Activate { app, frame, role, name } => {
                 state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
                 let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
-                if let Err(code) = run_accessible(&state, &target, None).await {
+                let result = if dry_run {
+                    let deadline = Instant::now() + STEP_TIMEOUT;
+                    locate_accessible(&state, &target, deadline).await
+                } else {
+                    run_accessible(&state, &target, None).await
+                };
+                if let Err(code) = result {
                     error = Some(code.into());
                     break;
                 }
@@ -388,14 +412,21 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
             WorkflowStep::TypeText { app, frame, role, name, text } => {
                 state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
                 let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
-                if let Err(code) = run_accessible(&state, &target, Some(text)).await {
+                let result = if dry_run {
+                    let deadline = Instant::now() + STEP_TIMEOUT;
+                    locate_accessible(&state, &target, deadline).await
+                } else {
+                    run_accessible(&state, &target, Some(text)).await
+                };
+                if let Err(code) = result {
                     error = Some(code.into());
                     break;
                 }
             }
         }
     }
-    if error.is_none()
+    if !dry_run
+        && error.is_none()
         && let Some(outcome) = workflow.outcome.as_ref().filter(|outcome| outcome.check_foreground)
     {
         let expected = outcome.app.clone();
@@ -406,6 +437,11 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
         }
     }
     let ok = error.is_none();
+    if dry_run {
+        info!("workflow {} dry run: {}", workflow.id, if ok { "targets found" } else { "failed" });
+        state.workflows.finish(ok, error);
+        return;
+    }
     state.life.workflow_outcome(workflow.id, ok, error.clone());
     state.life.journal("workflow_replayed", &serde_json::json!({ "id": workflow.id, "ok": ok, "error": error }));
     if ok {
@@ -465,7 +501,10 @@ pub(crate) fn clean_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>,
             WorkflowStep::TypeText { app, frame, role, name, text } => {
                 let target = ControlTarget { app, frame, role, name };
                 accessibility::validate_target(&target, true)?;
-                if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+                if text.is_empty() {
+                    return Err("workflow_text_missing");
+                }
+                if text.chars().count() > MAX_TEXT_CHARS {
                     return Err("invalid_request");
                 }
                 clean.push(WorkflowStep::TypeText {
@@ -498,7 +537,7 @@ pub(crate) fn clean_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>,
 /// Validates a replay request and starts it in the background. Returns the stable error code
 /// the interface words (`unknown_workflow`, `accessibility_off`, `accessibility_unavailable`,
 /// `privacy_on`, `desktop_sense_off`, `workflow_busy`).
-pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64) -> Result<Workflow, &'static str> {
+pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64, dry_run: bool) -> Result<Workflow, &'static str> {
     let workflow = state.life.workflow(id).ok_or("unknown_workflow")?;
     let settings = state.life.settings();
     if settings.privacy_mode {
@@ -515,7 +554,7 @@ pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64) -> Result<Workflow, &
             return Err("accessibility_unavailable");
         }
     }
-    if !state.workflows.begin(&workflow) {
+    if !state.workflows.begin(&workflow, dry_run) {
         return Err("workflow_busy");
     }
     let state_clone = Arc::clone(state);
@@ -523,20 +562,25 @@ pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64) -> Result<Workflow, &
     // Tauri's runtime is usable from a sync command (which runs on the main thread); a bare
     // `tokio::spawn` there panics with "no reactor running".
     tauri::async_runtime::spawn(async move {
-        run_replay(state_clone, running).await;
+        run_replay(state_clone, running, dry_run).await;
     });
     Ok(workflow)
 }
 
 fn start_replay(state: &Arc<AppState>, id: u64) -> Result<WorkflowsView, CmdError> {
-    begin_replay(state, id).map_err(CmdError::new)?;
+    begin_replay(state, id, false).map_err(CmdError::new)?;
+    Ok(view(state))
+}
+
+fn start_dry_run(state: &Arc<AppState>, id: u64) -> Result<WorkflowsView, CmdError> {
+    begin_replay(state, id, true).map_err(CmdError::new)?;
     Ok(view(state))
 }
 
 /// Starts a replay for the `replay_workflow` skill after the skill's policy and approval have
 /// been settled; the replay itself records its outcome and history in the host.
 pub(crate) fn start_replay_for_skill(state: &Arc<AppState>, id: u64) -> Result<Workflow, &'static str> {
-    begin_replay(state, id)
+    begin_replay(state, id, false)
 }
 
 /// A stable fingerprint of a routine's identity and steps, used to keep a skill approval bound
@@ -680,6 +724,21 @@ pub fn workflow_delete(state: State<'_, Arc<AppState>>, id: u64) -> Result<Workf
 pub fn workflow_replay(state: State<'_, Arc<AppState>>, id: u64) -> Result<WorkflowsView, CmdError> {
     let state_arc = Arc::clone(&state);
     start_replay(&state_arc, id)
+}
+
+/// Checks each target of a routine without activating or typing anything (D-066); the
+/// person starts the live replay afterwards when ready.
+#[tauri::command]
+pub fn workflow_dry_run(state: State<'_, Arc<AppState>>, id: u64) -> Result<WorkflowsView, CmdError> {
+    let state_arc = Arc::clone(&state);
+    start_dry_run(&state_arc, id)
+}
+
+/// Removes a draft prepared from a watched routine.
+#[tauri::command]
+pub fn workflow_draft_dismiss(state: State<'_, Arc<AppState>>, id: u64) -> Result<WorkflowsView, CmdError> {
+    state.life.dismiss_workflow_draft(id);
+    Ok(view(&state))
 }
 
 #[tauri::command]
@@ -1083,6 +1142,60 @@ mod tests {
         assert_eq!(typed.len(), 1);
         assert_eq!((typed[0].0.name.as_str(), typed[0].1.as_str()), ("Title", "Morning notes"));
         assert_eq!(view(&state).workflows[0].successes, 1);
+    }
+
+    #[tokio::test]
+    async fn a_dry_run_checks_each_target_without_acting_and_leaves_no_history() {
+        let (_dir, state) = state();
+        state.life.update_settings(|s| s.senses.accessibility = true).unwrap();
+        let saved = save_in(
+            &state,
+            "Checked",
+            vec![
+                WorkflowStep::Activate { app: "editor".into(), frame: "Notes".into(), role: "button".into(), name: "Save".into() },
+                WorkflowStep::Manual { app: "editor".into(), note: "Check it".into() },
+                WorkflowStep::TypeText {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "text".into(),
+                    name: "Title".into(),
+                    text: "Morning".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+        let controls = vec![
+            accessibility::AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "button".into(),
+                name: "Save".into(),
+                editable: false,
+                secure: false,
+                text: None,
+            },
+            accessibility::AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "text".into(),
+                name: "Title".into(),
+                editable: true,
+                secure: false,
+                text: Some(String::new()),
+            },
+        ];
+        let platform = AccessPlatform::new("editor", "Notes", controls);
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        start_dry_run(&state, id).unwrap();
+        wait_idle(&state).await;
+        let finished = state.workflows.replay();
+        assert_eq!(finished.status, ReplayStatus::Done, "{:?}", finished.error);
+        assert!(finished.dry_run, "the finished view still says it was a dry run");
+        assert!(platform.activated.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "a dry run activates nothing");
+        assert!(platform.typed.lock().unwrap_or_else(|p| p.into_inner()).is_empty(), "a dry run types nothing");
+        let workflow = view(&state).workflows.into_iter().find(|workflow| workflow.id == id).unwrap();
+        assert_eq!((workflow.runs, workflow.successes, workflow.failures), (0, 0, 0), "a check is not a replay");
     }
 
     #[tokio::test]

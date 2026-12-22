@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { api, errorCode, type ReplayView, type Workflow, type WorkflowStep, type WorkflowsView } from "~/lib/api";
+import { api, errorCode, type ReplayView, type Workflow, type WorkflowDraft, type WorkflowStep, type WorkflowsView } from "~/lib/api";
 import { fill, formatDate, formatNumber, formatTime } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -19,12 +19,15 @@ const blankStep = (kind: BuilderKind): BuilderStep => ({ kind, app: "", frame: "
 const builderSteps = ref<BuilderStep[]>([blankStep("open_app"), blankStep("manual")]);
 const confirmingDelete = ref<number | null>(null);
 const editingId = ref<number | null>(null);
+// The draft being edited in the builder, so saving dismisses it (D-066).
+const draftId = ref<number | null>(null);
 let timer: number | undefined;
 let alive = false;
 
 const recording = computed(() => view.value?.recording ?? null);
 const replay = computed<ReplayView | null>(() => view.value?.replay ?? null);
 const workflows = computed<Workflow[]>(() => view.value?.workflows ?? []);
+const drafts = computed<WorkflowDraft[]>(() => view.value?.drafts ?? []);
 const canAddStep = computed(() => builderSteps.value.length < 8);
 
 function errorText(code: string): string {
@@ -130,37 +133,55 @@ function removeStep(index: number): void {
 
 function resetBuilder(): void {
   editingId.value = null;
+  draftId.value = null;
   builderName.value = "";
   builderSteps.value = [blankStep("open_app"), blankStep("manual")];
 }
 
+function toBuilder(step: WorkflowStep): BuilderStep {
+  const mapped = blankStep(step.kind);
+  mapped.app = step.app;
+  switch (step.kind) {
+    case "manual":
+      mapped.note = step.note;
+      break;
+    case "activate":
+      mapped.frame = step.frame;
+      mapped.role = step.role;
+      mapped.name = step.name;
+      break;
+    case "type_text":
+      mapped.frame = step.frame;
+      mapped.role = step.role;
+      mapped.name = step.name;
+      mapped.text = step.text;
+      break;
+    case "open_app":
+      break;
+  }
+  return mapped;
+}
+
 function startEdit(workflow: Workflow): void {
   editingId.value = workflow.id;
+  draftId.value = null;
   builderName.value = workflow.name;
-  builderSteps.value = workflow.steps.map((step) => {
-    const mapped = blankStep(step.kind);
-    mapped.app = step.app;
-    switch (step.kind) {
-      case "manual":
-        mapped.note = step.note;
-        break;
-      case "activate":
-        mapped.frame = step.frame;
-        mapped.role = step.role;
-        mapped.name = step.name;
-        break;
-      case "type_text":
-        mapped.frame = step.frame;
-        mapped.role = step.role;
-        mapped.name = step.name;
-        mapped.text = step.text;
-        break;
-      case "open_app":
-        break;
-    }
-    return mapped;
-  });
+  builderSteps.value = workflow.steps.map(toBuilder);
   error.value = null;
+}
+
+/** Opens a watched draft in the builder; typed text waits for the person to fill in. */
+function editDraft(draft: WorkflowDraft): void {
+  editingId.value = null;
+  draftId.value = draft.id;
+  builderName.value = "";
+  builderSteps.value = draft.steps.map(toBuilder);
+  error.value = null;
+}
+
+function discardDraft(id: number): void {
+  if (draftId.value === id) resetBuilder();
+  void apply(api.workflowDraftDismiss(id));
 }
 
 function cancelEdit(): void {
@@ -189,16 +210,46 @@ function saveRoutine(): void {
     }
   });
   const editing = editingId.value;
+  const draft = draftId.value;
   const work = editing === null
     ? api.workflowSave(builderName.value, steps)
     : api.workflowUpdate(editing, builderName.value, steps);
-  void apply(work).then(() => {
-    if (!error.value) resetBuilder();
-  });
+  busy.value = true;
+  error.value = null;
+  work
+    .then(async (next) => {
+      if (draft !== null) {
+        // The draft became a saved routine: dismiss it so it does not wait twice.
+        try {
+          view.value = await api.workflowDraftDismiss(draft);
+        } catch {
+          view.value = next;
+        }
+      } else {
+        view.value = next;
+      }
+      resetBuilder();
+    })
+    .catch((e) => {
+      error.value = errorText(errorCode(e));
+    })
+    .finally(() => {
+      busy.value = false;
+    });
 }
 
 function startReplay(workflow: Workflow): void {
   void apply(api.workflowReplay(workflow.id));
+}
+
+function startDryRun(workflow: Workflow): void {
+  void apply(api.workflowDryRun(workflow.id));
+}
+
+function runDryRunLive(): void {
+  const id = replay.value?.workflow_id;
+  if (id == null) return;
+  void apply(api.workflowReplay(id));
 }
 
 function continueReplay(): void {
@@ -244,6 +295,7 @@ onUnmounted(() => {
       <h1>{{ t.workflows.title }}</h1>
       <p class="muted">{{ t.workflows.intro }}</p>
       <p class="muted small">{{ t.workflows.privacyNote }}</p>
+      <p class="muted small">{{ t.workflows.watchNote }}</p>
     </header>
 
     <p v-if="loadFailed" class="warn" role="alert">{{ t.workflows.loadFailed }}</p>
@@ -283,7 +335,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="replay && (replay.active || replay.status === 'done' || replay.status === 'failed' || replay.status === 'stopped')" class="card" role="status" aria-live="polite">
-      <h2>{{ t.workflows.replay.title }}: {{ replay.workflow_name ?? "" }}</h2>
+      <h2>{{ replay.dry_run ? t.workflows.dryRun.title : t.workflows.replay.title }}: {{ replay.workflow_name ?? "" }}</h2>
       <p>
         <strong>{{ statusLabel(replay.status) }}</strong>
         <template v-if="replay.total_steps > 0">
@@ -303,16 +355,46 @@ onUnmounted(() => {
         </div>
       </template>
       <template v-else-if="replay.active">
+        <p v-if="replay.dry_run" class="muted small">{{ t.workflows.dryRun.activeHint }}</p>
         <p v-if="replay.current">{{ t.workflows.replay.current }}: {{ stepText(replay.current) }}</p>
         <div class="actions">
           <button type="button" class="link" :disabled="busy" @click="abortReplay">{{ t.workflows.replay.abort }}</button>
         </div>
       </template>
+      <template v-else-if="replay.status === 'done' && replay.dry_run">
+        <p class="ok">{{ t.workflows.dryRun.doneHint }}</p>
+        <div class="actions">
+          <button type="button" class="dry-run-live" :disabled="busy" @click="runDryRunLive">
+            {{ t.workflows.dryRun.startLive }}
+          </button>
+        </div>
+      </template>
       <p v-else-if="replay.status === 'done'" class="ok">{{ t.workflows.replay.doneHint }}</p>
       <p v-else-if="replay.status === 'stopped'" class="muted">{{ t.workflows.replay.stoppedHint }}</p>
+      <p v-else-if="replay.status === 'failed' && replay.dry_run" class="warn">
+        {{ fill(t.workflows.dryRun.failedHint, { reason: replayFailReason(replay.error ?? "internal") }) }}
+      </p>
       <p v-else-if="replay.status === 'failed'" class="warn">
         {{ fill(t.workflows.replay.failedHint, { reason: replayFailReason(replay.error ?? "internal") }) }}
       </p>
+    </div>
+
+    <div v-if="drafts.length > 0" class="card drafts">
+      <h2>{{ t.workflows.drafts.title }}</h2>
+      <p class="muted small">{{ t.workflows.drafts.intro }}</p>
+      <ul class="workflows">
+        <li v-for="draft in drafts" :key="draft.id" class="routine">
+          <ol class="routine-steps">
+            <li v-for="(step, index) in draft.steps" :key="index">{{ stepText(step) }}</li>
+          </ol>
+          <div class="actions">
+            <button type="button" :disabled="busy" @click="editDraft(draft)">{{ t.workflows.drafts.edit }}</button>
+            <button type="button" class="link" :disabled="busy" @click="discardDraft(draft.id)">
+              {{ t.workflows.drafts.discard }}
+            </button>
+          </div>
+        </li>
+      </ul>
     </div>
 
     <div class="card">
@@ -443,6 +525,14 @@ onUnmounted(() => {
               @click="startReplay(workflow)"
             >
               {{ t.workflows.list.replay }}
+            </button>
+            <button
+              type="button"
+              class="dry-run"
+              :disabled="busy || !!replay?.active"
+              @click="startDryRun(workflow)"
+            >
+              {{ t.workflows.dryRun.button }}
             </button>
             <template v-if="confirmingDelete === workflow.id">
               <span class="small">{{ t.workflows.list.confirmDelete }}</span>

@@ -62,6 +62,8 @@ const COMMANDS: &[&str] = &[
     "workflow_replay",
     "workflow_replay_continue",
     "workflow_replay_abort",
+    "workflow_dry_run",
+    "workflow_draft_dismiss",
     "mcp_state",
     "mcp_refresh",
     "mcp_set_enabled",

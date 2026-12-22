@@ -4,6 +4,7 @@
 //! This is deliberately application-level. Inside-application keystrokes and clicks
 //! need a permissioned accessibility adapter and are a separate milestone.
 
+use crate::learning::Learning;
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 
@@ -159,11 +160,160 @@ fn clean_typed_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>> {
     Ok(clean)
 }
 
+/// A routine draft prepared from a watched shape (D-066), waiting on the Workflows page for
+/// the person to review, name and fill in any text before saving. Steps carry semantic
+/// locators only: a typed field's text is left empty for the person to supply.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowDraft {
+    pub id: u64,
+    pub steps: Vec<WorkflowStep>,
+    pub created_at: f64,
+}
+
+/// Most drafts kept at once; the oldest is dropped beyond this.
+pub const MAX_DRAFTS: usize = 5;
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Workflows {
     pub items: Vec<Workflow>,
+    /// Drafts offered from what he watched, not yet saved as routines.
+    pub drafts: Vec<WorkflowDraft>,
+    /// Shapes learned from watching accessible semantic actions.
+    pub learning: Learning,
     next_id: u64,
+    draft_next_id: u64,
+}
+
+/// A canonical key for a shape or routine: its semantic steps without any typed text, so a
+/// watched shape matches a saved routine or draft whose text the person filled in later.
+pub fn shape_key(steps: &[WorkflowStep]) -> String {
+    let semantic: Vec<serde_json::Value> = steps
+        .iter()
+        .map(|step| match step {
+            WorkflowStep::OpenApp { app } => serde_json::json!(["open_app", app.trim()]),
+            WorkflowStep::Activate { app, frame, role, name } => {
+                serde_json::json!(["activate", app.trim(), frame.trim(), role.trim(), name.trim()])
+            }
+            WorkflowStep::TypeText { app, frame, role, name, .. } => {
+                serde_json::json!(["type_text", app.trim(), frame.trim(), role.trim(), name.trim()])
+            }
+            WorkflowStep::Manual { app, note } => serde_json::json!(["manual", app.trim(), note.trim()]),
+        })
+        .collect();
+    serde_json::to_string(&semantic).unwrap_or_default()
+}
+
+const MAX_DRAFT_APP_CHARS: usize = 120;
+const MAX_DRAFT_FRAME_CHARS: usize = 120;
+const MAX_DRAFT_ROLE_CHARS: usize = 60;
+const MAX_DRAFT_NAME_CHARS: usize = 240;
+
+/// Validates steps that came from watching or from the person's draft editor: two to eight
+/// steps, real locators, no password field, and two distinct apps for an app-only shape. A
+/// typed field's text may be empty here (the person fills it in before saving a routine).
+pub(crate) fn clean_draft_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>, &'static str> {
+    if steps.len() < 2 || steps.len() > MAX_STEPS {
+        return Err("workflow_too_short");
+    }
+    let field = |value: &str, max: usize| {
+        let trimmed = value.trim();
+        !trimmed.is_empty() && trimmed.chars().count() <= max && !trimmed.chars().any(char::is_control)
+    };
+    let mut clean: Vec<WorkflowStep> = Vec::new();
+    for step in steps {
+        match step {
+            WorkflowStep::OpenApp { app } => {
+                let app = app.trim();
+                if !field(app, MAX_DRAFT_APP_CHARS) {
+                    return Err("invalid_request");
+                }
+                if clean.last() == Some(&WorkflowStep::OpenApp { app: app.to_string() }) {
+                    continue;
+                }
+                clean.push(WorkflowStep::OpenApp { app: app.to_string() });
+            }
+            WorkflowStep::Activate { app, frame, role, name } => {
+                if !field(&app, MAX_DRAFT_APP_CHARS)
+                    || !field(&frame, MAX_DRAFT_FRAME_CHARS)
+                    || !field(&role, MAX_DRAFT_ROLE_CHARS)
+                    || !field(&name, MAX_DRAFT_NAME_CHARS)
+                {
+                    return Err("invalid_request");
+                }
+                let lower = role.to_lowercase();
+                if lower.contains("password") || lower.contains("passwd") {
+                    return Err("invalid_request");
+                }
+                let step = WorkflowStep::Activate {
+                    app: app.trim().to_string(),
+                    frame: frame.trim().to_string(),
+                    role: role.trim().to_string(),
+                    name: name.trim().to_string(),
+                };
+                if clean.last() == Some(&step) {
+                    continue;
+                }
+                clean.push(step);
+            }
+            WorkflowStep::TypeText { app, frame, role, name, text } => {
+                if !field(&app, MAX_DRAFT_APP_CHARS)
+                    || !field(&frame, MAX_DRAFT_FRAME_CHARS)
+                    || !field(&role, MAX_DRAFT_ROLE_CHARS)
+                    || !field(&name, MAX_DRAFT_NAME_CHARS)
+                {
+                    return Err("invalid_request");
+                }
+                let lower = role.to_lowercase();
+                if lower.contains("password") || lower.contains("passwd") {
+                    return Err("invalid_request");
+                }
+                if text.chars().count() > MAX_TEXT_CHARS {
+                    return Err("invalid_request");
+                }
+                let (app, frame, role, name) = (app.trim(), frame.trim(), role.trim(), name.trim());
+                if let Some(WorkflowStep::TypeText { app: a, frame: f, role: r, name: n, .. }) = clean.last()
+                    && a == app
+                    && f == frame
+                    && r == role
+                    && n == name
+                {
+                    continue;
+                }
+                clean.push(WorkflowStep::TypeText {
+                    app: app.to_string(),
+                    frame: frame.to_string(),
+                    role: role.to_string(),
+                    name: name.to_string(),
+                    text,
+                });
+            }
+            WorkflowStep::Manual { app, note } => {
+                if !field(&app, MAX_DRAFT_APP_CHARS) || note.trim().is_empty() || note.chars().count() > MAX_NOTE_CHARS {
+                    return Err("invalid_request");
+                }
+                clean.push(WorkflowStep::Manual { app: app.trim().to_string(), note: note.trim().to_string() });
+            }
+        }
+    }
+    if clean.len() < 2 || clean.len() > MAX_STEPS {
+        return Err("workflow_too_short");
+    }
+    if clean.iter().all(|step| matches!(step, WorkflowStep::OpenApp { .. })) {
+        let mut apps: Vec<String> = clean
+            .iter()
+            .filter_map(|step| match step {
+                WorkflowStep::OpenApp { app } => Some(app.to_lowercase()),
+                _ => None,
+            })
+            .collect();
+        apps.sort();
+        apps.dedup();
+        if apps.len() < 2 {
+            return Err("workflow_too_short");
+        }
+    }
+    Ok(clean)
 }
 
 impl Workflows {
@@ -233,6 +383,45 @@ impl Workflows {
         workflow.context = context;
         workflow.outcome = outcome;
         Ok(workflow.clone())
+    }
+
+    /// Adds a draft from a watched shape, or returns the identical draft already waiting.
+    /// `None` when a saved routine already has this shape or the steps are not a valid draft.
+    pub fn add_draft(&mut self, steps: Vec<WorkflowStep>, now: f64) -> Result<Option<WorkflowDraft>, &'static str> {
+        let clean = clean_draft_steps(steps)?;
+        let key = shape_key(&clean);
+        if self.has_shape(&key) && self.drafts.iter().all(|draft| shape_key(&draft.steps) != key) {
+            return Ok(None);
+        }
+        if let Some(existing) = self.drafts.iter().find(|draft| shape_key(&draft.steps) == key) {
+            return Ok(Some(existing.clone()));
+        }
+        self.draft_next_id += 1;
+        let draft = WorkflowDraft { id: self.draft_next_id, steps: clean, created_at: now };
+        self.drafts.push(draft.clone());
+        while self.drafts.len() > MAX_DRAFTS {
+            self.drafts.remove(0);
+        }
+        Ok(Some(draft))
+    }
+
+    pub fn dismiss_draft(&mut self, id: u64) -> bool {
+        let before = self.drafts.len();
+        self.drafts.retain(|draft| draft.id != id);
+        self.drafts.len() != before
+    }
+
+    /// Whether a saved routine or a waiting draft already has this semantic shape.
+    pub fn has_shape(&self, key: &str) -> bool {
+        self.items.iter().any(|workflow| shape_key(&workflow.steps) == key) || self.drafts.iter().any(|draft| shape_key(&draft.steps) == key)
+    }
+
+    pub fn learning(&self) -> &Learning {
+        &self.learning
+    }
+
+    pub fn learning_mut(&mut self) -> &mut Learning {
+        &mut self.learning
     }
 
     pub fn list(&self) -> &[Workflow] {
@@ -599,5 +788,63 @@ mod tests {
         assert!(w.context.apps.is_empty());
         assert!(w.outcome.is_none());
         assert!(w.history.is_empty());
+    }
+    #[test]
+    fn a_watched_shape_becomes_a_draft_with_text_left_for_the_person() {
+        let mut workflows = Workflows::default();
+        let steps = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Invoices".into(),
+                role: "text".into(),
+                name: "Reference".into(),
+                text: String::new(),
+            },
+        ];
+        let draft = workflows.add_draft(steps.clone(), 100.0).unwrap().expect("a draft");
+        assert_eq!(draft.id, 1);
+        assert_eq!(draft.steps, steps);
+        // The same shape returns the same draft rather than a second one.
+        let again = workflows.add_draft(steps, 200.0).unwrap().expect("the same draft");
+        assert_eq!(again.id, draft.id);
+        assert_eq!(workflows.drafts.len(), 1);
+        // The draft key ignores typed text: saving a routine with a filled value matches.
+        let mut saved_steps = draft.steps.clone();
+        if let Some(WorkflowStep::TypeText { text, .. }) = saved_steps.last_mut() {
+            *text = "INV-42".into();
+        }
+        workflows.record_steps("Invoices", saved_steps, 300.0).unwrap();
+        assert!(workflows.has_shape(&shape_key(&draft.steps)));
+        assert_eq!(shape_key(&draft.steps), shape_key(&workflows.items[0].steps));
+        assert!(workflows.dismiss_draft(draft.id));
+        assert!(!workflows.dismiss_draft(draft.id));
+    }
+
+    #[test]
+    fn invalid_shapes_and_duplicate_drafts_are_refused_or_collapsed() {
+        let mut workflows = Workflows::default();
+        assert_eq!(workflows.add_draft(vec![WorkflowStep::OpenApp { app: "browser".into() }], 0.0), Err("workflow_too_short"));
+        let single = vec![WorkflowStep::OpenApp { app: "browser".into() }, WorkflowStep::OpenApp { app: "browser".into() }];
+        assert_eq!(workflows.add_draft(single, 0.0), Err("workflow_too_short"), "one app alone is not a routine");
+        let password = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Login".into(),
+                role: "password".into(),
+                name: "Password".into(),
+                text: String::new(),
+            },
+        ];
+        assert_eq!(workflows.add_draft(password, 0.0), Err("invalid_request"), "a password field is refused");
+        let repeated = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText { app: "browser".into(), frame: "F".into(), role: "text".into(), name: "A".into(), text: String::new() },
+            WorkflowStep::TypeText { app: "browser".into(), frame: "F".into(), role: "text".into(), name: "A".into(), text: String::new() },
+            WorkflowStep::OpenApp { app: "editor".into() },
+        ];
+        let draft = workflows.add_draft(repeated, 0.0).unwrap().unwrap();
+        assert_eq!(draft.steps.len(), 3, "consecutive duplicates and same target collapse");
     }
 }

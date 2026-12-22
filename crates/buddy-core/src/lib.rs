@@ -10,6 +10,7 @@
 
 pub mod behavior;
 pub mod language;
+pub mod learning;
 pub mod model;
 pub mod mood;
 pub mod needs;

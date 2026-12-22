@@ -68,6 +68,19 @@ fn notices_action_with(
         return Ok(view(state));
     }
     let notice = state.life.notice(key).ok_or_else(|| CmdError::new("unknown_notice"))?;
+    if notice.kind == NoticeKind::WorkflowOffer {
+        let answer = match action {
+            "yes" => Answer::Yes,
+            "always" => Answer::Always,
+            "not_now" => Answer::No,
+            "never" => Answer::Never,
+            _ => return Err(CmdError::new("unknown_action")),
+        };
+        let id = notice.data["id"].as_str().unwrap_or_default().to_string();
+        let shape = notice.data["shape"].as_str().unwrap_or_default().to_string();
+        state.life.answer_workflow_offer(key, &id, &shape, answer);
+        return Ok(view(state));
+    }
     match action {
         "later" => {
             state.life.notice_later(key);
@@ -325,5 +338,74 @@ mod tests {
         assert!(view.notices.is_empty(), "never removes the card");
         let journal = state.life.recent_journal(20).unwrap();
         assert!(journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "never"), "{journal:?}");
+    }
+    #[test]
+    fn a_workflow_offer_yes_prepares_a_draft_and_never_installs_or_runs_anything() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        state
+            .life
+            .update_settings(|settings| {
+                settings.senses.accessibility = true;
+                settings.senses.context = true;
+                settings.senses.desktop = true;
+            })
+            .unwrap();
+        let steps = vec![
+            buddy_core::workflow::WorkflowStep::OpenApp { app: "browser".into() },
+            buddy_core::workflow::WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Invoices".into(),
+                role: "text".into(),
+                name: "Reference".into(),
+                text: String::new(),
+            },
+        ];
+        let base = crate::life::now();
+        for index in 0..5u32 {
+            let at = base + 86_400.0 * f64::from(if index >= 3 { 1 } else { 0 }) + f64::from(index) * 400.0;
+            state.life.learn_shape_at_for_test(steps.clone(), at);
+        }
+        let (notices, _unread, _quiet) = state.life.notices();
+        let card = notices.iter().find(|notice| notice.kind == NoticeKind::WorkflowOffer).expect("a workflow offer card");
+        let key = card.key.clone();
+        let opener = TestOpener::new();
+        let view = notices_action_with(&state, &key, "yes", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer), "the card is gone");
+        let drafts = state.life.workflow_drafts();
+        assert_eq!(drafts.len(), 1, "a draft waits on the Workflows page");
+        assert_eq!(drafts[0].steps, steps);
+        assert!(state.life.workflows().is_empty(), "nothing was saved or run");
+        assert!(opener.opened().is_empty() && opener.paths().is_empty(), "no app or file was opened");
+    }
+
+    #[test]
+    fn a_workflow_offer_never_prepares_nothing_and_clears_the_card() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        state
+            .life
+            .update_settings(|settings| {
+                settings.senses.accessibility = true;
+                settings.senses.context = true;
+                settings.senses.desktop = true;
+            })
+            .unwrap();
+        let steps = vec![
+            buddy_core::workflow::WorkflowStep::OpenApp { app: "browser".into() },
+            buddy_core::workflow::WorkflowStep::OpenApp { app: "editor".into() },
+        ];
+        let base = crate::life::now();
+        for index in 0..5u32 {
+            let at = base + 86_400.0 * f64::from(if index >= 3 { 1 } else { 0 }) + f64::from(index) * 400.0;
+            state.life.learn_shape_at_for_test(steps.clone(), at);
+        }
+        let (notices, _unread, _quiet) = state.life.notices();
+        let card = notices.iter().find(|notice| notice.kind == NoticeKind::WorkflowOffer).expect("a workflow offer card");
+        let key = card.key.clone();
+        let opener = TestOpener::new();
+        let view = notices_action_with(&state, &key, "never", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer));
+        assert!(state.life.workflow_drafts().is_empty(), "never prepares nothing");
     }
 }

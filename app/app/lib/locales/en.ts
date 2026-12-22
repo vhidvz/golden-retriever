@@ -235,6 +235,10 @@ export const en = {
       user_back: "You came back",
       offer_unavailable: "He wanted to help, but could not",
       reflection_ran: "He reflected on the day",
+      shape_noticed: "He noticed a routine in your apps",
+      workflow_offer_made: "He offered to prepare a routine draft",
+      workflow_offer_answered: "He offered a routine draft, and you answered",
+      workflow_draft: "A routine draft is ready to review",
     } as Record<string, string>,
     exportTitle: "Export",
     exportIntro: "Everything he holds, written as a JSON file on this computer.",
@@ -637,6 +641,7 @@ export const en = {
     title: "Workflows",
     intro: "Record a routine across apps, or build one with steps you do yourself. Keys, clicks and clipboard text are never recorded.",
     privacyNote: "Do not put passwords or secrets in a routine's name, app names, typed text or step notes. Routines are saved on this computer and included in your export.",
+    watchNote: "When the Accessibility and Typing context senses are on, he also watches app switches and edits to allowed fields for a routine to prepare as a draft. Typed text is never stored.",
     loadFailed: "Your routines could not be read. Try again in a moment.",
     record: {
       title: "Record a routine",
@@ -650,6 +655,20 @@ export const en = {
       apps: "{n} apps noted so far",
       hint: "Switch between apps now. Keys, clicks and clipboard text are never recorded.",
       needsSenses: "Turn on the Desktop sense and leave privacy mode to record.",
+    },
+    drafts: {
+      title: "Drafts from what he watched",
+      intro: "He noticed a routine in your apps. Review each step, fill in anything to type, name it and save it; nothing runs until you run it.",
+      edit: "Open in editor",
+      discard: "Discard",
+    },
+    dryRun: {
+      title: "Checking",
+      button: "Dry run",
+      activeHint: "Checking each target; nothing is activated or typed yet.",
+      doneHint: "Every target was checked. Start it live when you are ready.",
+      failedHint: "A target could not be checked: {reason}",
+      startLive: "Run it live",
     },
     builder: {
       title: "Build a routine",
@@ -753,6 +772,7 @@ export const en = {
       app_open_failed: "The application could not be opened.",
       outcome_not_met: "The routine finished, but the intended app was not in front at the end.",
       invalid_request: "Something is missing from that routine.",
+      workflow_text_missing: "Fill in the text to type for every typing step.",
     } as Record<string, string>,
   },
   apps: {
@@ -869,6 +889,14 @@ export const en = {
       notNow: "Not now",
       never: "Don't ask again",
     },
+    workflowOffer: {
+      title: "I noticed a routine",
+      body: "You often do this: {steps}. Shall I prepare a draft on the Workflows page for you to review?",
+      yes: "Prepare a draft",
+      always: "Always prepare it",
+      notNow: "Not now",
+      never: "Don't ask again",
+    },
     error: { title: "Something went wrong", body: "Try again in a moment." },
   },
   senses: {
@@ -893,8 +921,8 @@ export const en = {
       screen: "Look at the screen on request and during a desktop task.",
       camera: "Presence and a one-shot look at the webcam.",
       microphone: "Hear short speech snippets and transcribe them locally.",
-      accessibility: "Focused control and accessible workflow steps inside apps.",
-      context: "A short note about the focused editable text: app, kind and counts, never the text.",
+      accessibility: "Focused control, accessible workflow steps, and learning routine drafts from repeated accessible actions.",
+      context: "A short note about the focused editable text (app, kind, counts), also used to notice typing while watching routines; the text is never stored.",
       glances: "Automatic screen summaries with the local vision model.",
     } as Record<string, string>,
     accessibilityContext: {

@@ -448,6 +448,7 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
     if !want_focus && !want_context {
         state.senses.clear_focused_control();
         state.life.clear_context_note();
+        state.watch.lock().unwrap_or_else(|p| p.into_inner()).reset();
         *last_note = None;
         return;
     }
@@ -464,14 +465,38 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
                 Ok(())
             }
         };
+        let app = platform.focus_app();
         // Only the context sense asks the adapter to read the field's text.
-        platform.focused_control(want_context, &check)
+        let control = platform.focused_control(want_context, &check);
+        (app, control)
     })
     .await;
-    let control = match sample {
-        Ok(Ok(control)) => control,
-        _ => None,
+    let (app, control_result) = match sample {
+        Ok(pair) => pair,
+        Err(_) => (None, Err("accessibility_unavailable")),
     };
+    let blocked = matches!(control_result, Err("blocked_target"));
+    let control = control_result.as_ref().ok().and_then(|control| control.as_ref());
+    // Watching routine shapes (D-066): semantic app switches and edited allowed fields. It
+    // needs both the accessibility and the typing context senses; a field's text is read only
+    // while the context sense is on, and is hashed and dropped in the tracker. A refused
+    // window feeds nothing.
+    if want_focus && want_context {
+        let now = crate::life::now();
+        let finished = {
+            let mut tracker = state.watch.lock().unwrap_or_else(|p| p.into_inner());
+            tracker.sample(crate::watch::Sample {
+                app: if blocked { None } else { app.as_deref() },
+                control: if blocked { None } else { control },
+                now,
+            })
+        };
+        for shape in finished {
+            state.life.learn_workflow_shape(shape);
+        }
+    } else {
+        state.watch.lock().unwrap_or_else(|p| p.into_inner()).reset();
+    }
     let Some(control) = control else {
         state.senses.clear_focused_control();
         state.life.clear_context_note();
@@ -487,7 +512,7 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
     } else {
         state.senses.clear_focused_control();
     }
-    if want_context && let Some((kind, words, chars)) = accessibility::context_sample(&control) {
+    if want_context && let Some((kind, words, chars)) = accessibility::context_sample(control) {
         let mut hasher = DefaultHasher::new();
         control.app.hash(&mut hasher);
         control.name.hash(&mut hasher);
@@ -862,6 +887,9 @@ mod tests {
         fn foreground(&self) -> Option<Foreground> {
             Some(Foreground { app: "editor".into(), title: "Notes".into() })
         }
+        fn focus_app(&self) -> Option<String> {
+            Some("editor".into())
+        }
         fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
             Ok(())
         }
@@ -1084,6 +1112,112 @@ mod tests {
         })
         .unwrap();
         assert!(state.life.sense_glance("a browser").is_empty());
+    }
+
+    struct BlockedPlatform;
+
+    impl Platform for BlockedPlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            Some(Foreground { app: "gnome-terminal".into(), title: "Terminal".into() })
+        }
+        fn focus_app(&self) -> Option<String> {
+            Some("gnome-terminal".into())
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+        fn accessibility_available(&self) -> bool {
+            true
+        }
+        fn focused_control(
+            &self,
+            _read_text: bool,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            check()?;
+            let Some(foreground) = self.foreground() else { return Err("unknown_target") };
+            crate::senses::accessibility::guard_target(&foreground.app, &foreground.title)?;
+            Err("blocked_target")
+        }
+    }
+
+    #[tokio::test]
+    async fn the_accessibility_tick_feeds_nothing_from_a_refused_window_and_needs_both_senses() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        state.senses.set_platform(Arc::new(BlockedPlatform) as Arc<dyn Platform>);
+        save_settings(&state, |settings| {
+            settings.senses.accessibility = true;
+            settings.senses.context = true;
+        })
+        .unwrap();
+        let mut last_note = None;
+        accessibility_tick(&state, &mut last_note).await;
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.watch.lock().unwrap_or_else(|p| p.into_inner()).pending_len(), 0, "a terminal feeds nothing");
+        // With the context sense off, allowed typing is not watched either.
+        let platform = AccessibilityPlatform::new("");
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        save_settings(&state, |settings| settings.senses.context = false).unwrap();
+        accessibility_tick(&state, &mut last_note).await;
+        *platform.control.lock().unwrap() = Some(crate::senses::accessibility::AccessibleControl {
+            app: "editor".into(),
+            frame: "Notes".into(),
+            role: "text".into(),
+            name: "Title".into(),
+            editable: true,
+            secure: false,
+            text: Some("hello".into()),
+        });
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.watch.lock().unwrap_or_else(|p| p.into_inner()).pending_len(), 0, "the context sense gates the watch");
+    }
+
+    #[tokio::test]
+    async fn the_accessibility_tick_watches_allowed_typing_and_privacy_clears_it() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        let platform = AccessibilityPlatform::new("");
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        save_settings(&state, |settings| {
+            settings.senses.accessibility = true;
+            settings.senses.context = true;
+        })
+        .unwrap();
+        let mut last_note = None;
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.watch.lock().unwrap_or_else(|p| p.into_inner()).pending_len(), 0, "no typing yet");
+        *platform.control.lock().unwrap() = Some(crate::senses::accessibility::AccessibleControl {
+            app: "editor".into(),
+            frame: "Notes".into(),
+            role: "text".into(),
+            name: "Title".into(),
+            editable: true,
+            secure: false,
+            text: Some("hello".into()),
+        });
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(
+            state.watch.lock().unwrap_or_else(|p| p.into_inner()).pending_len(),
+            2,
+            "the opened app and the edited field became pending semantic steps"
+        );
+        save_settings(&state, |settings| settings.privacy_mode = true).unwrap();
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.watch.lock().unwrap_or_else(|p| p.into_inner()).pending_len(), 0, "privacy clears the watched shape");
     }
 
     #[tokio::test]

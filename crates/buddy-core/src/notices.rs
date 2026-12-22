@@ -7,6 +7,7 @@
 
 use crate::model::Activity;
 use crate::needs::Needs;
+use crate::workflow::WorkflowStep;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -38,6 +39,8 @@ pub enum NoticeKind {
     Proposal,
     Result,
     Offer,
+    /// An offer to prepare a workflow draft from a watched routine (D-066).
+    WorkflowOffer,
     Error,
 }
 
@@ -67,6 +70,17 @@ pub struct NoticeInput {
     pub welcome_back: bool,
     #[serde(default)]
     pub offer: Option<OfferInput>,
+    #[serde(default)]
+    pub workflow_offer: Option<WorkflowOfferInput>,
+}
+
+/// An offer to prepare a draft routine from a watched shape (D-066). The steps are semantic
+/// locators; no typed text is ever carried.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct WorkflowOfferInput {
+    pub id: String,
+    pub shape: String,
+    pub steps: Vec<WorkflowStep>,
 }
 
 /// His own idea, waiting for the person's answer.
@@ -144,6 +158,30 @@ impl NoticeBoard {
             }
         }
 
+        let waiting_draft = input.workflow_offer.as_ref().map(|offer| format!("workflow-offer-{}", offer.id));
+        let stale_drafts: Vec<String> = self
+            .notices
+            .iter()
+            .filter(|notice| notice.kind == NoticeKind::WorkflowOffer && Some(&notice.key) != waiting_draft.as_ref())
+            .map(|notice| notice.key.clone())
+            .collect();
+        for key in stale_drafts {
+            changed |= self.remove(&key);
+        }
+        if let Some(offer) = &input.workflow_offer {
+            let key = format!("workflow-offer-{}", offer.id);
+            if !self.has(&key) && input.user_here && input.activity != Activity::Sleep && !input.quiet {
+                changed |= self.push(Notice {
+                    key,
+                    kind: NoticeKind::WorkflowOffer,
+                    created: now,
+                    read: false,
+                    quiet: false,
+                    data: json!({ "id": offer.id, "shape": offer.shape, "steps": offer.steps }),
+                });
+            }
+        }
+
         for (name, threshold, _, supplied_by) in NEEDS {
             let key = format!("need-{name}");
             let value = need_value(input, name);
@@ -206,7 +244,7 @@ impl NoticeBoard {
         for notice in &self.notices {
             match notice.kind {
                 NoticeKind::Need => need += 1,
-                NoticeKind::Offer => offer += 1,
+                NoticeKind::Offer | NoticeKind::WorkflowOffer => offer += 1,
                 NoticeKind::Proposal => proposal += 1,
                 NoticeKind::Result => result += 1,
                 NoticeKind::Error => error += 1,
@@ -374,6 +412,7 @@ mod tests {
             water_out: false,
             welcome_back: false,
             offer: None,
+            workflow_offer: None,
         }
     }
 
@@ -495,6 +534,38 @@ mod tests {
         assert!(restored.seen());
         assert_eq!(restored.unread(), 0);
         assert!(!restored.seen(), "nothing left to mark");
+    }
+
+    #[test]
+    fn a_workflow_offer_card_appears_with_its_semantic_steps_and_clears_when_answered() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        let steps = vec![
+            WorkflowStep::OpenApp { app: "browser".into() },
+            WorkflowStep::TypeText {
+                app: "browser".into(),
+                frame: "Invoices".into(),
+                role: "text".into(),
+                name: "Reference".into(),
+                text: String::new(),
+            },
+        ];
+        state.workflow_offer = Some(WorkflowOfferInput { id: "42".into(), shape: "shape-1".into(), steps: steps.clone() });
+        assert!(board.update(&state, 1.0));
+        assert_eq!(keys(&board), ["workflow-offer-42"]);
+        let card = &board.notices()[0];
+        assert_eq!(card.kind, NoticeKind::WorkflowOffer);
+        assert_eq!(card.data["shape"], "shape-1");
+        assert_eq!(card.data["steps"], json!(steps));
+        // Quiet, away or asleep keeps the card off the board.
+        state.workflow_offer = Some(WorkflowOfferInput { id: "43".into(), shape: "shape-2".into(), steps });
+        state.quiet = true;
+        assert!(board.update(&state, 2.0));
+        assert!(board.notices().is_empty(), "the stale offer card left and quiet holds the new one");
+        state.quiet = false;
+        state.workflow_offer = None;
+        assert!(!board.update(&state, 3.0), "nothing left to change");
+        assert!(board.notices().is_empty());
     }
 
     #[test]

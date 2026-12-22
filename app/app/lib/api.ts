@@ -472,10 +472,20 @@ export interface ReplayView {
   total_steps: number;
   current: WorkflowStep | null;
   error: string | null;
+  /** True while each target is only checked and nothing is activated or typed (D-066). */
+  dry_run: boolean;
+}
+
+/** A draft routine prepared from a watched shape; typed fields wait for the person's text. */
+export interface WorkflowDraft {
+  id: number;
+  steps: WorkflowStep[];
+  created_at: number;
 }
 
 export interface WorkflowsView {
   workflows: Workflow[];
+  drafts: WorkflowDraft[];
   recording: RecordingView | null;
   replay: ReplayView;
 }
@@ -490,7 +500,7 @@ export interface HelperPreview {
   verify: string[] | null;
 }
 
-export type NoticeKind = "need" | "welcome_back" | "proposal" | "result" | "offer" | "error";
+export type NoticeKind = "need" | "welcome_back" | "proposal" | "result" | "offer" | "workflow_offer" | "error";
 
 /** One card on the notice board, with structured data the page words. */
 export interface Notice {
@@ -859,6 +869,8 @@ export const api = {
   workflowReplay: (id: number) => invoke<WorkflowsView>("workflow_replay", { id }),
   workflowReplayContinue: () => invoke<WorkflowsView>("workflow_replay_continue"),
   workflowReplayAbort: () => invoke<WorkflowsView>("workflow_replay_abort"),
+  workflowDryRun: (id: number) => invoke<WorkflowsView>("workflow_dry_run", { id }),
+  workflowDraftDismiss: (id: number) => invoke<WorkflowsView>("workflow_draft_dismiss", { id }),
 
   mcpState: () => invoke<McpView>("mcp_state"),
   mcpRefresh: () => invoke<McpView>("mcp_refresh"),

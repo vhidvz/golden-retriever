@@ -79,6 +79,22 @@ const WELCOME = {
   data: { digest: { need: 2, offer: 1, proposal: 1, result: 0, error: 1, total: 5, waiting: 4 } },
 };
 
+const WORKFLOW_OFFER = {
+  key: "workflow-offer-42",
+  kind: "workflow_offer",
+  created: NOW - 8,
+  read: false,
+  quiet: false,
+  data: {
+    id: "42",
+    shape: "shape-1",
+    steps: [
+      { kind: "open_app", app: "browser" },
+      { kind: "type_text", app: "browser", frame: "Invoices", role: "text", name: "Reference", text: "" },
+    ],
+  },
+};
+
 const OFFER = {
   key: "offer-9",
   kind: "offer",
@@ -291,6 +307,46 @@ describe("Notices", () => {
     expect(card.text()).toContain("در مدتی که نبودید: ۲ یادآوری مراقبت، ۱ ایده.");
     expect(card.text()).toContain("در انتظار شما: ۳.");
     expect(card.text()).not.toContain("While you were out");
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+
+  it("shows a workflow-draft offer as a plain storyboard and sends each answer", async () => {
+    apiMock.noticesList.mockResolvedValue(view([WORKFLOW_OFFER]));
+    apiMock.noticesSeen.mockResolvedValue(view([WORKFLOW_OFFER]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "I noticed a routine");
+    expect(card.text()).toContain("You often do this: Bring browser forward, Type in Reference in browser.");
+    expect(card.findAll("button").map((button) => button.text())).toEqual([
+      "Prepare a draft",
+      "Always prepare it",
+      "Not now",
+      "Don't ask again",
+    ]);
+    await card.findAll("button").find((button) => button.text() === "Prepare a draft")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("workflow-offer-42", "yes");
+    wrapper.unmount();
+  });
+
+  it("shows the workflow-draft offer in Persian", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.noticesList.mockResolvedValue(view([WORKFLOW_OFFER]));
+    apiMock.noticesSeen.mockResolvedValue(view([WORKFLOW_OFFER]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+    expect(document.documentElement.dir).toBe("rtl");
+    const card = notice(wrapper, "یک روال دیدم");
+    expect(card.text()).toContain("این کار را زیاد انجام می‌دهید:");
+    expect(card.findAll("button").map((button) => button.text())).toEqual([
+      "یک پیش‌نویس آماده کن",
+      "همیشه آماده کن",
+      "الان نه",
+      "دیگر نپرس",
+    ]);
     wrapper.unmount();
     await setLanguage("English");
   });
