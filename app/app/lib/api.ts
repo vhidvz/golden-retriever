@@ -194,6 +194,29 @@ export interface AboutYou {
   together: Together;
 }
 
+/** One note from a reflection: what he noticed, its evidence and a confidence word. */
+export interface ReflectionNote {
+  id: number;
+  text: string;
+  evidence: string;
+  confidence: string;
+  created_at: number;
+  updated_at: number;
+  seen: number;
+}
+
+/** The reflection state: the nightly switch, local model, notes and readiness. */
+export interface ReflectionView {
+  enabled: boolean;
+  model: string | null;
+  models: string[];
+  notes: ReflectionNote[];
+  last_run_at: number | null;
+  last_run_added: number | null;
+  running: boolean;
+  blocker: string | null;
+}
+
 export interface ExportResult {
   path: string;
 }
@@ -773,6 +796,12 @@ export const api = {
   memoriesList: () => invoke<MemoryView[]>("memories_list"),
   memoryForget: (id: number) => invoke<boolean>("memory_forget", { id }),
   aboutYou: () => invoke<AboutYou>("about_you"),
+  reflectionState: () => invoke<ReflectionView>("reflection_state"),
+  reflectionSetEnabled: (on: boolean) => invoke<ReflectionView>("reflection_set_enabled", { on }),
+  reflectionSetModel: (model: string) => invoke<ReflectionView>("reflection_set_model", { model }),
+  reflectionRun: () => invoke<ReflectionView>("reflection_run"),
+  reflectionForgetNote: (id: number) => invoke<ReflectionView>("reflection_forget_note", { id }),
+  reflectionEditNote: (id: number, text: string) => invoke<ReflectionView>("reflection_edit_note", { id, text }),
   journalList: (limit: number) => invoke<JournalRow[]>("journal_list", { limit }),
   exportData: () => invoke<ExportResult>("export_data"),
   /**

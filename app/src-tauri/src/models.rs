@@ -174,6 +174,31 @@ pub(crate) async fn ensure_refreshed(state: &AppState) {
     }
 }
 
+/// Refreshes only the local runtime's state and model list, leaving the gateway cache alone.
+/// The reflection page and its nightly run use local models only and never touch a gateway.
+pub(crate) async fn refresh_local(state: &AppState) {
+    let ai = &state.ai;
+    let (version, models) = tokio::join!(ai.local.version(), ai.local.models());
+    let mut cache = ai.cache();
+    match version {
+        Ok(v) => {
+            cache.local_running = Some(true);
+            cache.local_version = Some(v);
+        }
+        Err(e) => {
+            info!("local runtime: {e}");
+            cache.local_running = Some(false);
+            cache.local_version = None;
+        }
+    }
+    cache.local_models = models.unwrap_or_default();
+}
+
+/// Whether the local runtime answered its last check.
+pub(crate) fn local_running(state: &AppState) -> bool {
+    state.ai.cache().local_running == Some(true)
+}
+
 /// Whether a route is usable right now (the same availability rule every model call uses).
 pub(crate) fn route_ready(state: &AppState, route: Route) -> bool {
     let connections = state.connections();
@@ -183,6 +208,27 @@ pub(crate) fn route_ready(state: &AppState, route: Route) -> bool {
     let local = if cache.local_running == Some(true) { LocalState::Running } else { LocalState::NotRunning };
     let inputs = AccessInputs { local, gateway, sign_in: state.sign_in_state(), entitlements: &entitlements, monotonic_now: state.mono() };
     matches!(availability(route, &inputs), Availability::Ready)
+}
+
+/// Seeds the local model cache with explicit `(name, remote)` entries, so a test can prove a
+/// cloud model listed by the local runtime is kept off the local route (D-063).
+#[cfg(test)]
+pub(crate) fn seed_local_models_raw_for_test(state: &AppState, models: &[(&str, bool)]) {
+    let models = models
+        .iter()
+        .map(|(name, remote)| LocalModel {
+            name: (*name).to_string(),
+            size_bytes: None,
+            family: None,
+            parameter_size: None,
+            quantization: None,
+            remote: *remote,
+        })
+        .collect();
+    let mut cache = state.ai.cache();
+    cache.refreshed = true;
+    cache.local_running = Some(true);
+    cache.local_models = models;
 }
 
 /// Seeds the local model cache for a test that drives the senses or the desktop agent without

@@ -18,6 +18,7 @@ pub mod patterns;
 pub mod perception;
 pub mod personality;
 pub mod proto;
+pub mod reflection;
 pub mod rng;
 pub mod sim;
 pub mod simulate;

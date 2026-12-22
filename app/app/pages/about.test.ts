@@ -9,6 +9,12 @@ import App from "~/app.vue";
 const apiMock = vi.hoisted(() => ({
   aboutYou: vi.fn(),
   memoryForget: vi.fn(),
+  reflectionState: vi.fn(),
+  reflectionSetEnabled: vi.fn(),
+  reflectionSetModel: vi.fn(),
+  reflectionRun: vi.fn(),
+  reflectionForgetNote: vi.fn(),
+  reflectionEditNote: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -17,6 +23,12 @@ vi.mock("~/lib/api", () => ({
   api: {
     aboutYou: apiMock.aboutYou,
     memoryForget: apiMock.memoryForget,
+    reflectionState: apiMock.reflectionState,
+    reflectionSetEnabled: apiMock.reflectionSetEnabled,
+    reflectionSetModel: apiMock.reflectionSetModel,
+    reflectionRun: apiMock.reflectionRun,
+    reflectionForgetNote: apiMock.reflectionForgetNote,
+    reflectionEditNote: apiMock.reflectionEditNote,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -73,6 +85,38 @@ const ABOUT = {
 
 const EMPTY = { memories: [], taught: [], habits: [], routines: [], together: { days: 0, sessions: 1, pets: 0, name_calls: 0 } };
 
+const REFLECTION = {
+  enabled: false,
+  model: "gemma4:e4b",
+  models: ["gemma4:e4b", "other:latest"],
+  notes: [
+    {
+      id: 11,
+      text: "You usually open the calendar first.",
+      evidence: "You opened it at 9:00 on three days.",
+      confidence: "high",
+      created_at: at(12, 9),
+      updated_at: at(12, 9),
+      seen: 2,
+    },
+    {
+      id: 12,
+      text: "You declined the report offer.",
+      evidence: "Declined twice this week.",
+      confidence: "medium",
+      created_at: at(11, 18),
+      updated_at: at(11, 18),
+      seen: 1,
+    },
+  ],
+  last_run_at: at(12, 22),
+  last_run_added: 1,
+  running: false,
+  blocker: null,
+};
+
+const NO_NOTES = { ...REFLECTION, notes: [], last_run_at: null, last_run_added: null };
+
 /** Sets the shared language through the Settings page, as a person would. */
 async function setLanguage(label: "English" | "فارسی"): Promise<void> {
   const settings = await mountSuspended(App, { route: "/settings" });
@@ -89,6 +133,14 @@ beforeEach(() => {
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.aboutYou.mockResolvedValue(ABOUT);
   apiMock.memoryForget.mockResolvedValue(true);
+  apiMock.reflectionState.mockResolvedValue(REFLECTION);
+  apiMock.reflectionSetEnabled.mockImplementation((on: boolean) => Promise.resolve({ ...REFLECTION, enabled: on }));
+  apiMock.reflectionSetModel.mockImplementation((model: string) => Promise.resolve({ ...REFLECTION, model }));
+  apiMock.reflectionRun.mockResolvedValue({ ...REFLECTION, last_run_added: 2 });
+  apiMock.reflectionForgetNote.mockResolvedValue({ ...REFLECTION, notes: [REFLECTION.notes[1]] });
+  apiMock.reflectionEditNote.mockImplementation((id: number, text: string) =>
+    Promise.resolve({ ...REFLECTION, notes: REFLECTION.notes.map((note) => (note.id === id ? { ...note, text } : note)) }),
+  );
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -167,6 +219,7 @@ describe("About you", () => {
 
   it("says each section is empty in its own words", async () => {
     apiMock.aboutYou.mockResolvedValue(EMPTY);
+    apiMock.reflectionState.mockResolvedValue(NO_NOTES);
     const wrapper = await mountSuspended(App, { route: "/about" });
     await flushPromises();
 
@@ -175,7 +228,135 @@ describe("About you", () => {
     expect(text).toContain("He hasn't noticed a routine yet.");
     expect(text).toContain("No routines saved yet.");
     expect(text).toContain("He only knows his instinct words so far.");
+    expect(text).toContain("He hasn't written any notes yet.");
     expect(wrapper.findAll(".card ul")).toHaveLength(0);
+
+    wrapper.unmount();
+  });
+
+  it("shows the reflection notes with their evidence, confidence and local-only promise", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    expect(apiMock.reflectionState).toHaveBeenCalledTimes(1);
+    const text = wrapper.text();
+    expect(text).toContain("What I've noticed");
+    expect(text).toContain("Notes are made by a local model only");
+    expect(text).toContain("You usually open the calendar first.");
+    expect(text).toContain("Because: You opened it at 9:00 on three days.");
+    expect(text).toContain("sure");
+    expect(text).toContain("fairly sure");
+    expect(text).toContain("Last reviewed");
+    // The nightly switch is off and the local model is offered in a picker.
+    const toggle = wrapper.find(".reflection-toggle input").element as HTMLInputElement;
+    expect(toggle.checked).toBe(false);
+    const options = wrapper.findAll(".reflection-model option").map((option) => option.text());
+    expect(options).toEqual(["gemma4:e4b", "other:latest"]);
+    expect(wrapper.find(".about-reflection .review-day").attributes("disabled")).toBeUndefined();
+
+    wrapper.unmount();
+  });
+
+  it("turns the nightly reflection on and chooses another local model", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    await wrapper.find(".reflection-toggle input").setValue(true);
+    await flushPromises();
+    expect(apiMock.reflectionSetEnabled).toHaveBeenCalledWith(true);
+    expect((wrapper.find(".reflection-toggle input").element as HTMLInputElement).checked).toBe(true);
+
+    await wrapper.find(".reflection-model select").setValue("other:latest");
+    await flushPromises();
+    expect(apiMock.reflectionSetModel).toHaveBeenCalledWith("other:latest");
+
+    wrapper.unmount();
+  });
+
+  it("reviews the day on request and reports what came of it", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    apiMock.reflectionRun.mockResolvedValueOnce({ ...REFLECTION, last_run_added: 2 });
+    await wrapper.find(".about-reflection .review-day").trigger("click");
+    await flushPromises();
+    expect(apiMock.reflectionRun).toHaveBeenCalledTimes(1);
+    expect(wrapper.find(".reflection-note").text()).toBe("2 new notes.");
+
+    apiMock.reflectionRun.mockResolvedValueOnce({ ...REFLECTION, last_run_added: 0 });
+    await wrapper.find(".about-reflection .review-day").trigger("click");
+    await flushPromises();
+    expect(wrapper.find(".reflection-note").text()).toBe("He looked over the day and found nothing new.");
+
+    wrapper.unmount();
+  });
+
+  it("edits a note in place and saves the person's own words", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    const first = wrapper.find(".reflection-notes li");
+    await first.findAll("button").find((button) => button.text() === "Edit")!.trigger("click");
+    await flushPromises();
+    const textarea = wrapper.find(".reflection-notes textarea");
+    expect((textarea.element as HTMLTextAreaElement).value).toBe("You usually open the calendar first.");
+    await textarea.setValue("My own words about me.");
+    await wrapper.find(".reflection-notes .note-actions button").trigger("click");
+    await flushPromises();
+
+    expect(apiMock.reflectionEditNote).toHaveBeenCalledWith(11, "My own words about me.");
+    expect(wrapper.find(".reflection-notes").text()).toContain("My own words about me.");
+    expect(wrapper.find(".reflection-note").text()).toBe("Note saved.");
+    expect(wrapper.find(".reflection-notes textarea").exists()).toBe(false);
+
+    wrapper.unmount();
+  });
+
+  it("forgets a note, and keeps it and says why when forgetting fails", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    // The second note is the "Forget" call's target after a failure leaves everything in place.
+    apiMock.reflectionForgetNote.mockRejectedValueOnce({ code: "internal" });
+    const first = wrapper.find(".reflection-notes li");
+    await first.findAll("button").find((button) => button.text() === "Forget")!.trigger("click");
+    await flushPromises();
+    expect(wrapper.findAll(".reflection-notes li")).toHaveLength(2);
+    expect(wrapper.find(".about-reflection [role='alert']").text()).toBe("Something went wrong on this side. Details are in the log.");
+
+    apiMock.reflectionForgetNote.mockResolvedValueOnce({ ...REFLECTION, notes: [REFLECTION.notes[1]] });
+    await first.findAll("button").find((button) => button.text() === "Forget")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.reflectionForgetNote).toHaveBeenCalledWith(11);
+    expect(wrapper.findAll(".reflection-notes li")).toHaveLength(1);
+    expect(wrapper.find(".reflection-note").text()).toBe("Note forgotten.");
+
+    wrapper.unmount();
+  });
+
+  it("keeps the notes and says so when a refresh fails after loading", async () => {
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    apiMock.reflectionState.mockRejectedValueOnce({ code: "internal" });
+    await wrapper.find(".refresh-reflection").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".about-reflection [role='alert']").text()).toBe("His reflections could not be read. Try again in a moment.");
+    expect(wrapper.findAll(".reflection-notes li")).toHaveLength(2);
+    expect(wrapper.find(".about-reflection .review-day").exists()).toBe(true);
+
+    wrapper.unmount();
+  });
+
+  it("says why the reflection cannot run when no local model is ready", async () => {
+    apiMock.reflectionState.mockResolvedValue({ ...REFLECTION, model: null, models: [], blocker: "local_runtime_not_running" });
+    const wrapper = await mountSuspended(App, { route: "/about" });
+    await flushPromises();
+
+    expect(wrapper.find(".reflection-blocker").text()).toBe("The local runtime is not running.");
+    expect(wrapper.find(".about-reflection .review-day").attributes("disabled")).toBeDefined();
+    expect(wrapper.find(".reflection-model").exists()).toBe(false);
 
     wrapper.unmount();
   });
@@ -203,6 +384,8 @@ describe("About you", () => {
     const text = wrapper.text();
     expect(text).toContain("آنچه از تو می‌دانم");
     expect(text).toContain("آنچه خواستید به یاد بسپارد");
+    expect(text).toContain("آنچه متوجه شده‌ام");
+    expect(text).toContain("مرور روز");
     expect(text).toContain("روال‌هایی که متوجه شده");
     expect(text).toContain("واژه‌هایی که یادش دادید");
     expect(text).toContain(formatNumber("fa", 14));

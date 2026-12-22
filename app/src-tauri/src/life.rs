@@ -11,6 +11,7 @@ use crate::skills::Permissions;
 use anyhow::Result;
 use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal};
 use buddy_core::patterns::{HabitAnswer, LearnedHabit};
+use buddy_core::reflection::Reflection;
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
 use buddy_core::workflow::{Workflow, WorkflowStep};
@@ -832,6 +833,34 @@ impl Life {
         }
         inner.store.save("private_skills", &rows, now() as i64)?;
         Ok(true)
+    }
+
+    /// The reflection document (D-063): whether the nightly run is on, the chosen local model
+    /// and the notes. One state document, so the export carries it and nothing here reaches
+    /// the network or a model.
+    pub fn reflection(&self) -> Result<Reflection> {
+        let inner = self.lock();
+        Ok(inner.store.load::<Reflection>("reflection")?.unwrap_or_default())
+    }
+
+    /// The reflection document with stale notes expired and saved when one was removed.
+    pub fn reflection_with_expiry(&self, now: f64) -> Result<Reflection> {
+        let inner = self.lock();
+        let mut reflection: Reflection = inner.store.load("reflection")?.unwrap_or_default();
+        if reflection.expire(now) > 0 {
+            inner.store.save("reflection", &reflection, now as i64)?;
+        }
+        Ok(reflection)
+    }
+
+    /// Loads, changes and saves the reflection document under the lock, so two commands
+    /// never overwrite each other's edit.
+    pub fn update_reflection(&self, change: impl FnOnce(&mut Reflection)) -> Result<Reflection> {
+        let inner = self.lock();
+        let mut reflection: Reflection = inner.store.load("reflection")?.unwrap_or_default();
+        change(&mut reflection);
+        inner.store.save("reflection", &reflection, now() as i64)?;
+        Ok(reflection)
     }
 
     /// The store's own export document (D-040): his state, his memories and his journal.

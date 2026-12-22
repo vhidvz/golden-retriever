@@ -21,6 +21,7 @@ mod paths;
 mod ports;
 mod purchase;
 mod reconcile;
+mod reflection;
 mod roles;
 mod senses;
 mod settings;
@@ -69,6 +70,8 @@ pub struct AppState {
     pub senses: Arc<senses::SensesHost>,
     /// Workflow recording and replay state (FR-WORK).
     pub workflows: workflows::WorkflowsHost,
+    /// Whether a nightly reflection is running now (D-063).
+    pub reflection: reflection::ReflectionHost,
     clock: Arc<dyn Clock>,
 }
 
@@ -125,6 +128,7 @@ impl AppState {
             skills,
             senses,
             workflows: workflows::WorkflowsHost::new(),
+            reflection: reflection::ReflectionHost::default(),
             clock,
         })
     }
@@ -339,6 +343,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::spawn(senses::commands::glance_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::presence_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::accessibility_loop(Arc::clone(&state)));
+    tauri::async_runtime::spawn(reflection::reflection_loop(Arc::clone(&state)));
     // Connect the enabled MCP servers in the background; a server that is down never delays
     // the panel, his life or a local answer.
     let mcp_state = Arc::clone(&state);
@@ -449,6 +454,12 @@ pub fn run() {
             mind::memories_list,
             mind::memory_forget,
             mind::about_you,
+            reflection::reflection_state,
+            reflection::reflection_set_enabled,
+            reflection::reflection_set_model,
+            reflection::reflection_run,
+            reflection::reflection_forget_note,
+            reflection::reflection_edit_note,
             mind::journal_list,
             mind::export_data,
             talk::talk,

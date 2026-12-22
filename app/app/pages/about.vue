@@ -1,6 +1,15 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, type AboutYou, type LearnedHabit, type KnownRoutine, type MemoryView } from "~/lib/api";
+import {
+  api,
+  errorCode,
+  type AboutYou,
+  type LearnedHabit,
+  type KnownRoutine,
+  type MemoryView,
+  type ReflectionNote,
+  type ReflectionView,
+} from "~/lib/api";
 import { fill, formatDate, formatDuration, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -15,6 +24,15 @@ const about = ref<AboutYou | null>(null);
 const loadFailed = ref(false);
 const forgetting = ref<number | null>(null);
 const forgetError = ref<string | null>(null);
+
+// The nightly reflection state (D-063): notes written by a local model only.
+const reflection = ref<ReflectionView | null>(null);
+const reflectionFailed = ref(false);
+const reflectionError = ref<string | null>(null);
+const reflectionNote = ref<string | null>(null);
+const reflectionBusy = ref(false);
+const editingId = ref<number | null>(null);
+const editText = ref("");
 
 /** The friendly name of a trick; the internal snake_case id never reaches the page. */
 function trickName(id: string): string {
@@ -73,6 +91,37 @@ function routineStatus(routine: KnownRoutine): string {
   return parts.join(" · ");
 }
 
+/** The confidence word in the reader's language; an unknown word reads as the lowest. */
+function confidenceLabel(value: string): string {
+  const words = t.value.about.reflection.confidence;
+  return Object.hasOwn(words, value) ? (words[value] ?? words.low ?? "") : (words.low ?? "");
+}
+
+/** How long ago a note was last written or reinforced, in the reader's units. */
+function noteAge(note: ReflectionNote): string {
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - note.updated_at));
+  return fill(t.value.about.reflection.notedAgo, { age: formatDuration(lang.value, seconds) });
+}
+
+const lastReviewedLine = computed(() => {
+  const at = reflection.value?.last_run_at;
+  if (at === null || at === undefined) return "";
+  const seconds = Math.max(0, Math.floor(Date.now() / 1000 - at));
+  return fill(t.value.about.reflection.lastReviewed, { age: formatDuration(lang.value, seconds) });
+});
+
+function reloadReflection(): void {
+  reflectionFailed.value = false;
+  api
+    .reflectionState()
+    .then((value) => {
+      reflection.value = value;
+    })
+    .catch(() => {
+      reflectionFailed.value = true;
+    });
+}
+
 onMounted(() => {
   api
     .aboutYou()
@@ -83,7 +132,117 @@ onMounted(() => {
     .catch(() => {
       loadFailed.value = true;
     });
+  reloadReflection();
 });
+
+function toggleReflection(event: Event): void {
+  const input = event.target as HTMLInputElement;
+  const on = input.checked;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+  api
+    .reflectionSetEnabled(on)
+    .then((value) => {
+      reflection.value = value;
+    })
+    .catch((e) => {
+      reflectionError.value = errorCode(e);
+      input.checked = reflection.value?.enabled ?? false;
+    });
+}
+
+function chooseModel(event: Event): void {
+  const select = event.target as HTMLSelectElement;
+  const model = select.value;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+  api
+    .reflectionSetModel(model)
+    .then((value) => {
+      reflection.value = value;
+    })
+    .catch((e) => {
+      reflectionError.value = errorCode(e);
+      select.value = reflection.value?.model ?? "";
+    });
+}
+
+function reviewDay(): void {
+  if (reflectionBusy.value || !reflection.value) return;
+  reflectionBusy.value = true;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+  api
+    .reflectionRun()
+    .then((value) => {
+      reflection.value = value;
+      const added = value.last_run_added ?? 0;
+      reflectionNote.value =
+        added > 0
+          ? fill(t.value.about.reflection.reviewed, { added: formatNumber(lang.value, added) })
+          : t.value.about.reflection.nothingNew;
+    })
+    .catch((e) => {
+      reflectionError.value = errorCode(e);
+    })
+    .finally(() => {
+      reflectionBusy.value = false;
+    });
+}
+
+function startEdit(note: ReflectionNote): void {
+  editingId.value = note.id;
+  editText.value = note.text;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+}
+
+function cancelEdit(): void {
+  editingId.value = null;
+  editText.value = "";
+}
+
+function saveEdit(note: ReflectionNote): void {
+  const text = editText.value.trim();
+  if (!text || reflectionBusy.value) return;
+  reflectionBusy.value = true;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+  api
+    .reflectionEditNote(note.id, text)
+    .then((value) => {
+      reflection.value = value;
+      editingId.value = null;
+      editText.value = "";
+      reflectionNote.value = t.value.about.reflection.edited;
+    })
+    .catch((e) => {
+      reflectionError.value = errorCode(e);
+    })
+    .finally(() => {
+      reflectionBusy.value = false;
+    });
+}
+
+function forgetNote(note: ReflectionNote): void {
+  if (reflectionBusy.value) return;
+  reflectionBusy.value = true;
+  reflectionError.value = null;
+  reflectionNote.value = null;
+  api
+    .reflectionForgetNote(note.id)
+    .then((value) => {
+      reflection.value = value;
+      if (editingId.value === note.id) cancelEdit();
+      reflectionNote.value = t.value.about.reflection.forgotten;
+    })
+    .catch((e) => {
+      reflectionError.value = errorCode(e);
+    })
+    .finally(() => {
+      reflectionBusy.value = false;
+    });
+}
 
 function forgetMemory(memory: MemoryView): void {
   if (forgetting.value !== null) return;
@@ -139,6 +298,94 @@ function forgetMemory(memory: MemoryView): void {
         </li>
       </ul>
       <p v-if="forgetError" role="alert" class="warn">{{ forgetError }}</p>
+    </section>
+
+    <section class="card about-reflection">
+      <h2>{{ t.about.reflection.title }}</h2>
+      <p class="muted small why">{{ t.about.reflection.intro }}</p>
+      <p v-if="reflectionFailed" role="alert" class="warn">{{ t.about.reflection.loadFailed }}</p>
+      <p v-if="reflection === null && !reflectionFailed" class="muted">{{ t.common.loading }}</p>
+      <template v-if="reflection !== null">
+        <p class="muted small local-only">{{ t.about.reflection.localOnly }}</p>
+        <div class="reflection-controls">
+          <label class="reflection-toggle">
+            <input
+              type="checkbox"
+              :checked="reflection.enabled"
+              :disabled="reflectionBusy || reflection.running"
+              @change="toggleReflection"
+            />
+            <span>{{ t.about.reflection.nightly }}</span>
+          </label>
+          <label v-if="reflection.models.length > 0" class="reflection-model">
+            <span class="muted small">{{ t.about.reflection.model }}</span>
+            <select
+              :value="reflection.model ?? ''"
+              :disabled="reflectionBusy || reflection.running"
+              :aria-label="t.about.reflection.model"
+              @change="chooseModel"
+            >
+              <option v-for="name in reflection.models" :key="name" :value="name" dir="auto">{{ name }}</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="review-day"
+            :disabled="reflectionBusy || reflection.running || !!reflection.blocker"
+            @click="reviewDay"
+          >
+            {{ reflectionBusy || reflection.running ? t.about.reflection.reviewing : t.about.reflection.review }}
+          </button>
+          <button type="button" class="link refresh-reflection" :disabled="reflectionBusy || reflection.running" @click="reloadReflection">
+            {{ t.common.refresh }}
+          </button>
+        </div>
+        <p v-if="reflection.blocker" class="muted small reflection-blocker">
+          {{ t.errors[reflection.blocker] ?? t.errors.internal }}
+        </p>
+        <p v-if="reflectionNote" class="muted small reflection-note" role="status">{{ reflectionNote }}</p>
+        <p v-if="reflectionError" role="alert" class="warn">{{ t.errors[reflectionError] ?? t.errors.internal }}</p>
+        <p v-if="reflection.notes.length === 0" class="muted">{{ t.about.reflection.empty }}</p>
+        <ul v-else class="reflection-notes">
+          <li v-for="note in reflection.notes" :key="note.id">
+            <template v-if="editingId === note.id">
+              <textarea v-model="editText" maxlength="240" rows="2" :aria-label="t.about.reflection.editLabel" dir="auto"></textarea>
+              <span class="note-actions">
+                <button type="button" :disabled="reflectionBusy || reflection.running || !editText.trim()" @click="saveEdit(note)">
+                  {{ t.common.save }}
+                </button>
+                <button type="button" class="link" @click="cancelEdit">{{ t.common.cancel }}</button>
+              </span>
+            </template>
+            <template v-else>
+              <span class="note-text" dir="auto">{{ note.text }}</span>
+              <span class="muted small note-evidence" dir="auto">{{ t.about.reflection.evidence }}: {{ note.evidence }}</span>
+              <span class="muted small note-meta">{{ confidenceLabel(note.confidence) }} · {{ noteAge(note) }}</span>
+              <span class="note-actions">
+                <button
+                  type="button"
+                  class="link"
+                  :disabled="reflectionBusy || reflection.running"
+                  :aria-label="`${t.about.reflection.edit}: ${note.text}`"
+                  @click="startEdit(note)"
+                >
+                  {{ t.about.reflection.edit }}
+                </button>
+                <button
+                  type="button"
+                  class="link"
+                  :disabled="reflectionBusy || reflection.running"
+                  :aria-label="`${t.about.forget}: ${note.text}`"
+                  @click="forgetNote(note)"
+                >
+                  {{ t.about.forget }}
+                </button>
+              </span>
+            </template>
+          </li>
+        </ul>
+        <p v-if="lastReviewedLine" class="muted small last-reviewed">{{ lastReviewedLine }}</p>
+      </template>
     </section>
 
     <section class="card about-habits">

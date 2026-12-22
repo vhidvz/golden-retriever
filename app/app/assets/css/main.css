@@ -616,6 +616,7 @@ summary:focus-visible {
   .activity,
   .known,
   .memories,
+  .reflection-notes,
   .days ul {
     list-style: none;
     padding: 0;
@@ -630,6 +631,7 @@ summary:focus-visible {
   .activity li,
   .known li,
   .memories li,
+  .reflection-notes li,
   .days li {
     padding: 10px 12px;
     border: 1px solid var(--line);
@@ -642,8 +644,49 @@ summary:focus-visible {
   }
 
   .known li,
-  .memories li {
+  .memories li,
+  .reflection-notes li {
     align-items: center;
+  }
+
+  .reflection-controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 10px;
+    margin-block: 10px;
+  }
+
+  .reflection-toggle,
+  .reflection-model {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+  }
+
+  .reflection-notes li .note-text {
+    flex: 1 1 260px;
+    min-inline-size: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .reflection-notes li .note-evidence {
+    flex: 1 1 100%;
+  }
+
+  .reflection-notes li .note-actions {
+    display: inline-flex;
+    gap: 6px;
+    margin-inline-start: auto;
+  }
+
+  .reflection-notes li textarea {
+    flex: 1 1 280px;
+    min-block-size: 54px;
+  }
+
+  .about-reflection .last-reviewed {
+    margin-block-start: 8px;
   }
 
   .known li:hover,
