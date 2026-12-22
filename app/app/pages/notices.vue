@@ -12,6 +12,8 @@ const error = ref<string | null>(null);
 const busy = ref(false);
 // The polite region's text: a card's title when it first appears.
 const announced = ref("");
+// One-tap Why panels (D-069), keyed by card; opening one shows the counts behind it.
+const expanded = ref<string[]>([]);
 let previous = new Set<string>();
 let first = true;
 let timer: number | undefined;
@@ -91,6 +93,78 @@ function workflowStepText(step: WorkflowStep): string {
 function workflowStoryboard(notice: Notice): string {
   const steps = Array.isArray(notice.data.steps) ? (notice.data.steps as WorkflowStep[]) : [];
   return steps.map(workflowStepText).join(lang.value === "fa" ? "، " : ", ");
+}
+
+function isOpen(key: string): boolean {
+  return expanded.value.includes(key);
+}
+
+function toggleWhy(notice: Notice): void {
+  expanded.value = isOpen(notice.key) ? expanded.value.filter((key) => key !== notice.key) : [...expanded.value, notice.key];
+}
+
+function canDontOffer(notice: Notice): boolean {
+  return notice.kind === "offer" || notice.kind === "workflow_offer" || notice.kind === "proposal";
+}
+
+/** The two or three observations behind a card, in the reader's words (D-069). Counts only. */
+function whyLines(notice: Notice): string[] {
+  const why = notice.data.why as Record<string, unknown> | undefined;
+  const count = (value: unknown) => {
+    const number = Number(value ?? 0);
+    return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
+  };
+  const lines: string[] = [];
+  const observations = (observedKey: "sequence" | "routine") => {
+    if (!why || typeof why.times !== "number") {
+      lines.push(t.value.notices.why.older);
+      return;
+    }
+    lines.push(
+      fill(t.value.notices.why[observedKey], {
+        times: formatNumber(lang.value, count(why.times)),
+        days: formatNumber(lang.value, count(why.days)),
+      }),
+    );
+    const yes = count(why.accepted);
+    const no = count(why.declined);
+    if (yes === 0 && no === 0) {
+      lines.push(t.value.notices.why.notAnswered);
+    } else {
+      if (yes > 0) lines.push(fill(t.value.notices.why.saidYes, { count: formatNumber(lang.value, yes) }));
+      if (no > 0) lines.push(fill(t.value.notices.why.saidNo, { count: formatNumber(lang.value, no) }));
+    }
+  };
+  switch (notice.kind) {
+    case "offer":
+      observations("sequence");
+      break;
+    case "workflow_offer":
+      observations("routine");
+      break;
+    case "proposal":
+      lines.push(fill(t.value.notices.why.asked, { would: wouldText(String(notice.data.skill ?? ""), notice.data.arguments) }));
+      lines.push(t.value.notices.why.waits);
+      break;
+    case "result":
+      lines.push(fill(t.value.notices.why.asked, { would: wouldText(String(notice.data.skill ?? ""), notice.data.arguments) }));
+      lines.push(notice.data.ok ? t.value.notices.why.worked : fill(t.value.notices.why.failed, { error: errorText(String(notice.data.code ?? "")) }));
+      break;
+    case "need":
+      lines.push(t.value.notices.why.need);
+      lines.push(t.value.notices.why.needOpen);
+      break;
+    case "welcome_back":
+      lines.push(t.value.notices.why.welcome);
+      lines.push(t.value.notices.why.welcomeCounts);
+      break;
+    case "error":
+    default:
+      lines.push(fill(t.value.notices.why.error, { error: errorText(String(notice.data.code ?? "")) || t.value.notices.error.body }));
+      lines.push(t.value.notices.why.errorPlain);
+      break;
+  }
+  return lines;
 }
 
 function noticeTitle(notice: Notice): string {
@@ -181,6 +255,7 @@ async function act(notice: Notice, action: string): Promise<void> {
   error.value = null;
   try {
     view.value = await api.noticesAction(notice.key, action);
+    expanded.value = expanded.value.filter((key) => key !== notice.key);
     previous = new Set(view.value.notices.map((item) => item.key));
   } catch (e) {
     error.value = errorText(errorCode(e));
@@ -254,6 +329,30 @@ async function clearAll(): Promise<void> {
           @click="act(notice, 'dismiss')"
         >
           {{ t.notices.dismiss }}
+        </button>
+        <button
+          type="button"
+          class="link why-toggle"
+          :aria-expanded="isOpen(notice.key)"
+          :aria-controls="`why-${notice.key}`"
+          @click="toggleWhy(notice)"
+        >
+          {{ isOpen(notice.key) ? t.notices.why.hide : t.notices.why.button }}
+        </button>
+      </div>
+      <div v-if="isOpen(notice.key)" :id="`why-${notice.key}`" class="why">
+        <p class="muted small">{{ t.notices.why.source }}</p>
+        <ul>
+          <li v-for="line in whyLines(notice)" :key="line">{{ line }}</li>
+        </ul>
+        <button
+          v-if="canDontOffer(notice)"
+          type="button"
+          class="link"
+          :disabled="busy"
+          @click="act(notice, 'dont_offer_here')"
+        >
+          {{ t.notices.why.dontOffer }}
         </button>
       </div>
     </article>

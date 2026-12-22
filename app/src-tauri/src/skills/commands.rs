@@ -15,6 +15,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, State};
 
@@ -75,6 +76,9 @@ pub struct Skills {
     undo: Mutex<Option<Undo>>,
     pending: Mutex<Option<Pending>>,
     busy: Mutex<()>,
+    /// Bumped whenever the stored undo changes, so a desktop task can tell a skill change
+    /// made during it from an older one (D-069).
+    undo_generation: AtomicU64,
 }
 
 /// Whether a card's identity names the stored approval. A helper card knows its helper and
@@ -95,7 +99,15 @@ fn failed(skill: &str, failure: SkillFailure) -> SkillResult {
 impl Skills {
     pub fn new(data_dir: PathBuf, archive: Arc<dyn UndoArchive>) -> Skills {
         let undo = archive.load();
-        Skills { data_dir, archive, last: Mutex::new(None), undo: Mutex::new(undo), pending: Mutex::new(None), busy: Mutex::new(()) }
+        Skills {
+            data_dir,
+            archive,
+            last: Mutex::new(None),
+            undo: Mutex::new(undo),
+            pending: Mutex::new(None),
+            busy: Mutex::new(()),
+            undo_generation: AtomicU64::new(0),
+        }
     }
 
     fn helpers_dir(&self) -> PathBuf {
@@ -109,6 +121,11 @@ impl Skills {
     /// Whether the shell still holds a way back from the last change.
     pub fn can_undo(&self) -> bool {
         self.undo.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+    }
+
+    /// Changes whenever the stored undo is replaced or cleared (D-069).
+    pub fn undo_generation(&self) -> u64 {
+        self.undo_generation.load(Ordering::SeqCst)
     }
 
     pub fn helpers(&self) -> Vec<HelperView> {
@@ -157,6 +174,7 @@ impl Skills {
                 if let Some(step_back) = executed.undo {
                     self.archive.save(Some(&step_back));
                     *self.undo.lock().unwrap_or_else(|p| p.into_inner()) = Some(step_back);
+                    self.undo_generation.fetch_add(1, Ordering::SeqCst);
                 }
                 executed.result
             }
@@ -251,6 +269,7 @@ impl Skills {
         match undo(&what) {
             Ok(result) => {
                 self.archive.save(None);
+                self.undo_generation.fetch_add(1, Ordering::SeqCst);
                 self.remember_last(result.clone());
                 Ok(result)
             }

@@ -8,6 +8,7 @@
 //! visibly. No request text, transcript, typed text or screen content is journaled.
 
 use super::plan::{self, DesktopAction, MAX_ROUNDS, Sensitivity};
+use super::rewind::{self, RewindPlan};
 use super::{AgentState, Platform, SensesHost, TaskCancel};
 use crate::AppState;
 use crate::chat::{self, ChatTurn};
@@ -84,7 +85,8 @@ fn build_prompt(
         "You are a careful desktop assistant controlling the person's computer like a normal mouse and keyboard.\n\
          The first attached image is the current screen. \
          Reply with ONE JSON object and nothing else (no markdown, no prose outside it):\n\
-         {\"say\":\"short note for the person\",\"actions\":[{\"action\":\"click\",\"x\":0,\"y\":0}]}\n\
+         {\"say\":\"short note for the person\",\"confidence\":\"sure\" or \"not_sure\",\"actions\":[{\"action\":\"click\",\"x\":0,\"y\":0}]}\n\
+         `confidence` is your plain own-certainty word: \"sure\" or \"not_sure\", never a percentage.\n\
          At most 4 actions per reply. Coordinates are pixels in the attached screen image; \
          the image is width x height given below. Actions:\n\
          - move {x,y}\n\
@@ -203,14 +205,24 @@ fn outcome_code(state: AgentState, error: &Option<String>) -> &'static str {
 pub async fn run_task(state: Arc<AppState>, request: String, task_id: u64, cancel: Arc<TaskCancel>, app: Option<AppHandle>) {
     let host = Arc::clone(&state.senses);
     let platform = host.platform();
-    let (outcome, error, rounds, actions) = run_inner(&state, &host, &platform, &request, task_id, &cancel, &app).await;
+    let skill_generation = state.skills.undo_generation();
+    let mut rewind = RewindPlan::default();
+    let (outcome, error, rounds, actions) = run_inner(&state, &host, &platform, &request, task_id, &cancel, &app, &mut rewind).await;
     platform.release();
     show_panel(&app);
     host.finish_task(task_id, outcome, error.clone());
+    if rewind.changed {
+        let generation = state.skills.undo_generation();
+        if generation != skill_generation && state.skills.can_undo() {
+            rewind.skill_generation = Some(generation);
+        }
+        host.set_rewind(rewind);
+    }
     let code = outcome_code(outcome, &error);
     state.life.journal("desktop_task", &json!({ "outcome": code, "rounds": rounds, "actions": actions }));
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_inner(
     state: &Arc<AppState>,
     host: &Arc<SensesHost>,
@@ -219,6 +231,7 @@ async fn run_inner(
     task_id: u64,
     cancel: &Arc<TaskCancel>,
     app: &Option<AppHandle>,
+    rewind: &mut RewindPlan,
 ) -> (AgentState, Option<String>, u32, usize) {
     let settings = state.life.settings();
     if settings.privacy_mode {
@@ -385,6 +398,22 @@ async fn run_inner(
                     }
                 }
                 _ => {
+                    let changing = !matches!(action, DesktopAction::Move { .. });
+                    if changing && !rewind.foreground_checked {
+                        rewind.foreground_checked = true;
+                        rewind.foreground = platform.foreground().filter(|foreground| !rewind::own_window(foreground));
+                    }
+                    let pending_field = if matches!(action, DesktopAction::Type { .. }) {
+                        let settings = state.life.settings();
+                        if settings.senses.accessibility && settings.senses.context && !settings.privacy_mode {
+                            let check = || if cancel_check() { Err("stopped") } else { Ok(()) };
+                            rewind::field_before_type(platform.as_ref(), &check)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
                     let current = platform.foreground().map(|fg| plan::classify_target(&fg.app, &fg.title)).unwrap_or(Sensitivity::Normal);
                     if current == Sensitivity::Blocked {
                         return (AgentState::Error, Some("blocked_target".into()), rounds, actions_run);
@@ -401,6 +430,23 @@ async fn run_inner(
                         return (AgentState::Error, Some("action_failed".into()), rounds, actions_run);
                     }
                     actions_run += 1;
+                    if changing {
+                        rewind.changed = true;
+                        match action {
+                            DesktopAction::Type { .. } => match pending_field {
+                                Some(field) => rewind.fields.push(field),
+                                None => rewind.typed_unknown = true,
+                            },
+                            DesktopAction::Click { .. }
+                            | DesktopAction::DoubleClick { .. }
+                            | DesktopAction::RightClick { .. }
+                            | DesktopAction::Drag { .. }
+                            | DesktopAction::Scroll { .. }
+                            | DesktopAction::Key { .. }
+                            | DesktopAction::Hotkey { .. } => rewind.irreversible = true,
+                            _ => {}
+                        }
+                    }
                     let kind = plan::action_kind(action).to_string();
                     executed_kinds.push(kind.clone());
                     host.set_last_actions(executed_kinds.clone());
@@ -470,6 +516,9 @@ mod tests {
         actions: Mutex<Vec<DesktopAction>>,
         released: AtomicUsize,
         camera: bool,
+        control: Mutex<Option<crate::senses::accessibility::AccessibleControl>>,
+        set_calls: Mutex<Vec<(crate::senses::accessibility::ControlTarget, String)>>,
+        focus_calls: Mutex<Vec<(String, String)>>,
     }
 
     impl FakePlatform {
@@ -479,6 +528,9 @@ mod tests {
                 actions: Mutex::new(Vec::new()),
                 released: AtomicUsize::new(0),
                 camera: false,
+                control: Mutex::new(None),
+                set_calls: Mutex::new(Vec::new()),
+                focus_calls: Mutex::new(Vec::new()),
             })
         }
         fn actions(&self) -> Vec<DesktopAction> {
@@ -511,6 +563,29 @@ mod tests {
         }
         fn camera_available(&self) -> bool {
             self.camera
+        }
+        fn accessibility_available(&self) -> bool {
+            true
+        }
+        fn focused_control(
+            &self,
+            _read_text: bool,
+            _check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            Ok(self.control.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        }
+        fn set_control_text(
+            &self,
+            target: &crate::senses::accessibility::ControlTarget,
+            text: &str,
+            _check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<crate::senses::accessibility::ControlOutcome, &'static str> {
+            self.set_calls.lock().unwrap_or_else(|p| p.into_inner()).push((target.clone(), text.to_string()));
+            Ok(crate::senses::accessibility::ControlOutcome { event: "text_set" })
+        }
+        fn focus_window(&self, app: &str, title: &str) -> Result<(), String> {
+            self.focus_calls.lock().unwrap_or_else(|p| p.into_inner()).push((app.to_string(), title.to_string()));
+            Ok(())
         }
     }
 
@@ -665,5 +740,56 @@ mod tests {
         handle.await.unwrap();
         assert_eq!(state.senses.runtime_view().state, AgentState::Stopped);
         assert!(platform.actions().is_empty());
+    }
+    #[tokio::test]
+    async fn a_task_records_a_typed_field_and_rewind_restores_it() {
+        let stub = Stub::start(vec![chat_reply(
+            r#"{"say":"Type it","confidence":"sure","actions":[{"action":"type","text":"new title"},{"action":"done","say":"Typed"}]}"#,
+        )])
+        .await;
+        let platform = FakePlatform::new("gnome-text-editor", "notes.txt");
+        *platform.control.lock().unwrap_or_else(|p| p.into_inner()) = Some(crate::senses::accessibility::AccessibleControl {
+            app: "gnome-text-editor".into(),
+            frame: "notes.txt".into(),
+            role: "text".into(),
+            name: "Title".into(),
+            editable: true,
+            secure: false,
+            text: Some("Old title".into()),
+        });
+        let (_dir, state) = state_with(Arc::clone(&platform), &stub.base);
+        state
+            .life
+            .update_settings(|settings| {
+                settings.senses.accessibility = true;
+                settings.senses.context = true;
+            })
+            .unwrap();
+        let (task_id, cancel) = state.senses.begin_task().unwrap();
+        let state_run = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_task(state_run, "type a title".into(), task_id, cancel, None).await });
+        wait_for_state(&state.senses, AgentState::AwaitingApproval).await;
+        let pending = state.senses.runtime_view().pending.expect("a pending plan");
+        assert_eq!(pending.confidence, crate::senses::plan::PlanConfidence::Sure);
+        assert!(state.senses.approve());
+        handle.await.unwrap();
+
+        let runtime = state.senses.runtime_view();
+        assert_eq!(runtime.state, AgentState::Done);
+        let view = state.senses.rewind_view().expect("the task can be rewound");
+        assert!(view.available);
+        assert_eq!(view.field_count, 1);
+        assert!(view.window_restorable);
+        assert!(view.limits.is_empty(), "typing into a known field has no irreversible limit: {:?}", view.limits);
+        let serialized = serde_json::to_string(&view).unwrap();
+        assert!(!serialized.contains("Old title") && !serialized.contains("new title"), "no text in the view: {serialized}");
+
+        let result = crate::senses::rewind::run(&state).unwrap();
+        assert_eq!(result.restored_fields, 1);
+        assert!(result.restored_window);
+        let calls = platform.set_calls.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1, "Old title");
+        assert!(state.senses.rewind_view().is_none(), "rewound once");
     }
 }

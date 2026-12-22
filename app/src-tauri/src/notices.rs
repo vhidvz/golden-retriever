@@ -73,7 +73,7 @@ fn notices_action_with(
             "yes" => Answer::Yes,
             "always" => Answer::Always,
             "not_now" => Answer::No,
-            "never" => Answer::Never,
+            "never" | "dont_offer_here" => Answer::Never,
             _ => return Err(CmdError::new("unknown_action")),
         };
         let id = notice.data["id"].as_str().unwrap_or_default().to_string();
@@ -137,6 +137,22 @@ fn notices_action_with(
                 state.life.answer_offer(&id, true);
                 state.life.offer_answered(Some(&habit), Answer::Never);
             }
+        }
+        "dont_offer_here" if notice.kind == NoticeKind::Offer => {
+            if let Some((id, habit, _app)) = offer_parts(&notice) {
+                state.life.answer_offer(&id, true);
+                state.life.offer_answered(Some(&habit), Answer::Never);
+            }
+        }
+        "dont_offer_here" if notice.kind == NoticeKind::Proposal => {
+            let skill = notice.data["skill"].as_str().unwrap_or_default().to_string();
+            let mut permissions = state.life.permissions();
+            permissions.set_policy(&skill, crate::skills::Policy::Deny).map_err(|_| CmdError::new("unknown_notice"))?;
+            state.life.save_permissions(&permissions).map_err(|error| {
+                warning!("could not save the skills policy: {error:#}");
+                CmdError::new("internal")
+            })?;
+            state.life.notice_remove(key);
         }
         _ => return Err(CmdError::new("unknown_action")),
     }
@@ -407,5 +423,63 @@ mod tests {
         let view = notices_action_with(&state, &key, "never", &opener, None).unwrap();
         assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer));
         assert!(state.life.workflow_drafts().is_empty(), "never prepares nothing");
+    }
+    #[test]
+    fn dont_offer_here_uses_the_standing_answers_for_offers_and_proposals() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        // An application-order offer: the same persistent "never" answer.
+        let key = seed_offer(&state, "browser");
+        notices_action_with(&state, &key, "dont_offer_here", &opener, None).unwrap();
+        let journal = state.life.recent_journal(20).unwrap();
+        assert!(
+            journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "never"),
+            "the standing never answer is recorded: {journal:?}"
+        );
+        // A proposal: the skill's policy becomes Deny and the card is gone.
+        let key = state.life.notice_propose("make_note", &json!({ "text": "never here" }));
+        let view = notices_action_with(&state, &key, "dont_offer_here", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.key != key), "the proposal card is removed");
+        assert_eq!(state.life.permissions().policy("make_note"), crate::skills::Policy::Deny);
+        let refused = state.life.permissions();
+        let error = state.skills.run_approved("make_note", &json!({ "text": "x" }), &refused, &opener).unwrap_err();
+        assert_eq!(error.code, "denied", "the standing deny outlives the card and a restart");
+        assert!(!state.paths.data_dir.join("notes.md").exists());
+    }
+
+    #[test]
+    fn dont_offer_here_never_stops_a_watched_routine() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let opener = TestOpener::new();
+        state
+            .life
+            .update_settings(|settings| {
+                settings.senses.accessibility = true;
+                settings.senses.context = true;
+                settings.senses.desktop = true;
+            })
+            .unwrap();
+        let steps = vec![
+            buddy_core::workflow::WorkflowStep::OpenApp { app: "browser".into() },
+            buddy_core::workflow::WorkflowStep::OpenApp { app: "editor".into() },
+        ];
+        let base = crate::life::now();
+        for index in 0..5u32 {
+            let at = base + 86_400.0 * f64::from(if index >= 3 { 1 } else { 0 }) + f64::from(index) * 400.0;
+            state.life.learn_shape_at_for_test(steps.clone(), at);
+        }
+        let (notices, _unread, _quiet) = state.life.notices();
+        let card = notices.iter().find(|notice| notice.kind == NoticeKind::WorkflowOffer).expect("a workflow offer card");
+        let key = card.key.clone();
+        let view = notices_action_with(&state, &key, "dont_offer_here", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer));
+        state.life.learn_shape_at_for_test(steps, base + 86_400.0 * 2.0);
+        let (notices, _unread, _quiet) = state.life.notices();
+        assert!(
+            notices.iter().all(|notice| notice.kind != NoticeKind::WorkflowOffer),
+            "never persists through the same standing answer, so the routine is not offered again"
+        );
     }
 }

@@ -15,12 +15,13 @@ pub mod glance;
 pub mod input;
 pub mod plan;
 pub mod presence;
+pub mod rewind;
 pub mod system;
 pub mod voice;
 
 use crate::life::Life;
 use crate::log::warning;
-use plan::{DesktopAction, Plan};
+use plan::{DesktopAction, Plan, PlanConfidence};
 use serde::Serialize;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -57,6 +58,7 @@ pub struct PendingPlanView {
     pub round: u32,
     pub risky: bool,
     pub say: Option<String>,
+    pub confidence: PlanConfidence,
     pub actions: Vec<DesktopAction>,
 }
 
@@ -131,6 +133,8 @@ pub struct SensesView {
     pub last_rounds: u32,
     pub last_actions: Vec<String>,
     pub pending: Option<PendingPlanView>,
+    /// What the last desktop task can still rewind (D-069): counts and limits only.
+    pub rewind: Option<rewind::RewindView>,
     pub audio_level: f64,
     pub audio_active: bool,
     pub audio_error: Option<String>,
@@ -175,6 +179,11 @@ pub trait Platform: Send + Sync {
     /// the stable code to stop with when replay is stopped, timed out or a sense turns off.
     fn focused_control(&self, _read_text: bool, _check: accessibility::Check<'_>) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
         Err("accessibility_unavailable")
+    }
+    /// Brings the named window back to the front (best effort, D-069); an unavailable
+    /// platform reports it instead of guessing.
+    fn focus_window(&self, _app: &str, _title: &str) -> Result<(), String> {
+        Err("focus_unavailable".into())
     }
     /// A control by its semantic locator (app, frame, role, name); metadata only.
     fn find_control(
@@ -238,6 +247,9 @@ impl Platform for RealPlatform {
     }
     fn accessibility_available(&self) -> bool {
         accessibility::available()
+    }
+    fn focus_window(&self, app: &str, title: &str) -> Result<(), String> {
+        capture::focus_window(app, title)
     }
     fn focused_control(&self, read_text: bool, check: accessibility::Check<'_>) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
         accessibility::focused_control(read_text, check)
@@ -305,6 +317,8 @@ struct Runtime {
     last_rounds: u32,
     last_actions: Vec<String>,
     pending: Option<Pending>,
+    /// The last task's rewind plan, in memory only (D-069).
+    rewind: Option<rewind::RewindPlan>,
     decision: Option<Decision>,
     cancel: Option<Arc<TaskCancel>>,
     current_task: Option<u64>,
@@ -326,6 +340,7 @@ impl Default for Runtime {
             last_rounds: 0,
             last_actions: Vec::new(),
             pending: None,
+            rewind: None,
             decision: None,
             cancel: None,
             current_task: None,
@@ -506,6 +521,7 @@ impl SensesHost {
         r.last_rounds = 0;
         r.last_actions.clear();
         r.pending = None;
+        r.rewind = None;
         r.decision = None;
         r.approved_task = None;
         r.approved_until = None;
@@ -555,6 +571,23 @@ impl SensesHost {
 
     pub fn set_last_error(&self, code: Option<&str>) {
         self.runtime().last_error = code.map(str::to_string);
+    }
+
+    /// Stores the last task's rewind plan (memory only) and its panel view.
+    pub(crate) fn set_rewind(&self, plan: rewind::RewindPlan) {
+        self.runtime().rewind = Some(plan);
+    }
+
+    pub(crate) fn clear_rewind(&self) {
+        self.runtime().rewind = None;
+    }
+
+    pub(crate) fn rewind_view(&self) -> Option<rewind::RewindView> {
+        self.runtime().rewind.as_ref().map(|plan| plan.view())
+    }
+
+    pub(crate) fn take_rewind(&self) -> Option<rewind::RewindPlan> {
+        self.runtime().rewind.take()
     }
 
     /// Stops any running task or pending approval, releases input and marks the state.
@@ -617,6 +650,7 @@ impl SensesHost {
                     round,
                     risky,
                     say: plan.say.clone(),
+                    confidence: plan.confidence,
                     actions: plan.actions.clone(),
                 },
             });
@@ -842,6 +876,7 @@ impl SensesHost {
             self.life.clear_context_note();
         }
         if settings.privacy_mode || !settings.desktop_control {
+            self.clear_rewind();
             let has_task = {
                 let r = self.runtime();
                 r.busy || r.pending.is_some()

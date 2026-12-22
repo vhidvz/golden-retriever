@@ -280,11 +280,31 @@ export interface DesktopAction {
   [key: string]: unknown;
 }
 
+export type PlanConfidence = "sure" | "not_sure";
+
+/** What the last desktop task can still rewind (D-069): counts and limit codes only. */
+export interface RewindView {
+  available: boolean;
+  field_count: number;
+  window_restorable: boolean;
+  skill_restorable: boolean;
+  limits: string[];
+}
+
+/** The outcome of one rewind: what came back and what could not. */
+export interface RewindResultView {
+  restored_fields: number;
+  restored_window: boolean;
+  undone_skill: boolean;
+  limits: string[];
+}
+
 export interface PendingPlanView {
   request: string;
   round: number;
   risky: boolean;
   say: string | null;
+  confidence: PlanConfidence;
   actions: DesktopAction[];
 }
 
@@ -353,6 +373,8 @@ export interface SensesView {
   last_rounds: number;
   last_actions: string[];
   pending: PendingPlanView | null;
+  /** What the last desktop task can still rewind, memory only (D-069). */
+  rewind: RewindView | null;
   audio_level: number;
   audio_active: boolean;
   audio_error: string | null;
@@ -959,6 +981,7 @@ export const api = {
   desktopCancel: () => invoke<SensesView>("desktop_cancel"),
   desktopStop: () => invoke<SensesView>("desktop_stop"),
   desktopVoice: (on: boolean) => invoke<SensesView>("desktop_voice", { on }),
+  desktopRewind: () => invoke<RewindResultView>("desktop_rewind"),
   petTalkToggle: () => invoke<SensesView>("pet_talk_toggle"),
 
   noticesList: () => invoke<NoticesView>("notices_list"),

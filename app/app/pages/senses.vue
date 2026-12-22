@@ -7,6 +7,7 @@ import {
   type DesktopAction,
   type SenseModelChoice,
   type SenseSource,
+  type RewindResultView,
   type SensesView,
 } from "~/lib/api";
 import { fill, formatNumber, formatPercent } from "~/lib/i18n";
@@ -22,6 +23,8 @@ const request = ref("");
 const looking = ref<"screen" | "camera" | null>(null);
 const look = ref<{ kind: "screen" | "camera"; summary: string } | null>(null);
 const lookError = ref<string | null>(null);
+// The last rewind's outcome, shown once below the desktop control card (D-069).
+const rewindResult = ref<RewindResultView | null>(null);
 let pollTimer: number | undefined;
 let lastEscape = 0;
 
@@ -149,11 +152,42 @@ function lookDisabled(kind: "screen" | "camera"): boolean {
 
 async function load(): Promise<void> {
   try {
-    view.value = await api.sensesState();
+    const next = await api.sensesState();
+    view.value = next;
+    if ((activeStates as readonly string[]).includes(next.state)) rewindResult.value = null;
     loadFailed.value = false;
   } catch {
     if (!view.value) loadFailed.value = true;
   }
+}
+
+/** Rewinds the last desktop task once: fields, previous window and any skill change. */
+async function rewind(): Promise<void> {
+  if (busy.value || !view.value?.rewind?.available) return;
+  busy.value = true;
+  error.value = null;
+  try {
+    rewindResult.value = await api.desktopRewind();
+    await load();
+  } catch (e) {
+    error.value = errorText(errorCode(e));
+  } finally {
+    busy.value = false;
+  }
+}
+
+function rewindLines(result: RewindResultView): string[] {
+  const lines: string[] = [];
+  if (result.restored_fields > 0) {
+    const forms = t.value.senses.rewind.fields;
+    const count = formatNumber(lang.value, result.restored_fields);
+    lines.push(fill(result.restored_fields === 1 ? forms.one : forms.other, { count }));
+  }
+  if (result.restored_window) lines.push(t.value.senses.rewind.windowBack);
+  if (result.undone_skill) lines.push(t.value.senses.rewind.skillUndone);
+  if (lines.length === 0) lines.push(t.value.senses.rewind.nothing);
+  for (const code of result.limits) lines.push(t.value.senses.rewind.limits[code] ?? code);
+  return lines;
 }
 
 function schedulePoll(): void {
@@ -235,6 +269,7 @@ async function runCommand(): Promise<void> {
   const text = request.value.trim();
   busy.value = true;
   error.value = null;
+  rewindResult.value = null;
   try {
     view.value = await api.desktopCommand(text);
     request.value = "";
@@ -481,6 +516,9 @@ onUnmounted(() => {
           {{ t.senses.control.requestLabel }}: <span dir="auto">{{ pending.request }}</span>
         </p>
         <p v-if="pending.say" dir="auto">{{ t.senses.control.sayLabel }}: {{ pending.say }}</p>
+        <p class="small">
+          {{ t.senses.control.confidence }}: {{ t.senses.control.confidenceWords[pending.confidence] ?? pending.confidence }}
+        </p>
         <p v-if="pending.risky" role="alert" class="warn">{{ t.senses.control.risky }}</p>
         <ul class="known">
           <li v-for="(action, index) in pending.actions" :key="index">
@@ -502,6 +540,23 @@ onUnmounted(() => {
             <li v-for="(kind, index) in view.last_actions" :key="index">{{ actionKindLabel(kind) }}</li>
           </ul>
         </div>
+      </div>
+      <div v-if="view.rewind" class="detail rewind">
+        <strong>{{ t.senses.rewind.title }}</strong>
+        <p class="small muted">{{ t.senses.rewind.hint }}</p>
+        <ul v-if="view.rewind.limits.length" class="small muted">
+          <li v-for="code in view.rewind.limits" :key="code">{{ t.senses.rewind.limits[code] ?? code }}</li>
+        </ul>
+        <div v-if="view.rewind.available" class="actions">
+          <button type="button" :disabled="busy || !view.desktop_control || view.privacy" @click="rewind">
+            {{ t.senses.rewind.action }}
+          </button>
+        </div>
+      </div>
+      <div v-if="rewindResult" class="detail rewind-result">
+        <ul>
+          <li v-for="line in rewindLines(rewindResult)" :key="line">{{ line }}</li>
+        </ul>
       </div>
     </section>
 

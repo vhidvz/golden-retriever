@@ -149,6 +149,7 @@ fn build_view(state: &AppState) -> SensesView {
         last_rounds: runtime.last_rounds,
         last_actions: runtime.last_actions,
         pending: runtime.pending,
+        rewind: state.senses.rewind_view(),
         audio_level: runtime.audio_level,
         audio_active: runtime.audio_active,
         audio_error: runtime.audio_error,
@@ -403,6 +404,14 @@ pub fn desktop_stop(state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdEr
 pub fn pet_talk_toggle(app: AppHandle, state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdError> {
     crate::pet_talk::open_or_cancel(&state, &app).map_err(CmdError::new)?;
     Ok(build_view(&state))
+}
+
+/// Rewinds the last desktop task: restores typed fields whose old value was known, brings
+/// the previous window back, and takes back a skill change made during the task (D-069).
+#[tauri::command]
+pub async fn desktop_rewind(state: State<'_, Arc<AppState>>) -> Result<super::rewind::RewindResultView, CmdError> {
+    let state_arc = Arc::clone(&state);
+    tokio::task::spawn_blocking(move || super::rewind::run(&state_arc)).await.map_err(|_| CmdError::new("internal"))?
 }
 
 #[tauri::command]
@@ -810,6 +819,13 @@ pub async fn glance_loop(state: Arc<AppState>, handle: AppHandle) {
             }
         }
     }
+}
+
+/// A test-only view reader so the rewind tests can inspect the Senses view without a Tauri
+/// handle.
+#[cfg(test)]
+pub(crate) fn senses_view_for_test(state: &AppState) -> SensesView {
+    build_view(state)
 }
 
 #[cfg(test)]

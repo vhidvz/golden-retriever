@@ -74,22 +74,38 @@ pub struct NoticeInput {
     pub workflow_offer: Option<WorkflowOfferInput>,
 }
 
+/// What the observations behind an offer were when it was made (D-069): how often the shape
+/// or sequence was seen, on how many days, and how the person answered earlier offers. Counts
+/// only, never content.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct Observation {
+    pub times: u32,
+    pub days: u32,
+    pub accepted: u32,
+    pub declined: u32,
+}
+
 /// An offer to prepare a draft routine from a watched shape (D-066). The steps are semantic
-/// locators; no typed text is ever carried.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// locators; no typed text is ever carried. `evidence` is shown behind a one-tap Why (D-069).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct WorkflowOfferInput {
     pub id: String,
     pub shape: String,
     pub steps: Vec<WorkflowStep>,
+    #[serde(default)]
+    pub evidence: Observation,
 }
 
-/// His own idea, waiting for the person's answer.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+/// His own idea, waiting for the person's answer. `evidence` is shown behind a one-tap Why.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct OfferInput {
     pub id: String,
     pub habit: String,
     pub app: String,
     pub his_idea: bool,
+    #[serde(default)]
+    pub evidence: Observation,
 }
 
 /// A spoken request the person has not answered yet.
@@ -153,6 +169,7 @@ impl NoticeBoard {
                         "habit": offer.habit,
                         "app": offer.app,
                         "his_idea": offer.his_idea,
+                        "why": offer.evidence,
                     }),
                 });
             }
@@ -177,7 +194,7 @@ impl NoticeBoard {
                     created: now,
                     read: false,
                     quiet: false,
-                    data: json!({ "id": offer.id, "shape": offer.shape, "steps": offer.steps }),
+                    data: json!({ "id": offer.id, "shape": offer.shape, "steps": offer.steps, "why": offer.evidence }),
                 });
             }
         }
@@ -550,7 +567,7 @@ mod tests {
                 text: String::new(),
             },
         ];
-        state.workflow_offer = Some(WorkflowOfferInput { id: "42".into(), shape: "shape-1".into(), steps: steps.clone() });
+        state.workflow_offer = Some(WorkflowOfferInput { id: "42".into(), shape: "shape-1".into(), steps: steps.clone(), ..Default::default() });
         assert!(board.update(&state, 1.0));
         assert_eq!(keys(&board), ["workflow-offer-42"]);
         let card = &board.notices()[0];
@@ -558,7 +575,7 @@ mod tests {
         assert_eq!(card.data["shape"], "shape-1");
         assert_eq!(card.data["steps"], json!(steps));
         // Quiet, away or asleep keeps the card off the board.
-        state.workflow_offer = Some(WorkflowOfferInput { id: "43".into(), shape: "shape-2".into(), steps });
+        state.workflow_offer = Some(WorkflowOfferInput { id: "43".into(), shape: "shape-2".into(), steps, ..Default::default() });
         state.quiet = true;
         assert!(board.update(&state, 2.0));
         assert!(board.notices().is_empty(), "the stale offer card left and quiet holds the new one");
@@ -589,7 +606,7 @@ mod tests {
         // Before leaving: a pending proposal, an offer and a need.
         board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
         board.record_result("make_note", &json!({ "text": "x" }), true, "noted", 0.0);
-        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true });
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true, ..Default::default() });
         state.needs.hunger = 0.9;
         board.update(&state, 0.0);
         assert_eq!(board.notices().len(), 4, "proposal, result, offer and need");
@@ -637,7 +654,7 @@ mod tests {
         let mut board = NoticeBoard::default();
         let mut state = input();
         state.needs.hunger = 0.9;
-        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true });
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true, ..Default::default() });
         board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
         board.record_result("make_note", &json!({ "text": "x" }), true, "noted", 0.0);
         board.error("microphone_unavailable", 0.0);
@@ -687,7 +704,13 @@ mod tests {
     fn an_offer_waits_for_presence_awake_and_not_quiet() {
         let mut board = NoticeBoard::default();
         let mut state = input();
-        state.offer = Some(OfferInput { id: "7".into(), habit: "terminal > editor > browser".into(), app: "browser".into(), his_idea: true });
+        state.offer = Some(OfferInput {
+            id: "7".into(),
+            habit: "terminal > editor > browser".into(),
+            app: "browser".into(),
+            his_idea: true,
+            ..Default::default()
+        });
         state.quiet = true;
         assert!(!board.update(&state, 0.0), "quiet");
         state.quiet = false;
@@ -706,7 +729,7 @@ mod tests {
     fn a_dismissed_offer_never_reopens() {
         let mut board = NoticeBoard::default();
         let mut state = input();
-        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: false });
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: false, ..Default::default() });
         board.update(&state, 0.0);
         assert!(board.answer_offer("7", true));
         assert!(board.notices().is_empty());
@@ -756,5 +779,28 @@ mod tests {
         assert!(board.update(&state, 0.0));
         assert!(board.notices()[0].quiet);
         assert_eq!(board.notices()[0].kind, NoticeKind::Need);
+    }
+    #[test]
+    fn offer_cards_carry_the_counts_behind_them_for_a_one_tap_why() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        let evidence = Observation { times: 6, days: 3, accepted: 2, declined: 1 };
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b > c".into(), app: "c".into(), his_idea: true, evidence });
+        let steps = vec![WorkflowStep::OpenApp { app: "browser".into() }, WorkflowStep::OpenApp { app: "editor".into() }];
+        state.workflow_offer = Some(WorkflowOfferInput {
+            id: "8".into(),
+            shape: "shape-1".into(),
+            steps,
+            evidence: Observation { times: 5, days: 2, accepted: 1, declined: 0 },
+        });
+        assert!(board.update(&state, 1.0));
+        let offer = board.notices().iter().find(|notice| notice.kind == NoticeKind::Offer).unwrap();
+        assert_eq!(offer.data["why"]["times"], 6);
+        assert_eq!(offer.data["why"]["days"], 3);
+        assert_eq!(offer.data["why"]["accepted"], 2);
+        assert_eq!(offer.data["why"]["declined"], 1);
+        let routine = board.notices().iter().find(|notice| notice.kind == NoticeKind::WorkflowOffer).unwrap();
+        assert_eq!(routine.data["why"]["times"], 5);
+        assert_eq!(routine.data["why"]["days"], 2);
     }
 }

@@ -552,6 +552,18 @@ impl Sim {
         self.patterns.answers()
     }
 
+    /// Counts behind an application-order offer for the one-tap Why (D-069): times, days,
+    /// accepted, declined. Only what the pattern engine already keeps.
+    pub fn habit_observation(&self, key: &str) -> Option<(u32, u32, u32, u32)> {
+        self.patterns.habit(key).map(|seen| (seen.times, seen.days, seen.accepted, seen.declined))
+    }
+
+    /// Counts behind a watched-shape offer for the one-tap Why (D-069): times, days, accepted,
+    /// declined.
+    pub fn shape_observation(&self, key: &str) -> Option<(u32, u32, u32, u32)> {
+        self.workflows.learning().shape(key).map(|seen| (seen.times, seen.days, seen.accepted, seen.declined))
+    }
+
     /// Every habit he has noticed, with the person's answers, for the About page.
     pub fn learned_habits(&self) -> Vec<LearnedHabit> {
         self.patterns.learned()

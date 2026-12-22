@@ -96,11 +96,24 @@ pub enum DesktopAction {
     },
 }
 
-/// A validated plan: optional words for the person and at most [`MAX_ACTIONS`] actions.
+/// The planner's plain confidence word (FR-SKILL-7): "sure" or "not sure", never a made-up
+/// percentage. Missing or unrecognised answers read "not sure", the cautious word.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanConfidence {
+    Sure,
+    #[default]
+    NotSure,
+}
+
+/// A validated plan: optional words for the person, the planner's confidence word, and at
+/// most [`MAX_ACTIONS`] actions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
     #[serde(default)]
     pub say: Option<String>,
+    #[serde(default)]
+    pub confidence: PlanConfidence,
     pub actions: Vec<DesktopAction>,
 }
 
@@ -120,6 +133,8 @@ impl PlanError {
 struct RawPlan {
     #[serde(default)]
     say: Option<String>,
+    #[serde(default)]
+    confidence: Option<String>,
     #[serde(default)]
     actions: Vec<DesktopAction>,
 }
@@ -143,6 +158,10 @@ pub fn validate_plan(text: &str, image_w: u32, image_h: u32, screen_w: u32, scre
     if say.as_ref().is_some_and(|s| s.chars().count() > MAX_SAY_CHARS) {
         return Err(PlanError::new("bad_plan", "the note is too long"));
     }
+    let confidence = match raw.confidence.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("sure") => PlanConfidence::Sure,
+        _ => PlanConfidence::NotSure,
+    };
     let scale = |x: f64, y: f64, what: &str| -> Result<(f64, f64), PlanError> {
         if !x.is_finite() || !y.is_finite() || x < 0.0 || y < 0.0 || x > f64::from(image_w) || y > f64::from(image_h) {
             return Err(PlanError::new("out_of_bounds", format!("{what} is outside the image ({x}, {y})")));
@@ -250,7 +269,7 @@ pub fn validate_plan(text: &str, image_w: u32, image_h: u32, screen_w: u32, scre
         };
         actions.push(mapped);
     }
-    Ok(Plan { say, actions })
+    Ok(Plan { say, confidence, actions })
 }
 
 /// Finds the first balanced JSON object in the model's answer, tolerating code fences and
@@ -515,6 +534,18 @@ mod tests {
         assert_eq!(plan.actions[0], DesktopAction::Click { x: 1280.0, y: 720.0, button: ClickButton::Left, count: 1 });
         assert_eq!(plan.actions[1], DesktopAction::Type { text: "hello".into() });
         assert!(needs_approval(&plan));
+    }
+
+    #[test]
+    fn the_planner_confidence_is_a_plain_word_and_never_a_percentage() {
+        let sure = image_plan(r#"{"confidence":"sure","actions":[{"action":"wait","ms":10}]}"#).unwrap();
+        assert_eq!(sure.confidence, PlanConfidence::Sure);
+        let not_sure = image_plan(r#"{"confidence":"not sure","actions":[{"action":"wait","ms":10}]}"#).unwrap();
+        assert_eq!(not_sure.confidence, PlanConfidence::NotSure);
+        let missing = image_plan(r#"{"actions":[{"action":"wait","ms":10}]}"#).unwrap();
+        assert_eq!(missing.confidence, PlanConfidence::NotSure, "missing reads as the cautious word");
+        let percent = image_plan(r#"{"confidence":"0.9","actions":[{"action":"wait","ms":10}]}"#).unwrap();
+        assert_eq!(percent.confidence, PlanConfidence::NotSure, "a percentage is never kept");
     }
 
     #[test]

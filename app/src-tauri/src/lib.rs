@@ -532,6 +532,7 @@ pub fn run() {
             senses::commands::desktop_cancel,
             senses::commands::desktop_stop,
             senses::commands::desktop_voice,
+            senses::commands::desktop_rewind,
             senses::commands::pet_talk_toggle,
             account::account_overview,
             account::account_refresh,

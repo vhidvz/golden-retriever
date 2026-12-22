@@ -24,6 +24,7 @@ const apiMock = vi.hoisted(() => ({
   desktopStop: vi.fn(),
   desktopVoice: vi.fn(),
   petTalkToggle: vi.fn(),
+  desktopRewind: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -80,6 +81,7 @@ const BASE: SensesView = {
   last_rounds: 0,
   last_actions: [],
   pending: null,
+  rewind: null,
   audio_level: 0,
   audio_active: false,
   audio_error: null,
@@ -98,6 +100,7 @@ const PENDING: SensesView = {
     round: 1,
     risky: false,
     say: "I will click Save",
+    confidence: "sure",
     actions: [
       { action: "click", x: 10, y: 20, button: "left", count: 1 },
       { action: "type", text: "hello" },
@@ -151,6 +154,7 @@ beforeEach(() => {
   apiMock.desktopStop.mockResolvedValue(STOPPED);
   apiMock.desktopVoice.mockResolvedValue({ ...BASE, desktop_listen: true, state: "listening" });
   apiMock.petTalkToggle.mockResolvedValue({ ...BASE, pet_talk: true, senses: { ...BASE.senses, microphone: true } });
+  apiMock.desktopRewind.mockResolvedValue({ restored_fields: 0, restored_window: false, undone_skill: false, limits: [] });
 });
 
 describe("Senses", () => {
@@ -222,6 +226,7 @@ describe("Senses", () => {
     expect(apiMock.desktopCommand).toHaveBeenCalledWith("click save and write hello");
     const updated = card(wrapper, "Desktop control");
     expect(updated.text()).toContain("Waiting for your answer.");
+    expect(updated.text()).toContain("Confidence: sure");
     expect(updated.text()).toContain("Click left at 10, 20");
     expect(updated.text()).toContain("Type: hello");
     await updated.findAll("button").find((b) => b.text() === "Approve and run")!.trigger("click");
@@ -247,6 +252,66 @@ describe("Senses", () => {
     await stopped.findAll("button").find((b) => b.text() === "Start voice session")!.trigger("click");
     await flushPromises();
     expect(apiMock.desktopVoice).toHaveBeenCalledWith(true);
+    wrapper.unmount();
+  });
+
+  it("offers Rewind after a task with its honest limits and shows what came back", async () => {
+    const rewound: SensesView = {
+      ...BASE,
+      senses: { ...BASE.senses, screen: true },
+      desktop_control: true,
+      state: "done",
+      rewind: null,
+    };
+    apiMock.sensesState
+      .mockResolvedValueOnce({
+        ...BASE,
+        senses: { ...BASE.senses, screen: true },
+        desktop_control: true,
+        state: "done",
+        rewind: {
+          available: true,
+          field_count: 1,
+          window_restorable: true,
+          skill_restorable: false,
+          limits: ["actions_not_reversible"],
+        },
+      })
+      .mockResolvedValue(rewound);
+    apiMock.desktopRewind.mockResolvedValue({
+      restored_fields: 1,
+      restored_window: true,
+      undone_skill: false,
+      limits: ["actions_not_reversible"],
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+
+    const control = card(wrapper, "Desktop control");
+    expect(control.text()).toContain("Clicks, drags, scrolling, keys and hotkeys can't be undone automatically.");
+    await control.findAll("button").find((b) => b.text() === "Rewind this task")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.desktopRewind).toHaveBeenCalledTimes(1);
+    const result = card(wrapper, "Desktop control").find(".rewind-result").text();
+    expect(result).toContain("1 typed field put back.");
+    expect(result).toContain("The previous window is back in front.");
+    expect(result).toContain("Clicks, drags, scrolling, keys and hotkeys can't be undone automatically.");
+    wrapper.unmount();
+  });
+
+  it("shows Rewind limits without a button when nothing can be undone", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, screen: true },
+      desktop_control: true,
+      state: "done",
+      rewind: { available: false, field_count: 0, window_restorable: false, skill_restorable: false, limits: ["actions_not_reversible"] },
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const control = card(wrapper, "Desktop control");
+    expect(control.findAll("button").some((b) => b.text() === "Rewind this task")).toBe(false);
+    expect(control.text()).toContain("Clicks, drags, scrolling, keys and hotkeys can't be undone automatically.");
     wrapper.unmount();
   });
 

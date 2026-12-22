@@ -95,6 +95,7 @@ const COMMANDS: &[&str] = &[
     "desktop_cancel",
     "desktop_stop",
     "desktop_voice",
+    "desktop_rewind",
     "pet_talk_toggle",
     "account_overview",
     "account_refresh",

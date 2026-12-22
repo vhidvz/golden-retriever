@@ -250,6 +250,79 @@ pub fn foreground() -> Option<Foreground> {
     None
 }
 
+/// Brings the named window back to the front, best effort (D-069). Finds the window by its
+/// application and title, then uses the desktop's own activation path: `_NET_ACTIVE_WINDOW`
+/// on Linux X11/XWayland, `SetForegroundWindow` on Windows. A Wayland-native session with no
+/// X11 windows, an unknown window or a refused call reports `focus_unavailable`, never a
+/// guess.
+pub fn focus_window(app: &str, title: &str) -> Result<(), String> {
+    let windows = xcap::Window::all().map_err(|_| "focus_unavailable".to_string())?;
+    let wanted_title = title.trim().to_lowercase();
+    let mut best: Option<(u8, u32)> = None;
+    for window in windows {
+        if window.is_minimized().unwrap_or(false) {
+            continue;
+        }
+        let found_app = window.app_name().unwrap_or_default();
+        if !super::accessibility::app_matches(app, &found_app) {
+            continue;
+        }
+        let found_title = window.title().unwrap_or_default().to_lowercase();
+        let score = if !wanted_title.is_empty() && found_title == wanted_title {
+            3
+        } else if !wanted_title.is_empty() && found_title.contains(&wanted_title) {
+            2
+        } else {
+            1
+        };
+        if let Ok(id) = window.id()
+            && best.is_none_or(|(known, _)| score > known)
+        {
+            best = Some((score, id));
+        }
+    }
+    let (_, id) = best.ok_or_else(|| "focus_unavailable".to_string())?;
+    focus_id(id)
+}
+
+#[cfg(target_os = "linux")]
+fn focus_id(window: u32) -> Result<(), String> {
+    use x11rb::connection::Connection;
+    use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
+    let (connection, screen) = x11rb::connect(None).map_err(|_| "focus_unavailable".to_string())?;
+    let root = connection.setup().roots.get(screen).ok_or_else(|| "focus_unavailable".to_string())?.root;
+    let atom = connection
+        .intern_atom(false, b"_NET_ACTIVE_WINDOW")
+        .map_err(|_| "focus_unavailable".to_string())?
+        .reply()
+        .map_err(|_| "focus_unavailable".to_string())?
+        .atom;
+    let event = ClientMessageEvent::new(32, window, atom, [1u32, x11rb::CURRENT_TIME, 0, 0, 0]);
+    connection
+        .send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
+        .map_err(|_| "focus_unavailable".to_string())?;
+    connection.flush().map_err(|_| "focus_unavailable".to_string())?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn focus_id(window: u32) -> Result<(), String> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
+    let hwnd = HWND(window as usize as *mut core::ffi::c_void);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() { Ok(()) } else { Err("focus_unavailable".into()) }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows)))]
+fn focus_id(_window: u32) -> Result<(), String> {
+    Err("focus_unavailable".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

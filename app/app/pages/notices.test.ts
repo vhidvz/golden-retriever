@@ -145,7 +145,7 @@ describe("Notices", () => {
 
     const card = notice(wrapper, "My bowl is looking empty");
     expect(card.text()).toContain("Could we get some dinner?");
-    expect(card.findAll("button").map((button) => button.text())).toEqual(["Feed", "Later"]);
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Feed", "Later", "Why?"]);
     wrapper.unmount();
   });
 
@@ -188,7 +188,7 @@ describe("Notices", () => {
     const card = notice(wrapper, "I have an idea");
     expect(card.text()).toContain("terminal > editor > browser");
     expect(card.text()).toContain("browser");
-    expect(card.findAll("button").map((button) => button.text())).toEqual(["Yes, go ahead", "Always", "Not now", "Don't ask again"]);
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Yes, go ahead", "Always", "Not now", "Don't ask again", "Why?"]);
     await card.findAll("button").find((button) => button.text() === "Always")!.trigger("click");
     await flushPromises();
     expect(apiMock.noticesAction).toHaveBeenCalledWith("offer-9", "always");
@@ -269,7 +269,7 @@ describe("Notices", () => {
     expect(card.text()).toContain("I kept your spot warm.");
     expect(card.text()).toContain("While you were out: 2 care notes, 1 idea, 1 request, 1 problem.");
     expect(card.text()).toContain("Waiting for you: 4.");
-    expect(card.findAll("button").map((button) => button.text())).toEqual(["Dismiss"]);
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Dismiss", "Why?"]);
     await card.find("button").trigger("click");
     await flushPromises();
     expect(apiMock.noticesAction).toHaveBeenCalledWith("welcome-back", "dismiss");
@@ -324,6 +324,7 @@ describe("Notices", () => {
       "Always prepare it",
       "Not now",
       "Don't ask again",
+      "Why?",
     ]);
     await card.findAll("button").find((button) => button.text() === "Prepare a draft")!.trigger("click");
     await flushPromises();
@@ -346,7 +347,74 @@ describe("Notices", () => {
       "همیشه آماده کن",
       "الان نه",
       "دیگر نپرس",
+      "چرا؟",
     ]);
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+
+  it("shows the observations behind an offer and sends Don't offer this here", async () => {
+    const withWhy = {
+      ...OFFER,
+      data: { ...OFFER.data, why: { times: 6, days: 3, accepted: 2, declined: 1 } },
+    };
+    apiMock.noticesList.mockResolvedValue(view([withWhy]));
+    apiMock.noticesSeen.mockResolvedValue(view([withWhy]));
+    apiMock.noticesAction.mockResolvedValue(view([]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "I have an idea");
+    expect(card.find(".why").exists()).toBe(false);
+    const toggle = card.findAll("button").find((button) => button.text() === "Why?")!;
+    expect(toggle.attributes("aria-expanded")).toBe("false");
+    await toggle.trigger("click");
+    const why = card.find(".why");
+    expect(why.exists()).toBe(true);
+    expect(why.text()).toContain("You did this sequence 6 times on 3 days.");
+    expect(why.text()).toContain("You said yes 2 times.");
+    expect(why.text()).toContain("You said not now 1 times.");
+    expect(card.find("button.why-toggle").text()).toBe("Hide why");
+    expect(card.find("button.why-toggle").attributes("aria-expanded")).toBe("true");
+
+    await why.findAll("button").find((button) => button.text() === "Don't offer this here")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("offer-9", "dont_offer_here");
+    wrapper.unmount();
+  });
+
+  it("gives a proposal and a need their own observations, and only offers Don't offer where it applies", async () => {
+    apiMock.noticesList.mockResolvedValue(view([PROPOSAL, NEED]));
+    apiMock.noticesSeen.mockResolvedValue(view([PROPOSAL, NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const proposal = notice(wrapper, "He is waiting for your answer");
+    await proposal.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
+    expect(proposal.find(".why").text()).toContain("This is what you asked for: note down “buy milk”.");
+    expect(proposal.find(".why").text()).toContain("It needs your yes before it runs.");
+    expect(proposal.find(".why").findAll("button").map((button) => button.text())).toEqual(["Don't offer this here"]);
+
+    const need = notice(wrapper, "My bowl is looking empty");
+    await need.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
+    expect(need.find(".why").text()).toContain("One of his needs passed the point where he speaks up.");
+    expect(need.find(".why").findAll("button")).toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it("shows the why counts in Persian digits", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    const whyOffer = { ...OFFER, data: { ...OFFER.data, why: { times: 6, days: 3, accepted: 2, declined: 0 } } };
+    apiMock.noticesList.mockResolvedValue(view([whyOffer]));
+    apiMock.noticesSeen.mockResolvedValue(view([whyOffer]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "یک فکر دارم");
+    await card.findAll("button").find((button) => button.text() === "چرا؟")!.trigger("click");
+    expect(card.find(".why").text()).toContain("این ترتیب را ۶ بار در ۳ روز انجام دادید.");
+    expect(card.find(".why").text()).toContain("۲ بار بله گفتید.");
     wrapper.unmount();
     await setLanguage("English");
   });

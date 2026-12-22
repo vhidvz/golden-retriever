@@ -9,7 +9,7 @@ use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::skills::Permissions;
 use anyhow::Result;
-use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal, WorkflowOfferInput};
+use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, Observation, OfferInput, Proposal, WorkflowOfferInput};
 use buddy_core::patterns::{HabitAnswer, LearnedHabit};
 use buddy_core::reflection::Reflection;
 use buddy_core::sim::Answer;
@@ -1063,17 +1063,23 @@ fn refresh_notices(inner: &mut Inner, at: f64) {
     if inner.pending_workflow_offer.as_ref().is_some_and(|offer| at >= offer.expires_at) {
         drop_pending_workflow_offer(inner, at);
     }
-    let workflow_offer = inner.pending_workflow_offer.as_ref().map(|offer| WorkflowOfferInput {
-        id: offer.id.clone(),
-        shape: offer.key.clone(),
-        steps: offer.steps.clone(),
+    let workflow_offer = inner.pending_workflow_offer.as_ref().map(|offer| {
+        let evidence = inner.sim.shape_observation(&offer.key).map_or(Observation::default(), |(times, days, accepted, declined)| Observation {
+            times,
+            days,
+            accepted,
+            declined,
+        });
+        WorkflowOfferInput { id: offer.id.clone(), shape: offer.key.clone(), steps: offer.steps.clone(), evidence }
     });
-    let offer = inner.pending_offer.as_ref().filter(|offer| !offer.standing).map(|offer| OfferInput {
-        id: offer.id.clone(),
-        habit: offer.habit.clone(),
-        app: offer.app.clone(),
-        his_idea: true,
-    });
+    let offer =
+        inner.pending_offer.as_ref().filter(|offer| !offer.standing).map(|offer| {
+            let evidence = inner
+                .sim
+                .habit_observation(&offer.habit)
+                .map_or(Observation::default(), |(times, days, accepted, declined)| Observation { times, days, accepted, declined });
+            OfferInput { id: offer.id.clone(), habit: offer.habit.clone(), app: offer.app.clone(), his_idea: true, evidence }
+        });
     let state = inner.sim.snapshot(at);
     let mind = inner.sim.mind();
     let input = NoticeInput {
