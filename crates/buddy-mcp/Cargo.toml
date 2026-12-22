@@ -7,6 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+http = "1.6.0"
+futures-util.workspace = true
 async-trait = "0.1.89"
 keyring.workspace = true
 reqwest.workspace = true

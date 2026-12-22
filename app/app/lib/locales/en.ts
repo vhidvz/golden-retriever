@@ -735,7 +735,7 @@ export const en = {
     destructiveHint: "Every call is confirmed before it runs.",
     callLog: "Recent calls",
     noCalls: "No calls yet.",
-    outcomes: { done: "done", failed: "failed", "timed out": "timed out", blocked: "blocked", stopped: "stopped", unreachable: "no answer", denied: "denied" } as Record<string, string>,
+    outcomes: { done: "done", failed: "failed", "timed out": "timed out", blocked: "blocked", stopped: "stopped", unreachable: "no answer", denied: "denied", unauthorized: "sign-in needed" } as Record<string, string>,
     approval: {
       title: "Allow this call?",
       intro: "{server} wants to use its tool {tool}.",

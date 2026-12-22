@@ -14,7 +14,7 @@
 
 use crate::log::warning;
 use buddy_ai::{ToolError, ToolHandler, ToolSpec};
-use buddy_mcp::{McpClient, Permission, ServerConfig, ToolInfo};
+use buddy_mcp::{McpClient, Permission, ServerConfig, StepUpRequest, ToolInfo};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::future::Future;
@@ -44,6 +44,9 @@ pub struct ApprovalAsk {
 /// Asks the person and resolves true only on an explicit approval. The host installs it.
 pub type Approver = Arc<dyn Fn(ApprovalAsk) -> Pin<Box<dyn Future<Output = bool> + Send>> + Send + Sync>;
 
+/// Carries a tool call's scope upgrade challenge back to the host for the next Connect.
+pub type StepUp = Arc<dyn Fn(&str, StepUpRequest) + Send + Sync>;
+
 /// What an offered tool borrows from the host: the live permission, the approval channel, the
 /// server's cancellation generation, and the call log.
 #[derive(Clone)]
@@ -52,6 +55,7 @@ pub struct Live {
     pub approver: Option<Approver>,
     pub cancel: watch::Receiver<u64>,
     pub recorder: Option<Recorder>,
+    pub step_up: Option<StepUp>,
 }
 
 /// One tool of one server.
@@ -161,6 +165,11 @@ impl ToolHandler for McpTool {
                     }
                 },
             };
+            if let Some(request) = self.client.take_step_up()
+                && let Some(step_up) = &self.live.step_up
+            {
+                step_up(&self.server, request);
+            }
             pending.done = true;
             if let Some(recorder) = &self.live.recorder {
                 let outcome = match &result {
@@ -169,6 +178,7 @@ impl ToolHandler for McpTool {
                     Err(ToolError::Failed(code)) if code == "cancelled" && self.permission() == Permission::Deny => "blocked",
                     Err(ToolError::Failed(code)) if code == "cancelled" => "stopped",
                     Err(ToolError::Failed(code)) if code == "unreachable" => "unreachable",
+                    Err(ToolError::Failed(code)) if code == "unauthorized" => "unauthorized",
                     Err(_) => "failed",
                 };
                 recorder(&self.server, &self.tool.name, outcome);
@@ -262,7 +272,7 @@ mod tests {
     /// generation stays open, as the host keeps it for a connected server.
     fn live(permission: Permission) -> (Live, watch::Sender<u64>) {
         let (sender, receiver) = watch::channel(0u64);
-        (Live { permission: Arc::new(move |_, _| permission), approver: None, cancel: receiver, recorder: None }, sender)
+        (Live { permission: Arc::new(move |_, _| permission), approver: None, cancel: receiver, recorder: None, step_up: None }, sender)
     }
 
     /// One scripted turn: the first round asks for `call`, the second answers.
@@ -380,7 +390,7 @@ mod tests {
         let tools = client.list_tools().await.expect("the tools");
         let (sender, receiver) = watch::channel(0u64);
         let approver: Approver = Arc::new(|_| Box::pin(std::future::pending()));
-        let live = Live { permission: Arc::new(|_, _| Permission::Ask), approver: Some(approver), cancel: receiver, recorder: None };
+        let live = Live { permission: Arc::new(|_, _| Permission::Ask), approver: Some(approver), cancel: receiver, recorder: None, step_up: None };
         let handlers = allowed_tools(&server(&[("echo", Permission::Ask)]), Arc::clone(&client), &tools, live);
         let handler = Arc::clone(&handlers[0]);
         let args2 = {

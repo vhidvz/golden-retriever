@@ -10,6 +10,6 @@ pub mod registry;
 pub mod tools;
 
 pub use client::{HttpAuth, McpClient, McpFailure};
-pub use oauth::{CredentialBackend, KeyringStore, MemoryStore, Opener};
+pub use oauth::{CredentialBackend, KeyringStore, MemoryStore, Opener, StepUpRequest};
 pub use registry::{McpError, McpFile, Permission, ServerConfig, Transport};
 pub use tools::{ToolCall, ToolInfo};

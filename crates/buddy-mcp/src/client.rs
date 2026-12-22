@@ -7,18 +7,18 @@
 //! A remote server that answers 401 (or 403 insufficient scope) starts the OAuth flow when the
 //! person asked to connect; tokens live in the credential store, never in a file or a view.
 
-use crate::oauth::{self, CredentialBackend, Interactive, OAuthError, Opener};
+use crate::oauth::{self, CredentialBackend, Interactive, OAuthError, Opener, StepUpRequest};
 use crate::tools::{ToolCall, ToolInfo};
 use rmcp::ServiceError;
 use rmcp::model::{CallToolRequestParams, ClientConfig, ContentBlock, Implementation, ProtocolVersion};
 use rmcp::service::{ClientInitializeError, ClientLifecycleMode, ClientServiceExt, RoleClient, RunningService};
-use rmcp::transport::auth::WWWAuthenticateParams;
+use rmcp::transport::auth::{AuthError, WWWAuthenticateParams};
 use rmcp::transport::child_process::TokioChildProcess;
 use rmcp::transport::streamable_http_client::{StreamableHttpClientTransport, StreamableHttpClientTransportConfig};
 use rmcp::transport::which_command;
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use url::Url;
 
@@ -28,10 +28,36 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const PREFERRED: [ProtocolVersion; 1] = [ProtocolVersion::V_2026_07_28];
 const LEGACY: ProtocolVersion = ProtocolVersion::V_2025_11_25;
 
+/// An OAuth failure hidden inside a transport error, as the contract's code: a rejected or
+/// missing token is `unauthorized`, while an unreachable authorization server or a transient
+/// refresh failure is `unreachable`.
+fn auth_failure_code(error: &(dyn std::error::Error + 'static)) -> Option<&'static str> {
+    let mut source = Some(error);
+    while let Some(current) = source {
+        if let Some(auth) = current.downcast_ref::<AuthError>() {
+            return Some(match auth {
+                AuthError::HttpError(_) | AuthError::DiscoveryRequestFailed { .. } | AuthError::TokenRefreshFailed(_) => "unreachable",
+                _ => "unauthorized",
+            });
+        }
+        source = current.source();
+    }
+    None
+}
+
 /// A failed handshake as the contract's codes: an unreachable process is not a protocol error.
 fn connect_code(error: &ClientInitializeError) -> &'static str {
     if error.is_authorization_required() || error.auth_challenge().is_some() {
         return "unauthorized";
+    }
+    match error {
+        ClientInitializeError::TransportError { error, .. } => {
+            if let Some(code) = auth_failure_code(error.error.as_ref()) {
+                return code;
+            }
+        }
+        ClientInitializeError::LegacyFallbackFailed { fallback, .. } => return connect_code(fallback),
+        _ => {}
     }
     match error {
         ClientInitializeError::TransportError { .. } | ClientInitializeError::ConnectionClosed(_) | ClientInitializeError::Cancelled => "unreachable",
@@ -45,6 +71,11 @@ fn connect_code(error: &ClientInitializeError) -> &'static str {
 fn service_code(error: &ServiceError) -> &'static str {
     if error.is_authorization_required() || error.auth_challenge().is_some() {
         return "unauthorized";
+    }
+    if let ServiceError::TransportSend(error) = error
+        && let Some(code) = auth_failure_code(error.error.as_ref())
+    {
+        return code;
     }
     match error {
         ServiceError::TransportSend(_) | ServiceError::TransportClosed | ServiceError::Cancelled { .. } => "unreachable",
@@ -93,11 +124,20 @@ impl McpFailure {
 }
 
 /// The person-facing half of a remote sign-in: the browser seam, the app's language for the
-/// loopback page (D-036), and how long the callback is awaited.
-pub struct HttpAuth<'a> {
-    pub opener: &'a dyn Opener,
-    pub language: Option<&'a str>,
+/// loopback page (D-036), how long the callback is awaited, and a scope upgrade the server asked
+/// for earlier (carried into the next Connect or Try again).
+#[derive(Clone)]
+pub struct HttpAuth {
+    pub opener: Arc<dyn Opener>,
+    pub language: Option<String>,
     pub timeout: Duration,
+    pub step_up: Option<StepUpRequest>,
+}
+
+impl HttpAuth {
+    pub fn new(opener: Arc<dyn Opener>, language: Option<String>, timeout: Duration) -> HttpAuth {
+        HttpAuth { opener, language, timeout, step_up: None }
+    }
 }
 
 /// Why one HTTP connect attempt failed, before it is turned into a contract code.
@@ -145,6 +185,10 @@ pub struct McpClient {
     /// For a remote server, where its tokens live so a diagnostic line can have them redacted
     /// before it reaches the log.
     redactor: Option<(Arc<dyn CredentialBackend>, String)>,
+    /// The remote endpoint, for a scope upgrade challenge.
+    url: Option<String>,
+    /// A step-up the server asked for on a tool call, for the host's next interactive Connect.
+    pending_step_up: Mutex<Option<StepUpRequest>>,
 }
 
 impl std::fmt::Debug for McpClient {
@@ -197,7 +241,7 @@ impl McpClient {
             .await
             .map_err(|_| McpFailure::new("timeout", name))?
             .map_err(|error| McpFailure::new(connect_code(&error), format!("{name}: {error}")))?;
-        Ok(McpClient { name: name.to_string(), running, timeout, stderr, redactor: None })
+        Ok(McpClient { name: name.to_string(), running, timeout, stderr, redactor: None, url: None, pending_step_up: Mutex::new(None) })
     }
 
     /// Connects to a remote Streamable HTTP server with the credentials already stored for it.
@@ -209,25 +253,26 @@ impl McpClient {
 
     /// The same connection, allowed to start the OAuth flow in the system browser when the
     /// server asks for authorization (401, or 403 insufficient scope) and the person chose to
-    /// connect it. The flow runs at most once per call; a second refusal reads `unauthorized`.
-    pub async fn connect_http_interactive(
-        name: &str,
-        url: &str,
-        store: Arc<dyn CredentialBackend>,
-        auth: HttpAuth<'_>,
-    ) -> Result<McpClient, McpFailure> {
+    /// connect it. The flow runs at most once per kind (sign-in, step-up); a second refusal
+    /// reads `unauthorized`.
+    pub async fn connect_http_interactive(name: &str, url: &str, store: Arc<dyn CredentialBackend>, auth: HttpAuth) -> Result<McpClient, McpFailure> {
         Self::connect_http_with(name, url, store, Some(auth)).await
     }
 
-    async fn connect_http_with(
-        name: &str,
-        url: &str,
-        store: Arc<dyn CredentialBackend>,
-        auth: Option<HttpAuth<'_>>,
-    ) -> Result<McpClient, McpFailure> {
+    async fn connect_http_with(name: &str, url: &str, store: Arc<dyn CredentialBackend>, auth: Option<HttpAuth>) -> Result<McpClient, McpFailure> {
         let parsed = Url::parse(url).map_err(|error| McpFailure::new("protocol", format!("{name}: {error}")))?;
         let mut sign_in_used = false;
         let mut step_up_used = false;
+        if let Some(auth) = auth.as_ref()
+            && let Some(request) = auth.step_up.clone()
+        {
+            let interactive = Interactive { opener: auth.opener.as_ref(), language: auth.language.as_deref(), timeout: auth.timeout };
+            oauth::reauthorize(name, url, &store, &interactive, Some(&request)).await.map_err(|failed| {
+                let detail = oauth::redact(store.as_ref(), name, format!("{name}: {}", failed.detail));
+                McpFailure::new(failed.code, detail)
+            })?;
+            step_up_used = true;
+        }
         loop {
             let error = match Self::attempt_http(name, url, Arc::clone(&store)).await {
                 Ok(client) => return Ok(client),
@@ -256,21 +301,9 @@ impl McpClient {
                 }
                 sign_in_used = true;
             }
-            let mut scopes: Vec<String> = params
-                .as_ref()
-                .and_then(|params| params.scope.as_deref())
-                .map(|scope| scope.split_whitespace().map(str::to_string).collect())
-                .unwrap_or_default();
-            // Re-authorization asks for the previously granted scopes as well as the new ones.
-            if let Some(stored) = store.load(name).and_then(|text| serde_json::from_str::<rmcp::transport::auth::StoredCredentials>(&text).ok()) {
-                for scope in stored.granted_scopes {
-                    if !scopes.contains(&scope) {
-                        scopes.push(scope);
-                    }
-                }
-            }
-            let interactive = Interactive { opener: auth.opener, language: auth.language, timeout: auth.timeout };
-            if let Err(failed) = oauth::authorize_interactive(name, url, &store, &interactive, challenge.as_deref(), &scopes).await {
+            let request = challenge.as_deref().map(|header| oauth::step_up_from_challenge(header, url));
+            let interactive = Interactive { opener: auth.opener.as_ref(), language: auth.language.as_deref(), timeout: auth.timeout };
+            if let Err(failed) = oauth::reauthorize(name, url, &store, &interactive, request.as_ref()).await {
                 let detail = oauth::redact(store.as_ref(), name, format!("{name}: {}", failed.detail));
                 return Err(McpFailure::new(failed.code, detail));
             }
@@ -278,7 +311,10 @@ impl McpClient {
     }
 
     async fn attempt_http(name: &str, url: &str, store: Arc<dyn CredentialBackend>) -> Result<McpClient, AttemptError> {
-        let client = oauth::authorized_client(name, url, &store).await.map_err(AttemptError::Auth)?;
+        let client = tokio::time::timeout(CONNECT_TIMEOUT, oauth::authorized_client(name, url, &store))
+            .await
+            .map_err(|_| AttemptError::Timeout)?
+            .map_err(AttemptError::Auth)?;
         let transport = StreamableHttpClientTransport::with_client(client, StreamableHttpClientTransportConfig::with_uri(url));
         let config = ClientConfig::new(Default::default(), Implementation::new("Golden Retriever", env!("CARGO_PKG_VERSION")));
         let lifecycle = ClientLifecycleMode::Auto { preferred_versions: PREFERRED.to_vec(), legacy_version: Some(LEGACY) };
@@ -286,7 +322,15 @@ impl McpClient {
             .await
             .map_err(|_| AttemptError::Timeout)?
             .map_err(|error| AttemptError::Connect(Box::new(error)))?;
-        Ok(McpClient { name: name.to_string(), running, timeout: CONNECT_TIMEOUT, stderr: None, redactor: Some((store, name.to_string())) })
+        Ok(McpClient {
+            name: name.to_string(),
+            running,
+            timeout: CONNECT_TIMEOUT,
+            stderr: None,
+            redactor: Some((store, name.to_string())),
+            url: Some(url.to_string()),
+            pending_step_up: Mutex::new(None),
+        })
     }
 
     /// Takes the server's stderr reader once, so the shell can forward it to the log. The child
@@ -298,15 +342,72 @@ impl McpClient {
     /// The tools the server lists, in its own words. Bounded by the connect timeout: a server
     /// that answers the probe and then hangs is a `timeout`, never a page that never loads.
     pub async fn list_tools(&self) -> Result<Vec<ToolInfo>, McpFailure> {
+        match self.list_tools_once().await {
+            Ok(tools) => Ok(tools),
+            Err((failure, challenge)) => {
+                if failure.code == "unauthorized"
+                    && let Some(challenge) = challenge
+                {
+                    self.remember_step_up(&challenge);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Lists the tools during an interactive Connect: if the server asks for a wider scope (or
+    /// a fresh sign-in) here, runs the one step-up authorization in the browser and retries the
+    /// list once.
+    pub async fn list_tools_with_step_up(&self, auth: &HttpAuth) -> Result<Vec<ToolInfo>, McpFailure> {
+        match self.list_tools_once().await {
+            Ok(tools) => Ok(tools),
+            Err((failure, challenge)) => {
+                if failure.code != "unauthorized" {
+                    return Err(failure);
+                }
+                let Some(challenge) = challenge else { return Err(failure) };
+                let (Some((store, name)), Some(url)) = (self.redactor.as_ref(), self.url.as_deref()) else { return Err(failure) };
+                let request = oauth::step_up_from_challenge(&challenge, url);
+                let interactive = Interactive { opener: auth.opener.as_ref(), language: auth.language.as_deref(), timeout: auth.timeout };
+                oauth::reauthorize(name, url, store, &interactive, Some(&request)).await.map_err(|failed| {
+                    let detail = oauth::redact(store.as_ref(), name, format!("{name}: {}", failed.detail));
+                    McpFailure::new(failed.code, detail)
+                })?;
+                match self.list_tools_once().await {
+                    Ok(tools) => Ok(tools),
+                    Err((failure, challenge)) => {
+                        if failure.code == "unauthorized"
+                            && let Some(challenge) = challenge
+                        {
+                            self.remember_step_up(&challenge);
+                        }
+                        Err(failure)
+                    }
+                }
+            }
+        }
+    }
+
+    async fn list_tools_once(&self) -> Result<Vec<ToolInfo>, (McpFailure, Option<String>)> {
         // Every page: a server with more tools than one page must not be silently cut short.
-        let tools = tokio::time::timeout(self.timeout, self.running.list_all_tools())
-            .await
-            .map_err(|_| McpFailure::new("timeout", format!("{}: the tool list did not answer in time", self.name)))?
-            .map_err(|error| self.failure(service_code(&error), error))?;
+        let tools = match tokio::time::timeout(self.timeout, self.running.list_all_tools()).await {
+            Ok(Ok(tools)) => tools,
+            Ok(Err(error)) => {
+                let challenge = error.auth_challenge().map(str::to_string);
+                let code = service_code(&error);
+                return Err((self.failure(code, error), challenge));
+            }
+            Err(_) => {
+                return Err((McpFailure::new("timeout", format!("{}: the tool list did not answer in time", self.name)), None));
+            }
+        };
         if tools.len() > crate::registry::MAX_TOOLS_PER_SERVER {
-            return Err(McpFailure::new(
-                "result_too_large",
-                format!("{}: the server lists {} tools; the limit is {}", self.name, tools.len(), crate::registry::MAX_TOOLS_PER_SERVER),
+            return Err((
+                McpFailure::new(
+                    "result_too_large",
+                    format!("{}: the server lists {} tools; the limit is {}", self.name, tools.len(), crate::registry::MAX_TOOLS_PER_SERVER),
+                ),
+                None,
             ));
         }
         Ok(tools
@@ -320,11 +421,37 @@ impl McpClient {
             .collect())
     }
 
+    /// The step-up a tool call asked for, once; the host carries it into the next interactive
+    /// Connect.
+    pub fn take_step_up(&self) -> Option<StepUpRequest> {
+        self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).take()
+    }
+
+    fn remember_step_up(&self, challenge: &str) {
+        if let Some(url) = self.url.as_deref() {
+            *self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(oauth::step_up_from_challenge(challenge, url));
+        }
+    }
+
     /// Calls one tool. The server's error flag is kept; its message stays in the result for the
-    /// caller to log, never for a notification.
+    /// caller to log, never for a notification. A `WWW-Authenticate` challenge is kept as a
+    /// pending step-up for the host; the call itself never opens a browser (the tool loop's
+    /// per-call bound is far shorter than a sign-in).
     pub async fn call_tool(&self, tool: &str, arguments: Map<String, Value>) -> Result<ToolCall, McpFailure> {
         let params = CallToolRequestParams::new(tool.to_string()).with_arguments(arguments);
-        let result = self.running.call_tool(params).await.map_err(|error| self.failure(call_code(&error), error))?;
+        let result = match self.running.call_tool(params).await {
+            Ok(result) => result,
+            Err(error) => {
+                let challenge = error.auth_challenge().map(str::to_string);
+                let code = call_code(&error);
+                if code == "unauthorized"
+                    && let Some(challenge) = challenge
+                {
+                    self.remember_step_up(&challenge);
+                }
+                return Err(self.failure(code, error));
+            }
+        };
         let text = result
             .content
             .iter()
@@ -369,6 +496,14 @@ mod tests {
         let mut arguments = Map::new();
         arguments.insert("text".into(), Value::String("hello".into()));
         arguments
+    }
+
+    #[test]
+    fn an_oauth_transport_failure_maps_to_its_contract_code() {
+        assert_eq!(auth_failure_code(&AuthError::TokenRefreshFailed("connection reset".into())), Some("unreachable"));
+        assert_eq!(auth_failure_code(&AuthError::AuthorizationRequired), Some("unauthorized"));
+        assert_eq!(auth_failure_code(&AuthError::TokenRefreshRejected("invalid_grant".into())), Some("unauthorized"));
+        assert_eq!(auth_failure_code(&std::io::Error::other("plain")), None);
     }
 
     #[test]
@@ -536,11 +671,12 @@ mod tests {
         }
     }
 
-    fn http_auth<'a>(browser: &'a Browser) -> HttpAuth<'a> {
-        HttpAuth { opener: browser, language: None, timeout: Duration::from_secs(10) }
+    fn http_auth(browser: &Arc<Browser>) -> HttpAuth {
+        let opener: Arc<dyn Opener> = browser.clone();
+        HttpAuth::new(opener, None, Duration::from_secs(10))
     }
 
-    async fn authorized_remote(fixture: &HttpFixture, store: &Arc<dyn CredentialBackend>, browser: &Browser) -> McpClient {
+    async fn authorized_remote(fixture: &HttpFixture, store: &Arc<dyn CredentialBackend>, browser: &Arc<Browser>) -> McpClient {
         McpClient::connect_http_interactive("remote", &fixture.url, Arc::clone(store), http_auth(browser)).await.expect("the browser flow authorizes")
     }
 
@@ -562,6 +698,10 @@ mod tests {
         (access, refresh)
     }
 
+    fn authorization_params(url: &Url) -> std::collections::HashMap<String, String> {
+        url.query_pairs().map(|(name, value)| (name.into_owned(), value.into_owned())).collect()
+    }
+
     #[tokio::test]
     async fn a_remote_server_lists_tools() {
         let fixture = http_fixture(&[]).await;
@@ -570,9 +710,7 @@ mod tests {
         let tools = client.list_tools().await.expect("the remote tool list");
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].name, "echo");
-        let mut arguments = Map::new();
-        arguments.insert("text".into(), Value::String("hello".into()));
-        let call = client.call_tool("echo", arguments).await.expect("the remote call");
+        let call = client.call_tool("echo", arguments()).await.expect("the remote call");
         assert_eq!(call.text, "echo: hello");
         client.close().await;
     }
@@ -587,14 +725,13 @@ mod tests {
         assert_eq!(refused.code, "unauthorized", "no browser opens without the person asking");
         assert!(!memory.has("remote"));
 
-        let browser = Browser::following();
+        let browser = Arc::new(Browser::following());
         let client = authorized_remote(&fixture, &store, &browser).await;
         let opened = browser.opened();
         assert_eq!(opened.len(), 1, "one authorization page opened");
         let authorize = &opened[0];
         assert_eq!(authorize.path(), "/authorize");
-        let params: std::collections::HashMap<String, String> =
-            authorize.query_pairs().map(|(name, value)| (name.into_owned(), value.into_owned())).collect();
+        let params = authorization_params(authorize);
         assert_eq!(params.get("response_type").map(String::as_str), Some("code"));
         assert_eq!(params.get("code_challenge_method").map(String::as_str), Some("S256"));
         assert!(params.get("code_challenge").is_some_and(|value| !value.is_empty()));
@@ -605,7 +742,7 @@ mod tests {
         client.close().await;
 
         // A later connection reuses the stored credentials and opens no browser.
-        let refusing = Browser::refusing();
+        let refusing = Arc::new(Browser::refusing());
         let again = McpClient::connect_http_interactive("remote", &fixture.url, Arc::clone(&store), http_auth(&refusing))
             .await
             .expect("stored credentials connect");
@@ -619,7 +756,7 @@ mod tests {
         let fixture = http_fixture(&["--auth"]).await;
         let memory = Arc::new(MemoryStore::new());
         let store: Arc<dyn CredentialBackend> = memory.clone();
-        let browser = Browser::following();
+        let browser = Arc::new(Browser::following());
         let client = authorized_remote(&fixture, &store, &browser).await;
         let before = memory.stored("remote").expect("credentials stored");
         let (old_access, _) = tokens_in(&before);
@@ -637,29 +774,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_insufficient_scope_answer_reauthorizes_once() {
+    async fn concurrent_calls_after_expiry_refresh_without_replaying_a_refresh_token() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let store: Arc<dyn CredentialBackend> = memory.clone();
+        let browser = Arc::new(Browser::following());
+        let client = authorized_remote(&fixture, &store, &browser).await;
+
+        let http = reqwest::Client::builder().no_proxy().build().expect("a client");
+        http.post(format!("{}/test/expire", fixture.base)).send().await.expect("the fixture expires the access token");
+
+        let (first, second) = tokio::join!(client.list_tools(), client.list_tools());
+        assert_eq!(first.expect("the first call refreshes").len(), 1);
+        assert_eq!(second.expect("the second call uses the rotated refresh token").len(), 1);
+        assert_eq!(browser.opened().len(), 1, "no browser opens for a refresh");
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_insufficient_scope_answer_reauthorizes_once_and_keeps_the_prior_scopes() {
         let fixture = http_fixture(&["--auth", "--required-scope", "mcp:write", "--minimal-scopes"]).await;
-        let store: Arc<dyn CredentialBackend> = Arc::new(MemoryStore::new());
-        let browser = Browser::following();
+        let memory = Arc::new(MemoryStore::new());
+        let store: Arc<dyn CredentialBackend> = memory.clone();
+        let browser = Arc::new(Browser::following());
         let client =
             McpClient::connect_http_interactive("remote", &fixture.url, store, http_auth(&browser)).await.expect("the step-up flow authorizes");
         let opened = browser.opened();
         assert_eq!(opened.len(), 2, "one sign-in, then one step-up for the missing scope");
-        let scopes: Vec<String> = opened
-            .iter()
-            .map(|url| url.query_pairs().find(|(name, _)| name == "scope").map(|(_, value)| value.into_owned()).unwrap_or_default())
-            .collect();
-        assert!(scopes[1].split_whitespace().any(|scope| scope == "mcp:write"), "the step-up asks for the missing scope: {scopes:?}");
+        let first = authorization_params(&opened[0]);
+        let second = authorization_params(&opened[1]);
+        assert_eq!(first.get("client_id"), second.get("client_id"), "the step-up reuses the registered public client");
+        let scopes: Vec<&str> = second.get("scope").map(|scope| scope.split_whitespace().collect()).unwrap_or_default();
+        assert!(scopes.contains(&"mcp:write"), "the step-up asks for the missing scope: {scopes:?}");
+        assert!(scopes.contains(&"mcp:tools"), "the step-up keeps the previously granted scope: {scopes:?}");
         assert_eq!(client.list_tools().await.expect("the wider token lists tools").len(), 1);
         client.close().await;
     }
 
     #[tokio::test]
-    async fn a_token_never_reaches_the_interface() {
-        let fixture = http_fixture(&["--auth"]).await;
+    async fn a_tool_list_that_needs_a_wider_scope_steps_up_during_connect() {
+        let fixture = http_fixture(&["--auth", "--list-scope", "mcp:write", "--minimal-scopes"]).await;
         let memory = Arc::new(MemoryStore::new());
         let store: Arc<dyn CredentialBackend> = memory.clone();
-        let browser = Browser::following();
+        let browser = Arc::new(Browser::following());
+        let auth = http_auth(&browser);
+        let client =
+            McpClient::connect_http_interactive("remote", &fixture.url, Arc::clone(&store), auth.clone()).await.expect("the handshake connects");
+        let tools = client.list_tools_with_step_up(&auth).await.expect("the tool list steps up and lists");
+        assert_eq!(tools.len(), 1);
+        let opened = browser.opened();
+        assert_eq!(opened.len(), 2, "one sign-in plus one step-up at the tool list");
+        let first = authorization_params(&opened[0]);
+        let second = authorization_params(&opened[1]);
+        assert_eq!(first.get("client_id"), second.get("client_id"));
+        let scopes: Vec<&str> = second.get("scope").map(|scope| scope.split_whitespace().collect()).unwrap_or_default();
+        assert!(scopes.contains(&"mcp:write") && scopes.contains(&"mcp:tools"), "{scopes:?}");
+        client.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_that_needs_a_wider_scope_keeps_a_pending_step_up_for_the_next_connect() {
+        let fixture = http_fixture(&["--auth", "--call-scope", "mcp:write", "--minimal-scopes"]).await;
+        let store: Arc<dyn CredentialBackend> = Arc::new(MemoryStore::new());
+        let browser = Arc::new(Browser::following());
+        let client = authorized_remote(&fixture, &store, &browser).await;
+        assert_eq!(client.list_tools().await.expect("the base scope lists tools").len(), 1);
+        let failure = client.call_tool("echo", arguments()).await.expect_err("the call needs a wider scope");
+        assert_eq!(failure.code, "unauthorized");
+        let request = client.take_step_up().expect("the challenge is kept for the next Connect");
+        assert!(request.scopes.iter().any(|scope| scope == "mcp:write"), "{request:?}");
+        client.close().await;
+
+        let mut auth = http_auth(&browser);
+        auth.step_up = Some(request);
+        let refreshed =
+            McpClient::connect_http_interactive("remote", &fixture.url, Arc::clone(&store), auth).await.expect("the pending step-up authorizes");
+        assert_eq!(browser.opened().len(), 2, "the initial sign-in and the step-up");
+        let call = refreshed.call_tool("echo", arguments()).await.expect("the wider token calls the tool");
+        assert_eq!(call.text, "echo: hello");
+        refreshed.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_stored_token_is_not_reused_for_a_different_server_url() {
+        let first = http_fixture(&["--auth"]).await;
+        let second = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let store: Arc<dyn CredentialBackend> = memory.clone();
+        let browser = Arc::new(Browser::following());
+        let client = authorized_remote(&first, &store, &browser).await;
+        client.close().await;
+        assert!(memory.has("remote"));
+
+        let refusal = McpClient::connect_http("remote", &second.url, Arc::clone(&store))
+            .await
+            .expect_err("the token bound to the first resource is never sent to the second");
+        assert_eq!(refusal.code, "unauthorized");
+        assert!(!memory.has("remote"), "the mismatched credential entry is deleted, not left to be inherited");
+    }
+
+    #[tokio::test]
+    async fn a_plain_http_authorization_endpoint_is_refused_before_the_browser_opens() {
+        let fixture = http_fixture(&["--auth", "--insecure-auth-endpoint"]).await;
+        let store: Arc<dyn CredentialBackend> = Arc::new(MemoryStore::new());
+        let browser = Arc::new(Browser::following());
+        let failure = McpClient::connect_http_interactive("remote", &fixture.url, store, http_auth(&browser))
+            .await
+            .expect_err("plain http off loopback is not an authorization endpoint");
+        assert_eq!(failure.code, "unauthorized");
+        assert!(browser.opened().is_empty(), "the browser is not opened for an insecure address");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_without_a_callback_ends_at_its_bound() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let store: Arc<dyn CredentialBackend> = Arc::new(MemoryStore::new());
+        let browser: Arc<dyn Opener> = Arc::new(Browser::default());
+        let started = std::time::Instant::now();
+        let failure = McpClient::connect_http_interactive("remote", &fixture.url, store, HttpAuth::new(browser, None, Duration::from_millis(200)))
+            .await
+            .expect_err("no callback arrives");
+        assert_eq!(failure.code, "unauthorized");
+        assert!(started.elapsed() >= Duration::from_millis(200) && started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    }
+
+    #[tokio::test]
+    async fn a_token_never_reaches_the_interface_or_the_log() {
+        let fixture = http_fixture(&["--auth", "--echo-auth-on-call"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let store: Arc<dyn CredentialBackend> = memory.clone();
+        let browser = Arc::new(Browser::following());
         let client = authorized_remote(&fixture, &store, &browser).await;
         let stored = memory.stored("remote").expect("credentials stored");
         let (access, refresh) = tokens_in(&stored);
@@ -667,10 +911,13 @@ mod tests {
         let client_debug = format!("{client:?}");
         assert!(!client_debug.contains(&access), "the client's Debug carries no token");
         assert!(!client_debug.contains(&refresh));
-        let credentials: rmcp::transport::auth::StoredCredentials = serde_json::from_str(&stored).expect("the SDK's stored credentials");
+        let entry: Value = serde_json::from_str(&stored).expect("the stored entry is JSON");
+        let credentials: rmcp::transport::auth::StoredCredentials =
+            serde_json::from_value(entry["credentials"].clone()).expect("the SDK's stored credentials");
         let credentials_debug = format!("{credentials:?}");
         assert!(!credentials_debug.contains(&access), "stored credentials redact their tokens");
         assert!(!credentials_debug.contains(&refresh));
+        assert!(!format!("{memory:?}").contains(&access), "the memory store's Debug carries no token");
         let config = crate::registry::ServerConfig {
             name: "remote".into(),
             enabled: true,
@@ -680,9 +927,16 @@ mod tests {
         let written = crate::registry::McpFile { servers: vec![config] }.to_json().expect("the file model is json");
         assert!(!written.contains(&access), "the settings file model holds no token");
         assert!(!written.contains(&refresh));
+
+        // A server that echoes the Authorization header in its error body is redacted before
+        // the detail reaches the log, and the detail carries no token.
+        let echoed = client.call_tool("echo", arguments()).await.expect_err("the fixture echoes the header and fails");
+        assert!(echoed.detail.contains("[redacted]"), "{}", echoed.detail);
+        assert!(!echoed.detail.contains(&access), "the error detail carries no token: {}", echoed.detail);
         client.close().await;
 
-        // A server's refusal reaches the caller as a code and a detail without the token.
+        // A server's refusal reaches the caller as a code and a detail without the token, and a
+        // rejected refresh token is cleared from the store instead of being retried forever.
         let tampered = stored.replace(&access, "access-LEAK-CHECK").replace(&refresh, "refresh-LEAK-CHECK");
         memory.save("remote", &tampered).expect("tampered credentials stored");
         let failure = McpClient::connect_http("remote", &fixture.url, Arc::clone(&store))
@@ -690,5 +944,6 @@ mod tests {
             .expect_err("the server and the refresh both refuse the tampered credentials");
         assert_eq!(failure.code, "unauthorized");
         assert!(!failure.detail.contains("LEAK-CHECK"), "the error detail carries no token: {}", failure.detail);
+        assert!(!memory.has("remote"), "a refresh token the authorization server rejected is cleared");
     }
 }

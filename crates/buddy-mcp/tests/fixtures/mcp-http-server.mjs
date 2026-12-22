@@ -11,6 +11,12 @@ const scopeIndex = process.argv.indexOf("--required-scope");
 const requiredScope = scopeIndex > -1 ? process.argv[scopeIndex + 1] : null;
 // Advertise only the basic scope so a server requiring more exercises the step-up flow.
 const minimalScopes = process.argv.includes("--minimal-scopes");
+const listScopeIndex = process.argv.indexOf("--list-scope");
+const listScope = listScopeIndex > -1 ? process.argv[listScopeIndex + 1] : null;
+const callScopeIndex = process.argv.indexOf("--call-scope");
+const callScope = callScopeIndex > -1 ? process.argv[callScopeIndex + 1] : null;
+const echoAuthOnCall = process.argv.includes("--echo-auth-on-call");
+const insecureAuthEndpoint = process.argv.includes("--insecure-auth-endpoint");
 
 const clients = new Map();
 const codes = new Map();
@@ -54,14 +60,26 @@ function json(response, status, value, headers = {}) {
   response.end(body);
 }
 
+function insufficient(response, base, scope) {
+  return json(
+    response,
+    403,
+    { error: "insufficient_scope" },
+    {
+      "WWW-Authenticate": `Bearer error="insufficient_scope", scope="${scope}", resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`,
+    },
+  );
+}
+
 async function mcp(request, response, base) {
   // Drain the request body before any early answer: answering a POST without reading its
   // body makes Node reset the keep-alive connection while the client is still sending.
   const text = await readBody(request);
+  let token;
+  const header = request.headers.authorization ?? "";
   if (authMode) {
-    const header = request.headers.authorization ?? "";
     const match = /^Bearer (.+)$/i.exec(header);
-    const token = match ? accessTokens.get(match[1]) : undefined;
+    token = match ? accessTokens.get(match[1]) : undefined;
     if (!token) {
       return json(
         response,
@@ -73,14 +91,7 @@ async function mcp(request, response, base) {
       );
     }
     if (requiredScope && !token.scope.split(/\s+/).includes(requiredScope)) {
-      return json(
-        response,
-        403,
-        { error: "insufficient_scope" },
-        {
-          "WWW-Authenticate": `Bearer error="insufficient_scope", scope="${requiredScope}", resource_metadata="${base}/.well-known/oauth-protected-resource/mcp"`,
-        },
-      );
+      return insufficient(response, base, requiredScope);
     }
   }
   let message;
@@ -96,6 +107,17 @@ async function mcp(request, response, base) {
   const { id: requestId, method, params } = message;
   const result = (value) => json(response, 200, { jsonrpc: "2.0", id: requestId, result: value });
   const error = (code, message) => json(response, 200, { jsonrpc: "2.0", id: requestId, error: { code, message } });
+
+  if (authMode && token && method === "tools/list" && listScope && !token.scope.split(/\s+/).includes(listScope)) {
+    return insufficient(response, base, listScope);
+  }
+  if (authMode && token && method === "tools/call" && callScope && !token.scope.split(/\s+/).includes(callScope)) {
+    return insufficient(response, base, callScope);
+  }
+  if (echoAuthOnCall && method === "tools/call") {
+    response.writeHead(400, { "Content-Type": "text/plain" });
+    return response.end(`the server echoed ${header}`);
+  }
 
   switch (method) {
     case "server/discover":
@@ -127,7 +149,23 @@ function authorize(response, url, base) {
   const method = url.searchParams.get("code_challenge_method");
   const scope = url.searchParams.get("scope") || "mcp:tools";
   const client = clients.get(clientId);
-  if (!client || !redirectUri || !client.redirect_uris.includes(redirectUri) || !state || !challenge || method !== "S256") {
+  const sameLoopback = (registered, requested) => {
+    try {
+      const a = new URL(registered);
+      const b = new URL(requested);
+      return (
+        a.protocol === "http:" &&
+        b.protocol === "http:" &&
+        a.hostname === "127.0.0.1" &&
+        b.hostname === "127.0.0.1" &&
+        a.pathname === b.pathname
+      );
+    } catch {
+      return false;
+    }
+  };
+  const redirectAllowed = client && redirectUri && (client.redirect_uris.includes(redirectUri) || sameLoopback(client.redirect_uris[0] ?? "", redirectUri));
+  if (!client || !redirectUri || !redirectAllowed || !state || !challenge || method !== "S256") {
     response.writeHead(400, { "Content-Type": "text/plain" });
     return response.end("invalid authorization request");
   }
@@ -199,7 +237,7 @@ const server = http.createServer(async (request, response) => {
   if (request.method === "GET" && (path === "/.well-known/oauth-authorization-server" || path === "/.well-known/openid-configuration")) {
     return json(response, 200, {
       issuer: base,
-      authorization_endpoint: `${base}/authorize`,
+      authorization_endpoint: insecureAuthEndpoint ? "http://auth.example.com/authorize" : `${base}/authorize`,
       token_endpoint: `${base}/token`,
       registration_endpoint: `${base}/register`,
       response_types_supported: ["code"],
@@ -240,6 +278,11 @@ const server = http.createServer(async (request, response) => {
   response.writeHead(404, { "Content-Type": "text/plain" });
   response.end("not found");
 });
+
+// Tests can pause between requests under load; keep idle client connections open past Node's
+// five-second default so a reused socket is never reset mid-flow.
+server.keepAliveTimeout = 60_000;
+server.headersTimeout = 65_000;
 
 server.listen(0, "127.0.0.1", () => {
   process.stdout.write(`listening ${server.address().port}\n`);

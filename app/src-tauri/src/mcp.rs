@@ -15,7 +15,7 @@ use crate::AppState;
 use crate::log::{info, warning};
 use buddy_ai::ToolHandler;
 use buddy_mcp::oauth::{self, CredentialBackend, KeyringStore};
-use buddy_mcp::{HttpAuth, McpClient, McpFailure, Permission, ServerConfig, ToolInfo, Transport};
+use buddy_mcp::{HttpAuth, McpClient, McpFailure, Permission, ServerConfig, StepUpRequest, ToolInfo, Transport};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
@@ -74,12 +74,19 @@ pub struct McpHost {
     last_error: Arc<Mutex<BTreeMap<String, String>>>,
     calls: Arc<Mutex<Vec<CallRecord>>>,
     pending: Arc<Mutex<BTreeMap<String, PendingCall>>>,
-    /// One connect at a time: the launch refresh and a page action can otherwise both spawn
-    /// the same server and one child would be left running with no owner.
-    connecting: tokio::sync::Mutex<()>,
+    /// One connect at a time per server: the launch refresh and a page action can otherwise
+    /// both spawn the same server, while another server's Connect stays unblocked (even in a
+    /// browser sign-in).
+    connecting: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     /// Where remote servers' OAuth credentials live. The app passes the OS credential store;
     /// a test substitutes an in-memory one so no real store is touched.
     credentials: Arc<dyn CredentialBackend>,
+    /// The last saved definition of each server. A connect captures its generation and checks
+    /// both after every wait, so a disable, removal or edit while a connect waits cancels it.
+    desired: Arc<Mutex<BTreeMap<String, ServerConfig>>>,
+    generations: Arc<Mutex<BTreeMap<String, u64>>>,
+    /// Scope upgrades a tool list or call asked for, carried to the next interactive Connect.
+    pending_step_up: Arc<Mutex<BTreeMap<String, StepUpRequest>>>,
 }
 
 impl Default for McpHost {
@@ -141,8 +148,113 @@ impl McpHost {
             last_error: Arc::default(),
             calls: Arc::default(),
             pending: Arc::default(),
-            connecting: tokio::sync::Mutex::new(()),
+            connecting: Arc::default(),
             credentials,
+            desired: Arc::default(),
+            generations: Arc::default(),
+            pending_step_up: Arc::default(),
+        }
+    }
+
+    fn connect_lock(&self, server: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.connecting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(locks.entry(server.to_string()).or_default())
+    }
+
+    fn generation(&self, server: &str) -> u64 {
+        self.generations.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(server).copied().unwrap_or(0)
+    }
+
+    fn bump_generation(&self, server: &str) {
+        let mut generations = self.generations.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let next = generations.get(server).copied().unwrap_or(0).wrapping_add(1);
+        generations.insert(server.to_string(), next);
+    }
+
+    fn same_endpoint(left: &ServerConfig, right: &ServerConfig) -> bool {
+        left.name == right.name && left.transport == right.transport
+    }
+
+    /// Records a server's saved definition; a change advances its generation.
+    fn set_desired(&self, server: &ServerConfig) {
+        let changed = {
+            let mut desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if desired.get(&server.name) == Some(server) {
+                false
+            } else {
+                desired.insert(server.name.clone(), server.clone());
+                true
+            }
+        };
+        if changed {
+            self.bump_generation(&server.name);
+        }
+    }
+
+    /// Replaces the known definitions from the saved file, advancing every changed name.
+    fn replace_desired(&self, servers: &[ServerConfig]) {
+        let next: BTreeMap<String, ServerConfig> = servers.iter().map(|server| (server.name.clone(), server.clone())).collect();
+        let changed: Vec<String> = {
+            let mut desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut changed = Vec::new();
+            for name in desired.keys().chain(next.keys()) {
+                if desired.get(name) != next.get(name) && !changed.contains(name) {
+                    changed.push(name.clone());
+                }
+            }
+            *desired = next;
+            changed
+        };
+        for name in changed {
+            self.bump_generation(&name);
+        }
+    }
+
+    /// Updates a saved definition without advancing the generation when only permissions changed.
+    fn update_desired(&self, server: &ServerConfig) {
+        let mut desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = desired.get_mut(&server.name)
+            && Self::same_endpoint(entry, server)
+            && entry.enabled == server.enabled
+        {
+            *entry = server.clone();
+            return;
+        }
+        drop(desired);
+        self.set_desired(server);
+    }
+
+    fn remove_desired(&self, server: &str) {
+        let existed = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server).is_some();
+        if existed {
+            self.bump_generation(server);
+        }
+    }
+
+    /// The current saved definition when it still names the same endpoint and is enabled.
+    fn fresh_desired(&self, server: &ServerConfig) -> Option<ServerConfig> {
+        let desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let current = desired.get(&server.name)?;
+        (current.enabled && Self::same_endpoint(current, server)).then(|| current.clone())
+    }
+
+    fn removed_or_disabled(&self, server: &str) -> bool {
+        self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(server).is_none_or(|current| !current.enabled)
+    }
+
+    fn clear_step_up(&self, server: &str) {
+        self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server);
+    }
+
+    fn take_pending_step_up(&self, server: &str) -> Option<StepUpRequest> {
+        self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server)
+    }
+
+    /// Removes a live client without advancing the generation (an internal replace).
+    fn drop_connected(&self, name: &str) {
+        let entry = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name);
+        if let Some(entry) = entry {
+            entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
         }
     }
 
@@ -162,14 +274,20 @@ impl McpHost {
                     log.remove(0);
                 }
             }
-            if outcome == "unreachable" {
+            if outcome == "unreachable" || outcome == "unauthorized" {
                 let entry = connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server);
                 if let Some(entry) = entry {
                     entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
                 }
-                errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.to_string(), "unreachable".to_string());
+                errors.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.to_string(), outcome.to_string());
             }
         });
+        let step_up: crate::tools::mcp::StepUp = {
+            let pending = Arc::clone(&self.pending_step_up);
+            Arc::new(move |server, request| {
+                pending.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.to_string(), request);
+            })
+        };
         let permission: crate::tools::mcp::PermissionOf = {
             let connected = Arc::clone(&self.connected);
             Arc::new(move |server, tool| {
@@ -215,6 +333,7 @@ impl McpHost {
                     approver: Some(Arc::clone(&approver)),
                     cancel,
                     recorder: Some(Arc::clone(&recorder)),
+                    step_up: matches!(server.transport, Transport::Http { .. }).then(|| Arc::clone(&step_up)),
                 };
                 crate::tools::mcp::allowed_tools(&server, client, &tools, live)
             })
@@ -224,31 +343,48 @@ impl McpHost {
     /// Connects one enabled server without opening a browser: a remote server uses only the
     /// credentials already stored for it (`unauthorized` when it needs the person's sign-in).
     pub async fn connect(&self, server: &ServerConfig) -> Result<(), McpFailure> {
+        self.set_desired(server);
         self.connect_with(server, None).await
     }
 
     /// Connects one enabled server and, for a remote server that asks for authorization,
-    /// opens the browser sign-in once. The page's Connect button uses this path.
-    pub async fn connect_interactive(&self, server: &ServerConfig, auth: HttpAuth<'_>) -> Result<(), McpFailure> {
+    /// opens the browser sign-in once. The page's Connect button uses this path. A scope
+    /// upgrade recorded by an earlier tool list or call is applied first.
+    pub async fn connect_interactive(&self, server: &ServerConfig, auth: HttpAuth) -> Result<(), McpFailure> {
+        self.set_desired(server);
         self.connect_with(server, Some(auth)).await
     }
 
     /// Connects one enabled server. A live client whose saved definition still matches is
     /// asked for its tool list again — a client that no longer answers is restarted once; a
     /// changed definition restarts it too, so a hand-edited permission is never kept stale.
-    async fn connect_with(&self, server: &ServerConfig, auth: Option<HttpAuth<'_>>) -> Result<(), McpFailure> {
-        let _connecting = self.connecting.lock().await;
-        if !server.enabled {
-            self.disconnect(&server.name);
+    /// The per-server lock and generation check ensure a connect that waited (a browser sign-in
+    /// or a slow network) never publishes a client or credentials after a disable or removal.
+    async fn connect_with(&self, server: &ServerConfig, auth: Option<HttpAuth>) -> Result<(), McpFailure> {
+        let lock = self.connect_lock(&server.name);
+        let _connecting = lock.lock().await;
+        let start_generation = self.generation(&server.name);
+        let Some(current) = self.fresh_desired(server) else {
+            self.drop_connected(&server.name);
             return Ok(());
+        };
+        let mut auth = auth;
+        if let Some(auth) = auth.as_mut()
+            && auth.step_up.is_none()
+        {
+            auth.step_up = self.take_pending_step_up(&server.name);
         }
         let same = {
             let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            connected.get(&server.name).filter(|entry| &entry.server == server).map(|entry| Arc::clone(&entry.client))
+            connected.get(&server.name).filter(|entry| entry.server == current).map(|entry| Arc::clone(&entry.client))
         };
         match same {
             Some(client) => match client.list_tools().await {
                 Ok(tools) => {
+                    if self.generation(&server.name) != start_generation {
+                        self.drop_connected(&server.name);
+                        return Ok(());
+                    }
                     if let Some(entry) = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get_mut(&server.name) {
                         entry.tools = tools;
                     }
@@ -257,24 +393,85 @@ impl McpHost {
                 }
                 Err(error) => {
                     warning!("MCP server '{}' stopped answering ({}: {}); reconnecting", server.name, error.code, error.detail);
-                    self.disconnect(&server.name);
+                    if let Some(request) = client.take_step_up() {
+                        self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.name.clone(), request);
+                    }
+                    self.drop_connected(&server.name);
                 }
             },
-            None => self.disconnect(&server.name),
+            None => self.drop_connected(&server.name),
         }
-        let mut client = match &server.transport {
-            Transport::Stdio { command, args, env } => McpClient::connect_stdio(&server.name, command, args, env).await,
-            Transport::Http { url } => match auth {
-                Some(auth) => McpClient::connect_http_interactive(&server.name, url, Arc::clone(&self.credentials), auth).await,
-                None => McpClient::connect_http(&server.name, url, Arc::clone(&self.credentials)).await,
+        if self.generation(&server.name) != start_generation {
+            return Ok(());
+        }
+        let current = match self.fresh_desired(server) {
+            Some(current) => current,
+            None => {
+                if self.removed_or_disabled(&server.name) {
+                    self.forget_credentials(&server.name);
+                }
+                return Ok(());
+            }
+        };
+        let result = match &current.transport {
+            Transport::Stdio { command, args, env } => McpClient::connect_stdio(&current.name, command, args, env).await,
+            Transport::Http { url } => match auth.as_ref() {
+                Some(auth) => McpClient::connect_http_interactive(&current.name, url, Arc::clone(&self.credentials), auth.clone()).await,
+                None => McpClient::connect_http(&current.name, url, Arc::clone(&self.credentials)).await,
             },
-        }?;
-        let tools = match client.list_tools().await {
-            Ok(tools) => tools,
+        };
+        let mut client = match result {
+            Ok(client) => client,
             Err(error) => {
-                client.close().await;
+                if self.generation(&server.name) != start_generation {
+                    if self.removed_or_disabled(&server.name) {
+                        self.forget_credentials(&server.name);
+                    }
+                    return Ok(());
+                }
                 return Err(error);
             }
+        };
+        if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
+            client.close().await;
+            if self.removed_or_disabled(&server.name) {
+                self.forget_credentials(&server.name);
+            }
+            return Ok(());
+        }
+        let listed = match (auth.as_ref(), &current.transport) {
+            (Some(auth), Transport::Http { .. }) => client.list_tools_with_step_up(auth).await,
+            _ => client.list_tools().await,
+        };
+        let tools = match listed {
+            Ok(tools) => tools,
+            Err(error) => {
+                if let Some(request) = client.take_step_up() {
+                    self.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(server.name.clone(), request);
+                }
+                client.close().await;
+                if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
+                    if self.removed_or_disabled(&server.name) {
+                        self.forget_credentials(&server.name);
+                    }
+                    return Ok(());
+                }
+                return Err(error);
+            }
+        };
+        if self.generation(&server.name) != start_generation {
+            client.close().await;
+            if self.removed_or_disabled(&server.name) {
+                self.forget_credentials(&server.name);
+            }
+            return Ok(());
+        }
+        let Some(current) = self.fresh_desired(server) else {
+            client.close().await;
+            if self.removed_or_disabled(&server.name) {
+                self.forget_credentials(&server.name);
+            }
+            return Ok(());
         };
         // The server's own diagnostics go to the app's log, never into the interface and never
         // into the protocol stream. A chatty server is cut so it cannot fill the log.
@@ -298,13 +495,21 @@ impl McpHost {
                 }
             });
         }
-        info!("MCP server '{}' connected with {} tool(s)", server.name, tools.len());
-        self.clear_error(&server.name);
         let (cancel, _) = watch::channel(0u64);
         self.connected
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(server.name.clone(), Connected { server: server.clone(), client: Arc::new(client), tools, cancel });
+            .insert(server.name.clone(), Connected { server: current, client: Arc::new(client), tools: tools.clone(), cancel });
+        // A disable or removal that raced the insert bumps the generation; take our entry back.
+        if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
+            self.drop_connected(&server.name);
+            if self.removed_or_disabled(&server.name) {
+                self.forget_credentials(&server.name);
+            }
+            return Ok(());
+        }
+        info!("MCP server '{}' connected with {} tool(s)", server.name, tools.len());
+        self.clear_error(&server.name);
         Ok(())
     }
 
@@ -312,11 +517,14 @@ impl McpHost {
     /// the file, so a later server with the same name never inherits them.
     pub fn forget_credentials(&self, name: &str) {
         oauth::forget(name, self.credentials.as_ref());
+        self.clear_step_up(name);
+        self.bump_generation(name);
     }
 
     /// Drops a server's client and stops its in-flight calls; a later call reconnects on the
-    /// next refresh.
+    /// next refresh. Any connect still waiting for this server is cancelled.
     pub fn disconnect(&self, name: &str) {
+        self.bump_generation(name);
         let entry = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(name);
         if let Some(entry) = entry {
             entry.cancel.send_modify(|generation| *generation = generation.wrapping_add(1));
@@ -325,8 +533,22 @@ impl McpHost {
     }
 
     /// Connects every enabled server and drops the rest. A failed server records its code and
-    /// never stops the others.
+    /// never stops the others. Hand-removed servers and changed URLs lose their stored
+    /// credentials here, including at launch.
     pub async fn refresh(&self, servers: &[ServerConfig]) {
+        self.replace_desired(servers);
+        let keep: Vec<(String, String)> = servers
+            .iter()
+            .filter_map(|server| match &server.transport {
+                Transport::Http { url } => Some((server.name.clone(), url.clone())),
+                Transport::Stdio { .. } => None,
+            })
+            .collect();
+        oauth::prune(self.credentials.as_ref(), &keep);
+        self.pending_step_up
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|name, _| servers.iter().any(|server| &server.name == name));
         let wanted: Vec<&ServerConfig> = servers.iter().filter(|server| server.enabled).collect();
         let live: Vec<String> = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).keys().cloned().collect();
         for name in live {
@@ -335,7 +557,7 @@ impl McpHost {
             }
         }
         for server in wanted {
-            if let Err(error) = self.connect(server).await {
+            if let Err(error) = self.connect_with(server, None).await {
                 warning!("MCP server '{}' cannot connect: {}: {}", server.name, error.code, error.detail);
                 self.note_error(&server.name, error.code);
             }
@@ -583,24 +805,71 @@ mod tests {
         HttpFixture { url: format!("http://127.0.0.1:{port}/mcp"), _child: child }
     }
 
-    /// A browser stand-in for the app test: it follows the authorization page as the system
-    /// browser would, through the fixture's redirect to the loopback callback.
-    #[derive(Default)]
+    /// A browser stand-in for the app test: it records each authorization page and, unless
+    /// held back, follows it as the system browser would through the fixture's redirect.
     struct Browser {
         opened: Mutex<Vec<url::Url>>,
+        follow: bool,
+    }
+
+    impl Browser {
+        fn following() -> Browser {
+            Browser { opened: Mutex::new(Vec::new()), follow: true }
+        }
+
+        fn manual() -> Browser {
+            Browser { opened: Mutex::new(Vec::new()), follow: false }
+        }
+
+        fn opened(&self) -> Vec<url::Url> {
+            self.opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
+        }
+
+        async fn visit(&self, index: usize) {
+            let page = self.opened().get(index).cloned().expect("an authorization page was opened");
+            let client =
+                reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::limited(8)).build().expect("the test browser builds");
+            let _ = client.get(page).send().await;
+        }
+    }
+
+    impl std::fmt::Debug for Browser {
+        fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.debug_struct("Browser").field("follow", &self.follow).finish_non_exhaustive()
+        }
     }
 
     impl buddy_mcp::Opener for Browser {
         fn open_url(&self, page: &url::Url) -> Result<(), String> {
             self.opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(page.clone());
-            let page = page.clone();
-            tokio::spawn(async move {
-                let client =
-                    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::limited(8)).build().expect("the test browser builds");
-                let _ = client.get(page).send().await;
-            });
+            if self.follow {
+                let page = page.clone();
+                tokio::spawn(async move {
+                    let client = reqwest::Client::builder()
+                        .no_proxy()
+                        .redirect(reqwest::redirect::Policy::limited(8))
+                        .build()
+                        .expect("the test browser builds");
+                    let _ = client.get(page).send().await;
+                });
+            }
             Ok(())
         }
+    }
+
+    fn http_auth(browser: &Arc<Browser>) -> HttpAuth {
+        let opener: Arc<dyn buddy_mcp::Opener> = browser.clone();
+        HttpAuth::new(opener, Some("en".into()), std::time::Duration::from_secs(10))
+    }
+
+    async fn wait_for_opened(browser: &Browser, count: usize) {
+        for _ in 0..300 {
+            if browser.opened().len() >= count {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("the authorization page never opened");
     }
 
     fn tokens_in(stored: &str) -> (String, String) {
@@ -641,11 +910,10 @@ mod tests {
         let host = McpHost::with_store(memory.clone());
         let mut saved = server("remote", true, Permission::Allow);
         saved.transport = Transport::Http { url: fixture.url.clone() };
-        let browser = Browser::default();
-        host.connect_interactive(&saved, HttpAuth { opener: &browser, language: Some("en"), timeout: std::time::Duration::from_secs(10) })
-            .await
-            .expect("the sign-in flow connects the remote server");
-        assert_eq!(browser.opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1, "one sign-in page opened");
+        let browser = Arc::new(Browser::following());
+        let auth = http_auth(&browser);
+        host.connect_interactive(&saved, auth).await.expect("the sign-in flow connects the remote server");
+        assert_eq!(browser.opened().len(), 1, "one sign-in page opened");
         let handlers = host.handlers();
         assert_eq!(handlers.len(), 1);
         let mut args = Map::new();
@@ -664,6 +932,113 @@ mod tests {
         host.disconnect("remote");
         host.forget_credentials("remote");
         assert!(!memory.has("remote"), "removing the server forgets its credentials");
+    }
+
+    #[tokio::test]
+    async fn a_tool_list_scope_step_up_connects_during_the_interactive_command() {
+        let fixture = http_fixture(&["--auth", "--list-scope", "mcp:write", "--minimal-scopes"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = McpHost::with_store(memory.clone());
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::following());
+        host.connect_interactive(&saved, http_auth(&browser)).await.expect("the tool list step-up connects");
+        assert_eq!(browser.opened().len(), 2, "sign-in and one step-up at the tool list");
+        assert_eq!(view(&host, std::slice::from_ref(&saved)).servers[0].state, "connected");
+        assert_eq!(host.handlers().len(), 1);
+        host.disconnect("remote");
+    }
+
+    #[tokio::test]
+    async fn a_tool_call_scope_step_up_is_carried_to_the_next_connect() {
+        let fixture = http_fixture(&["--auth", "--call-scope", "mcp:write", "--minimal-scopes"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = McpHost::with_store(memory.clone());
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::following());
+        host.connect_interactive(&saved, http_auth(&browser)).await.expect("the base scope connects");
+        let handlers = host.handlers();
+        let mut args = Map::new();
+        args.insert("text".into(), Value::String("hi".into()));
+        let error = handlers[0].call(&args).await.expect_err("the call needs a wider scope");
+        assert!(matches!(error, buddy_ai::ToolError::Failed(code) if code == "unauthorized"));
+        let shown = view(&host, std::slice::from_ref(&saved));
+        assert_eq!(shown.servers[0].state, "unreachable", "a refused token is dropped instead of looking connected");
+        assert_eq!(shown.servers[0].error.as_deref(), Some("unauthorized"));
+        assert_eq!(shown.calls.last().map(|call| call.outcome), Some("unauthorized"));
+        assert!(host.handlers().is_empty());
+        assert!(host.pending_step_up.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).contains_key("remote"));
+
+        host.connect_interactive(&saved, http_auth(&browser)).await.expect("Try again applies the pending step-up");
+        assert_eq!(browser.opened().len(), 2, "the initial sign-in plus the step-up");
+        assert_eq!(view(&host, std::slice::from_ref(&saved)).servers[0].state, "connected");
+        assert_eq!(host.handlers()[0].call(&args).await.expect("the wider token calls the tool"), "echo: hi");
+        host.disconnect("remote");
+    }
+
+    #[tokio::test]
+    async fn a_removed_server_is_pruned_of_credentials_on_refresh() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = McpHost::with_store(memory.clone());
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::following());
+        host.connect_interactive(&saved, http_auth(&browser)).await.expect("the server signs in");
+        assert!(memory.has("remote"));
+        host.refresh(&[]).await;
+        assert!(!memory.has("remote"), "a server removed from the file loses its credential entry");
+        assert!(host.handlers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_connect_that_finishes_after_removal_publishes_nothing_and_forgets_its_credentials() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = Arc::new(McpHost::with_store(memory.clone()));
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::manual());
+        let running = {
+            let host = Arc::clone(&host);
+            let saved = saved.clone();
+            let auth = http_auth(&browser);
+            tokio::spawn(async move { host.connect_interactive(&saved, auth).await })
+        };
+        wait_for_opened(&browser, 1).await;
+        // The person removes the server while the browser sign-in is still waiting.
+        host.remove_desired("remote");
+        host.disconnect("remote");
+        host.forget_credentials("remote");
+        assert!(!memory.has("remote"));
+        browser.visit(0).await;
+        running.await.expect("the connect task finishes").expect("a cancelled connect is not an error");
+        assert!(!memory.has("remote"), "the late sign-in completion does not recreate the deleted credential entry");
+        assert!(host.handlers().is_empty(), "the removed server's tools are never offered");
+        assert_ne!(view(&host, &[saved]).servers[0].state, "connected");
+    }
+
+    #[tokio::test]
+    async fn an_interactive_sign_in_does_not_block_another_servers_connect() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let host = Arc::new(McpHost::with_store(Arc::new(MemoryStore::new())));
+        let mut remote = server("remote", true, Permission::Allow);
+        remote.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::manual());
+        let pending = {
+            let host = Arc::clone(&host);
+            let remote = remote.clone();
+            let auth = http_auth(&browser);
+            tokio::spawn(async move { host.connect_interactive(&remote, auth).await })
+        };
+        wait_for_opened(&browser, 1).await;
+        let local = server("local", true, Permission::Allow);
+        let started = std::time::Instant::now();
+        host.connect(&local).await.expect("another server connects while a sign-in waits");
+        assert!(started.elapsed() < std::time::Duration::from_secs(3), "{:?}", started.elapsed());
+        pending.abort();
+        host.disconnect("local");
     }
 
     #[test]
@@ -895,9 +1270,9 @@ pub async fn mcp_refresh(state: State<'_, Arc<AppState>>) -> Result<McpView, Cmd
 }
 
 /// Opens a link through the app's opener port, for the remote-server sign-in browser seam.
-struct ShellOpener<'a>(&'a dyn crate::ports::Opener);
+struct ShellOpener(Arc<dyn crate::ports::Opener>);
 
-impl buddy_mcp::Opener for ShellOpener<'_> {
+impl buddy_mcp::Opener for ShellOpener {
     fn open_url(&self, url: &url::Url) -> Result<(), String> {
         self.0.open_url(url)
     }
@@ -921,10 +1296,10 @@ pub async fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, Arc<AppStat
         state.mcp.clear_error(&updated.name);
         let failure = match &updated.transport {
             Transport::Http { .. } => {
-                let opener = crate::ports::AppOpener::new(app);
-                let shell = ShellOpener(&opener);
+                let opener: Arc<dyn crate::ports::Opener> = Arc::new(crate::ports::AppOpener::new(app));
+                let shell = Arc::new(ShellOpener(opener));
                 let language = state.life.language().filter(|language| language == "en" || language == "fa");
-                let auth = HttpAuth { opener: &shell, language: language.as_deref(), timeout: MCP_SIGN_IN_TIMEOUT };
+                let auth = HttpAuth::new(shell, language, MCP_SIGN_IN_TIMEOUT);
                 state.mcp.connect_interactive(&updated, auth).await.err()
             }
             Transport::Stdio { .. } => state.mcp.connect(&updated).await.err(),
@@ -934,8 +1309,10 @@ pub async fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, Arc<AppStat
             state.mcp.note_error(&updated.name, error.code);
         }
     } else {
+        state.mcp.remove_desired(&updated.name);
         state.mcp.disconnect(&updated.name);
         state.mcp.clear_error(&updated.name);
+        state.mcp.clear_step_up(&updated.name);
     }
     Ok(state.mcp.view(&file.servers, true, &path))
 }
@@ -950,6 +1327,9 @@ pub fn mcp_set_tool(state: State<'_, Arc<AppState>>, server: String, tool: Strin
     };
     entry.tools.insert(tool.clone(), permission);
     save(&path, &file)?;
+    if let Some(updated) = file.servers.iter().find(|entry| entry.name == server) {
+        state.mcp.update_desired(updated);
+    }
     state.mcp.set_permission(&server, &tool, permission);
     Ok(state.mcp.view(&file.servers, true, &path))
 }
@@ -1033,8 +1413,10 @@ pub fn mcp_remove_server(state: State<'_, Arc<AppState>>, name: String) -> Resul
         return Err(CmdError::new("unknown_server"));
     }
     save(&path, &file)?;
+    state.mcp.remove_desired(&name);
     state.mcp.disconnect(&name);
     state.mcp.clear_error(&name);
+    state.mcp.clear_step_up(&name);
     state.mcp.forget_credentials(&name);
     Ok(state.mcp.view(&file.servers, true, &path))
 }

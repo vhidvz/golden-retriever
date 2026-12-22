@@ -722,7 +722,7 @@ export const fa: Dictionary = {
     destructiveHint: "هر فراخوانی پیش از اجرا تأیید می‌شود.",
     callLog: "تماس‌های اخیر",
     noCalls: "هنوز تماسی نیست.",
-    outcomes: { done: "انجام شد", failed: "شکست", "timed out": "زمان تمام شد", blocked: "مسدود", stopped: "متوقف", unreachable: "بی‌پاسخ", denied: "رد شد" } as Record<string, string>,
+    outcomes: { done: "انجام شد", failed: "شکست", "timed out": "زمان تمام شد", blocked: "مسدود", stopped: "متوقف", unreachable: "بی‌پاسخ", denied: "رد شد", unauthorized: "نیاز به ورود" } as Record<string, string>,
     approval: {
       title: "این فراخوانی مجاز باشد؟",
       intro: "{server} می‌خواهد از ابزار {tool} خود استفاده کند.",

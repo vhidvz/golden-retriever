@@ -456,7 +456,7 @@ export interface McpCallRecord {
   server: string;
   tool: string;
   at: number;
-  outcome: "done" | "failed" | "timed out" | "blocked" | "stopped" | "unreachable" | "denied";
+  outcome: "done" | "failed" | "timed out" | "blocked" | "stopped" | "unreachable" | "denied" | "unauthorized";
 }
 
 /** One call waiting for the person's approval; arguments are shown once, never logged. */

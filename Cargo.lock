@@ -573,6 +573,8 @@ name = "buddy-mcp"
 version = "0.1.0"
 dependencies = [
  "async-trait",
+ "futures-util",
+ "http",
  "keyring",
  "reqwest",
  "rmcp",

@@ -322,6 +322,22 @@ describe("Connected apps", () => {
     wrapper.unmount();
   });
 
+  it("shows the remote sign-in failure in Persian, right to left", async () => {
+    await setLanguage("فارسی");
+    const refused = {
+      ...VIEW,
+      servers: [{ name: "remote-one", enabled: true, transport: "remote", state: "unreachable", error: "unauthorized", tools: [] }],
+    };
+    apiMock.mcpState.mockResolvedValue(refused);
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const card = serverCard(wrapper, "remote-one");
+    expect(card.text()).toContain("ورود به آن سرور کامل نشد. دوباره اتصال را امتحان کنید.");
+    expect(card.text()).toContain("اتصال، مرورگر را برای ورود باز می‌کند.");
+    wrapper.unmount();
+  });
+
   it("shows the approval card in Persian, right to left", async () => {
     await setLanguage("فارسی");
     apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
