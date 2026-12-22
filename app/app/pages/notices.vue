@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { api, errorCode, type Notice, type NoticesView } from "~/lib/api";
-import { fill, formatDuration } from "~/lib/i18n";
+import { fill, formatDuration, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -48,6 +48,31 @@ function errorText(code: string): string {
   return t.value.skills.errors[code] ?? t.value.errors[code] ?? t.value.errors.internal ?? "";
 }
 
+/** The welcome-back digest in words: what waited by kind, and how many still wait (D-065). */
+function digestLines(notice: Notice): string[] {
+  const digest = notice.data.digest as Record<string, unknown> | undefined;
+  if (!digest) return [];
+  const welcome = t.value.notices.welcome;
+  const kinds = ["need", "offer", "proposal", "result", "error"] as const;
+  const parts: string[] = [];
+  for (const kind of kinds) {
+    const count = Number(digest[kind] ?? 0);
+    if (!Number.isFinite(count) || count <= 0) continue;
+    const forms = welcome.kinds[kind];
+    if (!forms) continue;
+    parts.push(fill(count === 1 ? forms.one : forms.other, { count: formatNumber(lang.value, count) }));
+  }
+  const lines: string[] = [];
+  if (parts.length > 0) {
+    lines.push(fill(welcome.digest, { summary: parts.join(lang.value === "fa" ? "، " : ", ") }));
+  }
+  const waiting = Number(digest.waiting ?? 0);
+  if (Number.isFinite(waiting) && waiting > 0) {
+    lines.push(fill(welcome.waiting, { count: formatNumber(lang.value, waiting) }));
+  }
+  return lines;
+}
+
 function noticeTitle(notice: Notice): string {
   switch (notice.kind) {
     case "need":
@@ -82,7 +107,7 @@ function noticeBody(notice: Notice): string {
         app: String(notice.data.app ?? ""),
       });
     case "welcome_back":
-      return t.value.notices.welcome.body;
+      return [t.value.notices.welcome.body, ...digestLines(notice)].join(" ");
     case "error":
     default:
       return errorText(String(notice.data.code ?? "")) || t.value.notices.error.body;

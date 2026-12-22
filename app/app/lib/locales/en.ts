@@ -847,7 +847,19 @@ export const en = {
     } as Record<string, { title: string; body: string }>,
     proposal: { title: "He is waiting for your answer", body: "He would {would}. Shall he?", run: "Run", notNow: "Not now" },
     result: { done: "He did it.", failed: "That did not work." },
-    welcome: { title: "You're back", body: "I kept your spot warm." },
+    welcome: {
+      title: "You're back",
+      body: "I kept your spot warm.",
+      digest: "While you were out: {summary}.",
+      waiting: "Waiting for you: {count}.",
+      kinds: {
+        need: { one: "{count} care note", other: "{count} care notes" },
+        offer: { one: "{count} idea", other: "{count} ideas" },
+        proposal: { one: "{count} request", other: "{count} requests" },
+        result: { one: "{count} result", other: "{count} results" },
+        error: { one: "{count} problem", other: "{count} problems" },
+      } as Record<string, { one: string; other: string }>,
+    },
     offer: {
       title: "I have an idea",
       hisIdea: "You often go from {habit}. Shall I open {app}?",

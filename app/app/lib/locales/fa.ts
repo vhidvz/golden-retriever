@@ -834,7 +834,19 @@ export const fa: Dictionary = {
     } as Record<string, { title: string; body: string }>,
     proposal: { title: "منتظر پاسخ شماست", body: "می‌خواهد {would}. انجام دهد؟", run: "اجرا", notNow: "الان نه" },
     result: { done: "انجامش داد.", failed: "آن کار نشد." },
-    welcome: { title: "برگشتید", body: "جایتان را گرم نگه داشتم." },
+    welcome: {
+      title: "برگشتید",
+      body: "جایتان را گرم نگه داشتم.",
+      digest: "در مدتی که نبودید: {summary}.",
+      waiting: "در انتظار شما: {count}.",
+      kinds: {
+        need: { one: "{count} یادآوری مراقبت", other: "{count} یادآوری مراقبت" },
+        offer: { one: "{count} ایده", other: "{count} ایده" },
+        proposal: { one: "{count} درخواست", other: "{count} درخواست" },
+        result: { one: "{count} نتیجه", other: "{count} نتیجه" },
+        error: { one: "{count} مشکل", other: "{count} مشکل" },
+      } as Record<string, { one: string; other: string }>,
+    },
     offer: {
       title: "یک فکر دارم",
       hisIdea: "معمولاً از {habit} می‌گذرید. {app} را باز کنم؟",

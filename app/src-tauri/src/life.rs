@@ -891,7 +891,7 @@ impl Life {
         let at = now();
         let outputs = inner.sim.tick(at, local_hour());
         let events = absorb(&mut inner, outputs, at);
-        if inner.pending_offer.is_some() || inner.last_notices.elapsed() >= NOTICE_EVERY {
+        if inner.pending_offer.is_some() || inner.welcome_back_once || inner.last_notices.elapsed() >= NOTICE_EVERY {
             refresh_notices(&mut inner, at);
             inner.last_notices = Instant::now();
         }
@@ -1019,7 +1019,16 @@ fn absorb(inner: &mut Inner, outputs: Vec<Output>, at: f64) -> Vec<RendererEvent
     let mut events = Vec::new();
     for output in outputs {
         let stored = match output {
-            Output::Journal(entry) => inner.store.journal(at as i64, entry.kind, &entry.data),
+            Output::Journal(entry) => {
+                // A long absence during a running app earns the same one welcome-back digest
+                // as a relaunch after one (D-065). A short absence does not.
+                if entry.kind == "user_back"
+                    && entry.data.get("away_secs").and_then(serde_json::Value::as_f64).is_some_and(|secs| secs >= WELCOME_BACK_AFTER as f64)
+                {
+                    inner.welcome_back_once = true;
+                }
+                inner.store.journal(at as i64, entry.kind, &entry.data)
+            }
             Output::Behaved(record) => inner.store.log_behaviour(&record),
             Output::Remember(text) => inner.store.remember(at as i64, &text, buddy_core::language::language(&text), "told").map(|_| ()),
             Output::Vocalize { kind, intensity } => {
@@ -1096,6 +1105,7 @@ pub fn clean_name(name: &str) -> Result<String, CmdError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use buddy_core::notices::NoticeKind;
 
     #[test]
     fn names_are_trimmed_and_bounded() {
@@ -1318,6 +1328,62 @@ mod tests {
         life.push_output_for_test(Output::Offer { habit: "terminal > editor > browser".into(), app: "browser".into(), standing: true });
         life.apply_for_test(Command::Privacy(true));
         assert_eq!(life.take_standing_offer(), None, "privacy mode blocks a standing offer");
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn the_tick_spends_the_welcome_back_flag_and_adds_the_digest_card() {
+        let dir = std::env::temp_dir().join(format!("gr-life-tick-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+        let needs = buddy_core::needs::Needs { hunger: 0.9, ..Default::default() };
+        life.set_needs_for_test(needs);
+        let _ = life.notices();
+        {
+            let mut inner = life.lock();
+            inner.welcome_back_once = true;
+        }
+        let _ = life.tick();
+        let (notices, _unread, _quiet) = life.notices();
+        let welcome = notices.iter().find(|notice| notice.kind == NoticeKind::WelcomeBack).expect("the tick refreshed the board");
+        assert_eq!(welcome.data["digest"]["need"], 1);
+        // The flag was spent, so another tick adds no second card.
+        let _ = life.tick();
+        let (notices, _unread, _quiet) = life.notices();
+        assert_eq!(notices.iter().filter(|notice| notice.kind == NoticeKind::WelcomeBack).count(), 1);
+        life.shut_down();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_long_return_in_a_running_app_offers_one_digest_card_and_a_short_one_does_not() {
+        let dir = std::env::temp_dir().join(format!("gr-life-digest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("buddy.db");
+        let life = Life::open(&db, dir.display().to_string()).unwrap();
+
+        // A short absence leaves no welcome-back card.
+        life.push_output_for_test(Output::Journal(buddy_core::JournalEntry { kind: "user_back", data: json!({ "away_secs": 900.0 }) }));
+        let (notices, _unread, _quiet) = life.notices();
+        assert!(notices.iter().all(|notice| notice.kind != NoticeKind::WelcomeBack), "a fifteen-minute break is not a long absence");
+
+        // One card waits on the board; a long return summarizes it in the single digest card.
+        let needs = buddy_core::needs::Needs { hunger: 0.9, ..Default::default() };
+        life.set_needs_for_test(needs);
+        let (notices, _unread, _quiet) = life.notices();
+        assert!(notices.iter().any(|notice| notice.key == "need-hunger"), "the need card is recorded");
+
+        life.push_output_for_test(Output::Journal(buddy_core::JournalEntry { kind: "user_back", data: json!({ "away_secs": 2_400.0 }) }));
+        let (notices, _unread, _quiet) = life.notices();
+        let welcome = notices.iter().find(|notice| notice.kind == NoticeKind::WelcomeBack).expect("the welcome-back digest");
+        assert_eq!(welcome.data["digest"]["need"], 1);
+        assert_eq!(welcome.data["digest"]["waiting"], 1);
+        assert_eq!(welcome.data["digest"]["total"], 1);
+        assert_eq!(notices.iter().filter(|notice| notice.kind == NoticeKind::WelcomeBack).count(), 1, "one calm card, not a pile");
+
+        let (notices, _unread, _quiet) = life.notices();
+        assert!(notices.iter().any(|notice| notice.kind == NoticeKind::WelcomeBack), "the digest stays until dismissed");
         life.shut_down();
         let _ = std::fs::remove_dir_all(&dir);
     }

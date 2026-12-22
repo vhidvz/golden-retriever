@@ -118,17 +118,6 @@ impl NoticeBoard {
     pub fn update(&mut self, input: &NoticeInput, now: f64) -> bool {
         let mut changed = self.expire(now);
 
-        if input.welcome_back && !self.has("welcome-back") {
-            changed |= self.push(Notice {
-                key: "welcome-back".into(),
-                kind: NoticeKind::WelcomeBack,
-                created: now,
-                read: false,
-                quiet: input.quiet,
-                data: json!({}),
-            });
-        }
-
         // An offer that is no longer waiting loses its card; a dismissed one never returns.
         let waiting = input.offer.as_ref().map(|offer| format!("offer-{}", offer.id));
         let stale: Vec<String> =
@@ -185,7 +174,48 @@ impl NoticeBoard {
                 data: json!({ "need": name, "value": value }),
             });
         }
+
+        // One calm welcome-back card, after the rest of this update: it summarizes what
+        // waited while the person was away (D-065). An earlier digest card is removed and a
+        // fresh one pushed at the front, so a later long absence refreshes the single card
+        // (newest first, unread, a new time) instead of adding another. The digest is counted
+        // after the push trimmed to MAX_NOTICES, so it never counts an evicted card.
+        if input.welcome_back {
+            self.notices.retain(|notice| notice.key != "welcome-back");
+            changed = true;
+            self.push(Notice {
+                key: "welcome-back".into(),
+                kind: NoticeKind::WelcomeBack,
+                created: now,
+                read: false,
+                quiet: input.quiet,
+                data: json!({}),
+            });
+            let data = self.digest();
+            if let Some(card) = self.notices.iter_mut().find(|notice| notice.key == "welcome-back") {
+                card.data = data;
+            }
+        }
         changed
+    }
+
+    /// Counts the cards on the board by kind: the total, and how many wait for the person's
+    /// answer (needs, offers and proposals). The welcome-back card itself is not counted.
+    fn digest(&self) -> Value {
+        let (mut need, mut offer, mut proposal, mut result, mut error) = (0u32, 0u32, 0u32, 0u32, 0u32);
+        for notice in &self.notices {
+            match notice.kind {
+                NoticeKind::Need => need += 1,
+                NoticeKind::Offer => offer += 1,
+                NoticeKind::Proposal => proposal += 1,
+                NoticeKind::Result => result += 1,
+                NoticeKind::Error => error += 1,
+                NoticeKind::WelcomeBack => {}
+            }
+        }
+        let total = need + offer + proposal + result + error;
+        let waiting = need + offer + proposal;
+        json!({ "digest": { "need": need, "offer": offer, "proposal": proposal, "result": result, "error": error, "total": total, "waiting": waiting } })
     }
 
     /// Drops proposals older than [`PROPOSAL_LAPSE_SECS`]. True when one went.
@@ -468,13 +498,118 @@ mod tests {
     }
 
     #[test]
-    fn welcome_back_appears_once_per_flag() {
+    fn welcome_back_keeps_one_card_and_a_new_return_refreshes_it() {
         let mut board = NoticeBoard::default();
         let mut state = input();
         state.welcome_back = true;
         assert!(board.update(&state, 0.0));
         assert_eq!(keys(&board), ["welcome-back"]);
-        assert!(!board.update(&state, 1.0), "the same flag does not add it again");
+        assert!(board.update(&state, 1.0));
+        assert_eq!(keys(&board), ["welcome-back"], "the same flag never adds a second card");
+        let card = &board.notices()[0];
+        assert_eq!(card.created, 1.0, "the refreshed card carries the new return's time");
+        assert!(!card.read);
+    }
+
+    #[test]
+    fn a_real_long_absence_digest_counts_only_what_survived() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        // Before leaving: a pending proposal, an offer and a need.
+        board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
+        board.record_result("make_note", &json!({ "text": "x" }), true, "noted", 0.0);
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true });
+        state.needs.hunger = 0.9;
+        board.update(&state, 0.0);
+        assert_eq!(board.notices().len(), 4, "proposal, result, offer and need");
+
+        // Away for half an hour: the proposal lapses after ten minutes, the offer card goes
+        // when it is no longer waiting, and a second need crosses its threshold meanwhile.
+        state.user_here = false;
+        state.offer = None;
+        state.needs.thirst = 0.9;
+        board.update(&state, 1_800.0);
+        state.user_here = true;
+        state.welcome_back = true;
+        board.update(&state, 1_801.0);
+
+        let welcome = board.notices().iter().find(|notice| notice.key == "welcome-back").expect("the digest card");
+        let digest = &welcome.data["digest"];
+        assert_eq!(digest["need"], 2, "both care notes survived the absence");
+        assert_eq!(digest["result"], 1);
+        assert_eq!(digest["offer"], 0, "a ninety-second offer does not survive half an hour");
+        assert_eq!(digest["proposal"], 0, "a ten-minute request does not survive half an hour");
+        assert_eq!(digest["total"], 3);
+        assert_eq!(digest["waiting"], 2, "only the two care notes wait for the person");
+        assert_eq!(keys(&board), ["welcome-back", "need-thirst", "need-hunger", "result-2"]);
+    }
+
+    #[test]
+    fn the_digest_counts_only_the_cards_that_survive_the_nine_card_cap() {
+        let mut board = NoticeBoard::default();
+        for index in 0..MAX_NOTICES {
+            board.record_result("find_files", &json!({ "query": index }), true, "ok", index as f64);
+        }
+        assert_eq!(board.notices().len(), MAX_NOTICES);
+        let mut state = input();
+        state.welcome_back = true;
+        assert!(board.update(&state, 100.0));
+        assert_eq!(board.notices().len(), MAX_NOTICES);
+        assert_eq!(board.notices()[0].key, "welcome-back", "the digest is newest first");
+        let digest = &board.notices()[0].data["digest"];
+        assert_eq!(digest["result"], 8, "one of the nine was evicted to make room and is not counted");
+        assert_eq!(digest["total"], 8);
+    }
+
+    #[test]
+    fn the_welcome_back_card_summarizes_what_waited_by_kind() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.needs.hunger = 0.9;
+        state.offer = Some(OfferInput { id: "7".into(), habit: "a > b".into(), app: "b".into(), his_idea: true });
+        board.propose("find_files", &json!({ "query": "tax" }), false, 0.0);
+        board.record_result("make_note", &json!({ "text": "x" }), true, "noted", 0.0);
+        board.error("microphone_unavailable", 0.0);
+        board.update(&state, 0.5);
+
+        state.welcome_back = true;
+        assert!(board.update(&state, 1.0));
+        let welcome = board.notices().iter().find(|notice| notice.key == "welcome-back").expect("the digest card");
+        assert_eq!(welcome.kind, NoticeKind::WelcomeBack);
+        let digest = &welcome.data["digest"];
+        assert_eq!(digest["need"], 1);
+        assert_eq!(digest["offer"], 1);
+        assert_eq!(digest["proposal"], 1);
+        assert_eq!(digest["result"], 1);
+        assert_eq!(digest["error"], 1);
+        assert_eq!(digest["total"], 5);
+        assert_eq!(digest["waiting"], 3, "needs, offers and proposals wait for the person; results and errors do not");
+        assert_eq!(board.notices().iter().filter(|notice| notice.kind == NoticeKind::WelcomeBack).count(), 1, "one calm card");
+    }
+
+    #[test]
+    fn a_later_return_refreshes_the_one_digest_card_at_the_front() {
+        let mut board = NoticeBoard::default();
+        let mut state = input();
+        state.welcome_back = true;
+        board.update(&state, 0.0);
+        let first = board.notices().iter().find(|notice| notice.key == "welcome-back").unwrap().clone();
+        assert_eq!(first.data["digest"]["total"], 0);
+
+        state.welcome_back = false;
+        state.needs.hunger = 0.9;
+        board.update(&state, 5.0);
+        assert_eq!(keys(&board), ["need-hunger", "welcome-back"], "the older card sat behind the new one");
+        assert!(board.seen(), "the person read the cards");
+        state.welcome_back = true;
+        assert!(board.update(&state, 10.0), "the new return refreshes the card");
+        let cards: Vec<_> = board.notices().iter().filter(|notice| notice.kind == NoticeKind::WelcomeBack).collect();
+        assert_eq!(cards.len(), 1, "still one welcome-back card");
+        assert_eq!(keys(&board)[0], "welcome-back", "the refreshed card is newest first");
+        assert_eq!(cards[0].created, 10.0);
+        assert!(!cards[0].read, "it reads unread again for the new return");
+        assert_eq!(cards[0].data["digest"]["need"], 1);
+        assert_eq!(cards[0].data["digest"]["waiting"], 1);
     }
 
     #[test]

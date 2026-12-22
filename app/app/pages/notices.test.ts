@@ -70,6 +70,15 @@ const RESULT = {
   data: { skill: "make_note", arguments: { text: "buy milk" }, ok: true, code: "noted" },
 };
 
+const WELCOME = {
+  key: "welcome-back",
+  kind: "welcome_back",
+  created: NOW - 5,
+  read: false,
+  quiet: false,
+  data: { digest: { need: 2, offer: 1, proposal: 1, result: 0, error: 1, total: 5, waiting: 4 } },
+};
+
 const OFFER = {
   key: "offer-9",
   kind: "offer",
@@ -234,4 +243,56 @@ describe("Notices", () => {
 
     await setLanguage("English");
   });
+  it("summarizes what waited while you were away in one welcome-back digest card", async () => {
+    apiMock.noticesList.mockResolvedValue(view([WELCOME]));
+    apiMock.noticesSeen.mockResolvedValue(view([WELCOME]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    const card = notice(wrapper, "You're back");
+    expect(card.text()).toContain("I kept your spot warm.");
+    expect(card.text()).toContain("While you were out: 2 care notes, 1 idea, 1 request, 1 problem.");
+    expect(card.text()).toContain("Waiting for you: 4.");
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Dismiss"]);
+    await card.find("button").trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("welcome-back", "dismiss");
+    wrapper.unmount();
+  });
+
+  it("keeps the warm line when an older welcome-back card has no digest", async () => {
+    const old = { ...WELCOME, data: {} };
+    apiMock.noticesList.mockResolvedValue(view([old]));
+    apiMock.noticesSeen.mockResolvedValue(view([old]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+    const card = notice(wrapper, "You're back");
+    expect(card.text()).toContain("I kept your spot warm.");
+    expect(card.text()).not.toContain("While you were out");
+    expect(card.text()).not.toContain("Waiting for you");
+    wrapper.unmount();
+  });
+
+  it("shows the welcome-back digest in Persian with Persian digits", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    const faWelcome = {
+      ...WELCOME,
+      data: { digest: { need: 2, offer: 1, proposal: 0, result: 0, error: 0, total: 3, waiting: 3 } },
+    };
+    apiMock.noticesList.mockResolvedValue(view([faWelcome]));
+    apiMock.noticesSeen.mockResolvedValue(view([faWelcome]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    const card = notice(wrapper, "برگشتید");
+    expect(card.text()).toContain("جایتان را گرم نگه داشتم.");
+    expect(card.text()).toContain("در مدتی که نبودید: ۲ یادآوری مراقبت، ۱ ایده.");
+    expect(card.text()).toContain("در انتظار شما: ۳.");
+    expect(card.text()).not.toContain("While you were out");
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+
 });
