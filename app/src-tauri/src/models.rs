@@ -214,6 +214,7 @@ pub(crate) fn failure_code_name(code: FailureCode) -> &'static str {
         FailureCode::TimePassRequired => "time_pass_required",
         FailureCode::AllowanceExhausted => "allowance_exhausted",
         FailureCode::CreditsRequired => "credits_required",
+        FailureCode::SpendingCeiling => "spending_ceiling",
         FailureCode::Refused => "refused",
         FailureCode::RateLimited => "rate_limited",
         FailureCode::Unavailable => "unavailable",

@@ -126,12 +126,35 @@ const targets = computed<Choice[]>(() => {
   ];
 });
 
+/** Asks the shell whether this request would cross the pocket-money ceiling and, if so,
+ *  replaces the error with the notice that offers the local route or a one-tap raise. */
+function offerCeiling(target: { route: "local" | "remote"; model: string }, text: string, fallback: string): void {
+  if (target.route !== "remote") {
+    failure.value = fallback;
+    return;
+  }
+  api
+    .spendingQuote(target.route, target.model, text)
+    .then((quote) => {
+      if (!quote.allowed) {
+        blocked.value = quote;
+        failure.value = null;
+      } else {
+        failure.value = fallback;
+      }
+    })
+    .catch(() => {
+      failure.value = fallback;
+    });
+}
+
 async function send(): Promise<void> {
   const chosen = targets.value.find((x) => x.key === target.value);
-  if (!chosen || !prompt.value.trim()) return;
+  const text = prompt.value.trim();
+  if (!chosen || !text) return;
   if (chosen.target.route === "remote") {
     try {
-      const quote = await api.spendingQuote(chosen.target.route, chosen.target.model, prompt.value);
+      const quote = await api.spendingQuote(chosen.target.route, chosen.target.model, text);
       if (!quote.allowed) {
         blocked.value = quote;
         return;
@@ -140,10 +163,11 @@ async function send(): Promise<void> {
       // The shell enforces the same ceiling when the request starts.
     }
   }
-  startChat(chosen, prompt.value);
+  startChat(chosen, text);
 }
 
 function startChat(chosen: Choice, text: string): void {
+  blocked.value = null;
   answer.value = "";
   totals.value = { prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false };
   toolLines.value = [];
@@ -177,6 +201,7 @@ function startChat(chosen: Choice, text: string): void {
           running.value = false;
           // SC-66: the model answered 404 and is no longer offered; show the refreshed list.
           if (event.code === "model_gone") adoptRefreshedList();
+          if (event.code === "spending_ceiling") offerCeiling(chosen.target, text, event.code);
           // A refused, cut or stopped round still leaves a row to show.
           loadRecent();
           break;
@@ -195,17 +220,7 @@ function startChat(chosen: Choice, text: string): void {
       const code = errorCode(e);
       failure.value = code;
       running.value = false;
-      if (code === "spending_ceiling" && chosen.target.route === "remote") {
-        api
-          .spendingQuote(chosen.target.route, chosen.target.model, text)
-          .then((quote) => {
-            if (!quote.allowed) {
-              blocked.value = quote;
-              failure.value = null;
-            }
-          })
-          .catch(() => {});
-      }
+      if (code === "spending_ceiling") offerCeiling(chosen.target, text, code);
     });
 }
 
@@ -213,10 +228,11 @@ const localTarget = computed(() => targets.value.find((x) => x.target.route === 
 
 function useLocalForBlocked(): void {
   const local = localTarget.value;
-  if (!local || !prompt.value.trim()) return;
+  const text = prompt.value.trim();
+  if (!local || !text) return;
   target.value = local.key;
   blocked.value = null;
-  startChat(local, prompt.value);
+  startChat(local, text);
 }
 
 function raiseForBlocked(): void {

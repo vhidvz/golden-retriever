@@ -61,6 +61,9 @@ pub enum FailureCode {
     /// The pass's usage allowance is used up until it resets (D-016).
     AllowanceExhausted,
     CreditsRequired,
+    /// The person's local pocket-money ceiling would be crossed by this metered request
+    /// (D-068). The app decides it; the gateway is never called.
+    SpendingCeiling,
     Refused,
     RateLimited,
     Unavailable,

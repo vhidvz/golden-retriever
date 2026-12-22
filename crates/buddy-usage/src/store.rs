@@ -411,10 +411,12 @@ impl UsageStore {
         let conn = self.conn()?;
         let (spent, unknown): (i64, i64) = conn.query_row(
             "SELECT
-                 COALESCE(SUM(COALESCE(server_cost_micro, reported_cost_micro, 0)), 0),
                  COALESCE(SUM(CASE
-                     WHEN accepted = 1 AND server_cost_micro IS NULL AND reported_cost_micro IS NULL
-                          AND settlement IN ('pending', 'unavailable') THEN 1 ELSE 0 END), 0)
+                     WHEN COALESCE(server_cost_micro, reported_cost_micro) > 0
+                     THEN COALESCE(server_cost_micro, reported_cost_micro) ELSE 0 END), 0),
+                 COALESCE(SUM(CASE
+                     WHEN accepted = 1 AND (COALESCE(server_cost_micro, reported_cost_micro) IS NULL
+                          OR COALESCE(server_cost_micro, reported_cost_micro) < 0) THEN 1 ELSE 0 END), 0)
              FROM usage_record
              WHERE route = 'metered' AND started_at >= ?1 AND started_at < ?2",
             params![from, until],
@@ -1209,10 +1211,32 @@ mod tests {
         // Refused before processing: no figure and not unknown.
         let refused = begin(&store, "refused", UsageRoute::Metered, window.start + 4);
         store.close(&refused, RequestState::Failed, None, window.start + 44).unwrap();
+        // Reconciled with no cost figure from either side: still unknown, never $0 known.
+        let reconciled_empty = begin(&store, "reconciled-empty", UsageRoute::Metered, window.start + 5);
+        accept_with_generation(&store, &reconciled_empty, "gen-e");
+        store.close(&reconciled_empty, RequestState::Completed, None, window.start + 45).unwrap();
+        store
+            .record_check(
+                &reconciled_empty,
+                CheckResult::Found {
+                    server_cost_micro: None,
+                    served_model: None,
+                    prompt_tokens: Some(10),
+                    completion_tokens: Some(5),
+                    reasoning_tokens: None,
+                    cached_tokens: None,
+                },
+                window.start + 46,
+            )
+            .unwrap();
+        // A negative streamed sentinel is unknown, never a subtraction from spend.
+        let negative = begin(&store, "negative", UsageRoute::Metered, window.start + 6);
+        store.observe(&negative, &Observed { accepted: true, reported_cost_micro: Some(-1), ..Observed::default() }).unwrap();
+        store.close(&negative, RequestState::Completed, None, window.start + 46).unwrap();
 
         let spend = store.spent_between(window.start, window.end).unwrap();
-        assert_eq!(spend.spent_micro, 170, "120 from the server + 50 reported");
-        assert_eq!(spend.unknown, 2, "pending and accepted-without-figure");
+        assert_eq!(spend.spent_micro, 170, "120 from the server + 50 reported; unknown rows add nothing");
+        assert_eq!(spend.unknown, 4, "pending, accepted-without-figure, reconciled-without-cost and negative");
         assert_eq!(store.spent_between(window.end, window.end + 1).unwrap().spent_micro, 9_999, "the other window's row is seen there");
     }
 }

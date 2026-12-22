@@ -645,6 +645,8 @@ export interface SpendingStateView {
   period: SpendingPeriod;
   limit_micro: number | null;
   spent_micro: number;
+  /** False when the usage store is unavailable: spending is unknown, never shown as $0. */
+  spend_known: boolean;
   unknown_count: number;
   window_start: number;
   resets_at: number;
@@ -661,12 +663,13 @@ export interface SpendingQuoteView {
   resets_at: number;
   raise_to_micro: number | null;
   unknown_count: number;
+  spend_known: boolean;
 }
 
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
   | "not_signed_in" | "unauthorized" | "sign_in_unreachable" | "identity_not_configured" | "identity_invalid"
-  | "time_pass_required" | "allowance_exhausted" | "credits_required" | "refused" | "rate_limited" | "unavailable"
+  | "time_pass_required" | "allowance_exhausted" | "credits_required" | "spending_ceiling" | "refused" | "rate_limited" | "unavailable"
   | "model_gone" | "timeout" | "interrupted" | "cancelled" | "internal";
 
 export type ModelEvent =

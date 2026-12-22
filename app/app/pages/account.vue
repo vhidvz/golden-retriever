@@ -205,6 +205,7 @@ function saveSpending(off = false): void {
 const spendingSpentLine = computed(() => {
   const current = spending.value;
   if (!current) return "";
+  if (!current.spend_known) return t.value.spending.spendUnknown;
   const spent = formatMicroUsd(lang.value, current.spent_micro);
   const base = fill(t.value.spending.spent[current.period], { spent });
   return current.limit_micro === null
@@ -474,10 +475,10 @@ function signOut(): void {
           </button>
         </form>
         <p v-if="spendingSaved" class="ok small">{{ t.spending.saved }}</p>
-        <p v-if="spendingErrorText" role="alert" class="warn">{{ spendingErrorText }}</p>
         <p class="muted small">{{ t.spending.courtesy }}</p>
       </template>
-      <p v-else class="muted">{{ t.common.loading }}</p>
+      <p v-if="spendingErrorText" role="alert" class="warn">{{ spendingErrorText }}</p>
+      <p v-else-if="!spending" class="muted">{{ t.common.loading }}</p>
     </section>
 
     <section v-if="view.signed_in" class="card activity-card">

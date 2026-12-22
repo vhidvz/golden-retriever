@@ -111,12 +111,14 @@ beforeEach(() => {
     period: "weekly",
     resets_at: 1_800_000_000,
     raise_to_micro: null,
+    spend_known: true,
     unknown_count: 0,
   });
   apiMock.spendingSetCeiling.mockResolvedValue({
     period: "weekly",
     limit_micro: 1_000_000,
     spent_micro: 0,
+    spend_known: true,
     unknown_count: 0,
     window_start: 1_799_000_000,
     resets_at: 1_800_000_000,

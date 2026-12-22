@@ -755,6 +755,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_cue_still_runs_when_the_ceiling_is_reached_and_a_paid_model_is_selected() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        crate::models::seed_remote_models_for_test(&state, &[("metered-x", gateway_models::AccessClass::Metered, Some(1.5), Some(6.0))]);
+        state
+            .life
+            .set_spending_ceiling(&crate::spending::SpendingCeiling { period: crate::spending::SpendingPeriod::Weekly, limit_micro: Some(0) })
+            .unwrap();
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let outcome =
+            talk_in(&state, "sit", Vec::new(), Some("remote".into()), Some("metered-x".into()), "req-cue-ceiling", &send, &TestOpener::new())
+                .await
+                .unwrap();
+
+        assert!(matches!(outcome.heard.heard, buddy_core::Heard::Cue(ref cue) if cue == "sit"), "his own cue never needs the model");
+        assert!(events.all().is_empty(), "no model turn started");
+        assert!(stub.requests().is_empty(), "nothing was sent upstream");
+    }
+
+    #[tokio::test]
     async fn an_unusable_route_still_reports_the_understanding() {
         let dir = TempDir::new();
         let stub = Stub::start(Vec::new()).await;

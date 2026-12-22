@@ -218,28 +218,40 @@ async function cancelHelper(turn: Turn): Promise<void> {
   if (turn.heard) turn.heard = { ...turn.heard, message: "task" };
 }
 
-async function send(): Promise<void> {
+/** The same prompt shape the shell sends to the model, so the ceiling quote and enforcement
+ *  measure the same text (the visible transcript plus the new line, capped at 8000). */
+function quotePrompt(text: string): string {
+  const clean = (value: string) => value.trim();
+  const chars = (value: string) => [...value].length;
+  const lines = [`person: ${clean(text)}`];
+  let used = chars(lines[0]!);
+  for (let index = messages.value.length - 1; index >= 0; index -= 1) {
+    const message = messages.value[index]!;
+    const line = `${message.from === "panel" ? "panel" : "person"}: ${clean(message.text)}`;
+    const extra = chars(line) + 1;
+    if (used + extra > 8000) break;
+    used += extra;
+    lines.push(line);
+  }
+  const joined = lines.reverse().join("\n");
+  const whole = [...joined];
+  return whole.length > 8000 ? whole.slice(0, 8000).join("") : joined;
+}
+
+function send(): void {
   const text = input.value.trim();
   if (!text || running.value) return;
-  const target = chosen.value?.target ?? null;
-  // A remote request is quoted first; local requests and his own cues never consult the ceiling.
-  if (target && target.route === "remote") {
-    try {
-      const quote = await api.spendingQuote(target.route, target.model, text);
-      if (!quote.allowed) {
-        blocked.value = quote;
-        return;
-      }
-    } catch {
-      // The shell enforces the same ceiling when talk runs; let the request report its answer.
-    }
-  }
-  startTalk(text, target);
+  // The shell decides whether the words need a model at all; a cue, a task or "remember"
+  // never consults the ceiling even when a paid model is selected. Only a refusal from the
+  // shell is quoted back here to show the pocket-money notice.
+  startTalk(text, chosen.value?.target ?? null);
 }
 
 function startTalk(text: string, target: Target | null): void {
   // The visible transcript before this line goes with the turn; the page keeps it, not disk.
   const history: ChatLine[] = messages.value.map((m) => ({ from: m.from, text: m.text }));
+  const ceilingPrompt = quotePrompt(text);
+  blocked.value = null;
   input.value = "";
   messages.value.push({ from: "person", text, heard: null });
   streaming.value = null;
@@ -304,7 +316,7 @@ function startTalk(text: string, target: Target | null): void {
         }
         if (!input.value.trim()) input.value = text;
         api
-          .spendingQuote(target.route, target.model, text)
+          .spendingQuote(target.route, target.model, ceilingPrompt)
           .then((quote) => {
             if (!quote.allowed) blocked.value = quote;
             else failure.value = code;

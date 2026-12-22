@@ -626,6 +626,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_desktop_task_past_the_spending_ceiling_stops_before_any_model_call() {
+        let platform = FakePlatform::new("gnome-text-editor", "notes.txt");
+        let stub = Stub::start(Vec::new()).await;
+        let (_dir, state) = state_with(platform, &stub.base);
+        state
+            .life
+            .update_settings(|settings| {
+                settings.vision_route = "remote".into();
+                settings.vision_model = "metered-x".into();
+            })
+            .unwrap();
+        crate::models::seed_remote_models_for_test(&state, &[("metered-x", gateway_models::AccessClass::Metered, Some(1.5), Some(6.0))]);
+        state
+            .life
+            .set_spending_ceiling(&crate::spending::SpendingCeiling { period: crate::spending::SpendingPeriod::Weekly, limit_micro: Some(0) })
+            .unwrap();
+        let (task_id, cancel) = state.senses.begin_task().unwrap();
+
+        run_task(Arc::clone(&state), "click save".into(), task_id, cancel, None).await;
+
+        let runtime = state.senses.runtime_view();
+        assert_eq!(runtime.state, AgentState::Error);
+        assert_eq!(runtime.last_error.as_deref(), Some("spending_ceiling"));
+        assert!(stub.requests().is_empty(), "no model request is sent");
+    }
+
+    #[tokio::test]
     async fn privacy_mode_turned_on_during_the_task_stops_it() {
         let stub = Stub::start(vec![chat_reply(r#"{"actions":[{"action":"click","x":10,"y":10}]}"#)]).await;
         let platform = FakePlatform::new("gnome-text-editor", "notes.txt");

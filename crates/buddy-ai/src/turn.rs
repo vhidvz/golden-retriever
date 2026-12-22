@@ -67,6 +67,8 @@ pub struct RoundOutcome {
 pub enum RoundError {
     Gateway(GatewayError),
     Local(LocalError),
+    /// The app's local spending ceiling refused this round before any request was sent (D-068).
+    Ceiling,
 }
 
 impl RoundError {
@@ -74,6 +76,7 @@ impl RoundError {
         match self {
             RoundError::Gateway(error) => FailureCode::from(error),
             RoundError::Local(error) => FailureCode::from(error),
+            RoundError::Ceiling => FailureCode::SpendingCeiling,
         }
     }
 
@@ -82,7 +85,7 @@ impl RoundError {
     pub fn required_micro_usd(&self) -> Option<i64> {
         match self {
             RoundError::Gateway(error) => error.required_micro_usd,
-            RoundError::Local(_) => None,
+            RoundError::Local(_) | RoundError::Ceiling => None,
         }
     }
 }
@@ -104,6 +107,7 @@ impl fmt::Display for RoundError {
         match self {
             RoundError::Gateway(error) => error.fmt(formatter),
             RoundError::Local(error) => error.fmt(formatter),
+            RoundError::Ceiling => formatter.write_str("refused by the local spending ceiling"),
         }
     }
 }

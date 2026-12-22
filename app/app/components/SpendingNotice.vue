@@ -43,6 +43,7 @@ const raiseWords = computed(() => {
       <button v-if="raiseWords" :disabled="busy" :class="localAvailable ? 'link' : ''" @click="emit('raise')">{{ raiseWords }}</button>
       <button class="link" :disabled="busy" @click="emit('cancel')">{{ t.spending.blocked.cancel }}</button>
     </div>
+    <p v-if="!raiseWords" class="muted small">{{ t.spending.blocked.atMaximum }}</p>
     <p v-if="!localAvailable" class="muted small">{{ t.spending.blocked.noLocal }}</p>
   </section>
 </template>

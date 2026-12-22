@@ -22,6 +22,8 @@ use tauri::State;
 
 /// The largest ceiling accepted, in cents ($10,000). A typo above it is refused.
 const MAX_CEILING_CENTS: i64 = 1_000_000;
+/// The same cap in micro-dollars, used to keep a one-tap raise inside what the setter accepts.
+const MAX_CEILING_MICRO: i64 = MAX_CEILING_CENTS * 10_000;
 /// One answer's estimated tokens: the chat's per-round maximum (1024).
 const ESTIMATE_COMPLETION_TOKENS: f64 = 1024.0;
 /// Fixed prompt overhead, in tokens, for message framing and tool instructions.
@@ -60,6 +62,8 @@ pub struct SpendingStateView {
     pub period: SpendingPeriod,
     pub limit_micro: Option<i64>,
     pub spent_micro: i64,
+    /// False when the usage store is unavailable: spend is unknown, never shown as $0.
+    pub spend_known: bool,
     pub unknown_count: u32,
     pub window_start: i64,
     pub resets_at: i64,
@@ -78,9 +82,11 @@ pub struct SpendingQuoteView {
     pub period: SpendingPeriod,
     pub resets_at: i64,
     /// The smallest whole-currency ceiling above what this request needs, for the one-tap
-    /// raise shown when the request is blocked.
+    /// raise shown when the request is blocked; `None` when that target would exceed the cap.
     pub raise_to_micro: Option<i64>,
     pub unknown_count: u32,
+    /// False when the usage store is unavailable: the check fails open with spend unknown.
+    pub spend_known: bool,
 }
 
 /// The first valid local instant on `date` at midnight. A rare zone where midnight is skipped
@@ -158,13 +164,15 @@ fn raise_target(needed_micro: i64, limit_micro: i64) -> i64 {
     above.max(whole)
 }
 
-fn usage_spend(state: &AppState, from: i64, until: i64) -> (i64, u32) {
-    let Some(usage) = state.usage.as_ref() else { return (0, 0) };
+/// The window's metered spend, or `None` when the usage store is unavailable. A missing or
+/// failing store is reported as unknown, never as a known zero.
+fn usage_spend(state: &AppState, from: i64, until: i64) -> Option<(i64, u32)> {
+    let usage = state.usage.as_ref()?;
     match usage.spent_between(from, until) {
-        Ok(spend) => (spend.spent_micro, spend.unknown),
+        Ok(spend) => Some((spend.spent_micro, spend.unknown)),
         Err(error) => {
             warning!("could not read spending for the ceiling: {error}");
-            (0, 0)
+            None
         }
     }
 }
@@ -176,8 +184,24 @@ fn price_for(state: &AppState, model: &str) -> Option<(f64, f64)> {
         .and_then(|entry| Some((entry.prompt_per_million?, entry.completion_per_million?)))
 }
 
-fn quote_for(ceiling: &SpendingCeiling, now: i64, spent_micro: i64, unknown_count: u32, cost_micro: Option<i64>) -> SpendingQuoteView {
+fn quote_for(ceiling: &SpendingCeiling, now: i64, spend: Option<(i64, u32)>, cost_micro: Option<i64>) -> SpendingQuoteView {
     let (_, resets_at) = window(ceiling.period, now);
+    let Some((spent_micro, unknown_count)) = spend else {
+        // The usage store is unavailable: the courtesy ceiling cannot know the period's
+        // total, so it fails open and the Account page shows spending as unknown.
+        return SpendingQuoteView {
+            allowed: true,
+            metered: true,
+            cost_micro,
+            spent_micro: 0,
+            limit_micro: ceiling.limit_micro,
+            period: ceiling.period,
+            resets_at,
+            raise_to_micro: None,
+            unknown_count: 0,
+            spend_known: false,
+        };
+    };
     let Some(limit) = ceiling.limit_micro else {
         return SpendingQuoteView {
             allowed: true,
@@ -189,6 +213,7 @@ fn quote_for(ceiling: &SpendingCeiling, now: i64, spent_micro: i64, unknown_coun
             resets_at,
             raise_to_micro: None,
             unknown_count,
+            spend_known: true,
         };
     };
     let crossing = match cost_micro {
@@ -197,7 +222,8 @@ fn quote_for(ceiling: &SpendingCeiling, now: i64, spent_micro: i64, unknown_coun
         // below it is allowed and the next recorded cost brings the total up to date.
         None => spent_micro >= limit,
     };
-    let raise_to_micro = crossing.then(|| raise_target(spent_micro.saturating_add(cost_micro.unwrap_or(0)), limit));
+    let raise_to_micro =
+        crossing.then(|| raise_target(spent_micro.saturating_add(cost_micro.unwrap_or(0)), limit)).filter(|target| *target <= MAX_CEILING_MICRO);
     SpendingQuoteView {
         allowed: !crossing,
         metered: true,
@@ -208,6 +234,7 @@ fn quote_for(ceiling: &SpendingCeiling, now: i64, spent_micro: i64, unknown_coun
         resets_at,
         raise_to_micro,
         unknown_count,
+        spend_known: true,
     }
 }
 
@@ -220,23 +247,24 @@ pub(crate) fn quote(state: &AppState, route: &str, model: &str, prompt: &str) ->
     let (start, end) = window(ceiling.period, now);
     // Include a record begun in this second; the window's own end excludes the next period.
     let until = end.min(now.saturating_add(1));
-    let (spent_micro, unknown_count) = usage_spend(state, start, until);
+    let spend = usage_spend(state, start, until);
     if plan != Route::Metered {
         return Ok(SpendingQuoteView {
             allowed: true,
             metered: false,
             cost_micro: Some(0),
-            spent_micro,
+            spent_micro: spend.map_or(0, |(spent, _)| spent),
             limit_micro: ceiling.limit_micro,
             period: ceiling.period,
             resets_at: end,
             raise_to_micro: None,
-            unknown_count,
+            unknown_count: spend.map_or(0, |(_, unknown)| unknown),
+            spend_known: spend.is_some(),
         });
     }
     let cost_micro =
         price_for(state, model).and_then(|(prompt_price, completion_price)| estimate_micro(prompt.chars().count(), prompt_price, completion_price));
-    Ok(quote_for(&ceiling, now, spent_micro, unknown_count, cost_micro))
+    Ok(quote_for(&ceiling, now, spend, cost_micro))
 }
 
 /// Refuses a request that would cross the ceiling with the stable code the panel words. The
@@ -247,16 +275,31 @@ pub(crate) fn enforce(state: &AppState, route: &str, model: &str, prompt: &str) 
     if quoted.allowed { Ok(()) } else { Err(CmdError::new("spending_ceiling")) }
 }
 
+/// The per-round check inside a metered chat turn (D-017 records one row per round): the
+/// prompt is already resolved to the model and measured in characters, so a tool round's
+/// larger conversation is checked before that round is sent.
+pub(crate) fn enforce_metered_chars(state: &AppState, model: &str, prompt_chars: usize) -> Result<(), CmdError> {
+    let ceiling = state.life.spending_ceiling();
+    let Some(_) = ceiling.limit_micro else { return Ok(()) };
+    let now = state.now_unix();
+    let (start, end) = window(ceiling.period, now);
+    let spend = usage_spend(state, start, end.min(now.saturating_add(1)));
+    let cost_micro =
+        price_for(state, model).and_then(|(prompt_price, completion_price)| estimate_micro(prompt_chars, prompt_price, completion_price));
+    if quote_for(&ceiling, now, spend, cost_micro).allowed { Ok(()) } else { Err(CmdError::new("spending_ceiling")) }
+}
+
 fn state_view(state: &AppState) -> Result<SpendingStateView, CmdError> {
     let ceiling = state.life.spending_ceiling();
     let now = state.now_unix();
     let (start, end) = window(ceiling.period, now);
-    let (spent_micro, unknown_count) = usage_spend(state, start, end.min(now.saturating_add(1)));
+    let spend = usage_spend(state, start, end.min(now.saturating_add(1)));
     Ok(SpendingStateView {
         period: ceiling.period,
         limit_micro: ceiling.limit_micro,
-        spent_micro,
-        unknown_count,
+        spent_micro: spend.map_or(0, |(spent, _)| spent),
+        spend_known: spend.is_some(),
+        unknown_count: spend.map_or(0, |(_, unknown)| unknown),
         window_start: start,
         resets_at: end,
     })
@@ -378,22 +421,22 @@ mod tests {
     #[test]
     fn a_blocked_quote_names_the_next_whole_currency_raise() {
         let ceiling = SpendingCeiling { period: SpendingPeriod::Weekly, limit_micro: Some(5_000_000) };
-        let quoted = quote_for(&ceiling, 1_000, 4_999_000, 0, Some(6_000));
+        let quoted = quote_for(&ceiling, 1_000, Some((4_999_000, 0)), Some(6_000));
         assert!(!quoted.allowed, "4.999 + 0.006 crosses 5.00");
         assert_eq!(quoted.raise_to_micro, Some(6_000_000), "the next whole dollar above the spend");
 
-        let open = quote_for(&ceiling, 1_000, 1_000_000, 0, Some(6_000));
+        let open = quote_for(&ceiling, 1_000, Some((1_000_000, 0)), Some(6_000));
         assert!(open.allowed);
         assert_eq!(open.raise_to_micro, None);
 
         // No price and already at the ceiling: blocked, and the raise covers one whole unit more.
-        let unknown = quote_for(&ceiling, 1_000, 5_000_000, 2, None);
+        let unknown = quote_for(&ceiling, 1_000, Some((5_000_000, 2)), None);
         assert!(!unknown.allowed);
         assert_eq!(unknown.cost_micro, None);
         assert_eq!(unknown.raise_to_micro, Some(6_000_000));
 
         // No ceiling: never blocked, the estimate is still shown as a courtesy.
-        let off = quote_for(&SpendingCeiling::default(), 1_000, 9_000_000, 0, Some(7_000));
+        let off = quote_for(&SpendingCeiling::default(), 1_000, Some((9_000_000, 0)), Some(7_000));
         assert!(off.allowed);
         assert_eq!(off.limit_micro, None);
     }
@@ -454,6 +497,7 @@ mod tests {
         set_ceiling_in(&state, Some("2".into()), "weekly").unwrap();
         let view = state_view(&state).unwrap();
         assert_eq!(view.spent_micro, 250_000);
+        assert!(view.spend_known);
         assert_eq!(view.unknown_count, 1);
         assert_eq!(view.limit_micro, Some(2_000_000));
         assert_eq!(view.window_start, start);

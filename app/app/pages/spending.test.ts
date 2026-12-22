@@ -116,6 +116,7 @@ const STATE = {
   period: "weekly" as const,
   limit_micro: 5_000_000,
   spent_micro: 1_250_000,
+  spend_known: true,
   unknown_count: 1,
   window_start: 1_799_000_000,
   resets_at: 1_800_000_000,
@@ -131,6 +132,7 @@ function allowedQuote() {
     period: "weekly" as const,
     resets_at: 1_800_000_000,
     raise_to_micro: null,
+    spend_known: true,
     unknown_count: 0,
   };
 }
@@ -145,12 +147,13 @@ function blockedQuote() {
     period: "weekly" as const,
     resets_at: 1_800_000_000,
     raise_to_micro: 6_000_000,
+    spend_known: true,
     unknown_count: 0,
   };
 }
 
-function heard(message: string) {
-  return { heard: { kind: "unknown" }, trick: null, strength: null, memory: null, message };
+function heard(message: string, over: Record<string, unknown> = {}) {
+  return { heard: { kind: "unknown" }, trick: null, strength: null, memory: null, message, ...over };
 }
 
 /** Sets the shared language through the Settings page, as a person would. */
@@ -216,6 +219,7 @@ describe("Pocket money", () => {
   });
 
   it("stops a paid Talk request at the ceiling and offers the free local model first", async () => {
+    apiMock.talk.mockRejectedValueOnce({ code: "spending_ceiling" }).mockResolvedValue({ heard: heard("obeyed"), answer: null });
     apiMock.spendingQuote.mockResolvedValueOnce(blockedQuote());
     const wrapper = await mountSuspended(App, { route: "/talk" });
     await flushPromises();
@@ -225,8 +229,8 @@ describe("Pocket money", () => {
     await wrapper.findAll(".actions button")[0]!.trigger("click");
     await flushPromises();
 
-    expect(apiMock.spendingQuote).toHaveBeenCalledWith("remote", "metered-x", "hello");
-    expect(apiMock.talk).not.toHaveBeenCalled();
+    expect(apiMock.talk).toHaveBeenCalledWith("hello", [], { route: "remote", model: "metered-x" }, expect.any(String), expect.any(Function));
+    expect(apiMock.spendingQuote).toHaveBeenCalledWith("remote", "metered-x", "person: hello");
     const panel = wrapper.find(".spending-block");
     expect(panel.exists()).toBe(true);
     const sentence = panel.text();
@@ -234,6 +238,7 @@ describe("Pocket money", () => {
     expect(sentence).toContain(formatMicroUsd("en", 4_500_000));
     expect(sentence).toContain(formatMicroUsd("en", 5_000_000));
     expect(sentence).toContain(formatMicroUsd("en", 600_000));
+    expect((wrapper.find("textarea").element as HTMLTextAreaElement).value).toBe("hello");
     expect(panel.findAll("button").map((b) => b.text())).toEqual([
       "Use the free local model",
       `Raise to ${formatMicroUsd("en", 6_000_000)}`,
@@ -242,13 +247,16 @@ describe("Pocket money", () => {
 
     await panel.findAll("button")[0]!.trigger("click");
     await flushPromises();
-    expect(apiMock.talk).toHaveBeenCalledWith("hello", [], { route: "local", model: "llama3:8b" }, expect.any(String), expect.any(Function));
+    const localCall = apiMock.talk.mock.calls.at(-1)!;
+    expect(localCall[0]).toBe("hello");
+    expect(localCall[2]).toEqual({ route: "local", model: "llama3:8b" });
     expect(wrapper.find(".spending-block").exists()).toBe(false);
     wrapper.unmount();
   });
 
   it("raises the ceiling in one tap and sends the request it held back", async () => {
-    apiMock.spendingQuote.mockResolvedValueOnce(blockedQuote()).mockResolvedValue(allowedQuote());
+    apiMock.talk.mockRejectedValueOnce({ code: "spending_ceiling" }).mockResolvedValue({ heard: heard("obeyed"), answer: null });
+    apiMock.spendingQuote.mockResolvedValueOnce(blockedQuote());
     const wrapper = await mountSuspended(App, { route: "/talk" });
     await flushPromises();
 
@@ -261,7 +269,25 @@ describe("Pocket money", () => {
     await flushPromises();
 
     expect(apiMock.spendingSetCeiling).toHaveBeenCalledWith("6.00", "weekly");
-    expect(apiMock.talk).toHaveBeenCalledWith("hello", [], { route: "remote", model: "metered-x" }, expect.any(String), expect.any(Function));
+    expect(apiMock.talk).toHaveBeenCalledTimes(2);
+    expect(apiMock.talk.mock.calls.at(-1)![2]).toEqual({ route: "remote", model: "metered-x" });
+    wrapper.unmount();
+  });
+
+  it("lets a cue run with a paid model selected even when the ceiling is reached", async () => {
+    apiMock.talk.mockResolvedValue({ heard: heard("obeyed", { heard: { kind: "cue", detail: "sit" }, trick: "sit", strength: 0.5 }), answer: null });
+    const wrapper = await mountSuspended(App, { route: "/talk" });
+    await flushPromises();
+
+    await wrapper.find("select").setValue("remote:metered-x");
+    await wrapper.find("textarea").setValue("sit");
+    await wrapper.findAll(".actions button")[0]!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.talk).toHaveBeenCalledWith("sit", [], { route: "remote", model: "metered-x" }, expect.any(String), expect.any(Function));
+    expect(apiMock.spendingQuote).not.toHaveBeenCalled();
+    expect(wrapper.find(".spending-block").exists()).toBe(false);
+    expect(wrapper.text()).toContain("He did it.");
     wrapper.unmount();
   });
 
@@ -273,26 +299,47 @@ describe("Pocket money", () => {
     };
     apiMock.aiOverview.mockResolvedValue(noLocal);
     apiMock.aiRefresh.mockResolvedValue(noLocal);
-    apiMock.spendingQuote.mockResolvedValueOnce({ ...blockedQuote(), cost_micro: null });
+    apiMock.spendingQuote.mockResolvedValueOnce({ ...blockedQuote(), cost_micro: null, raise_to_micro: null });
     const wrapper = await mountSuspended(App, { route: "/models" });
     await flushPromises();
 
     const select = wrapper.find("select");
     await select.setValue("remote:metered-x");
-    await wrapper.find("textarea").setValue("hello");
+    await wrapper.find("textarea").setValue("  hello  ");
     await wrapper.find(".actions button").trigger("click");
     await flushPromises();
 
     expect(apiMock.aiChat).not.toHaveBeenCalled();
+    expect(apiMock.spendingQuote).toHaveBeenCalledWith("remote", "metered-x", "hello");
     const panel = wrapper.find(".spending-block");
     expect(panel.text()).toContain("its cost isn't known yet");
     expect(panel.text()).toContain("No free local model is ready right now.");
+    expect(panel.text()).toContain("already at its maximum");
     expect(panel.findAll("button").map((b) => b.text())).not.toContain("Use the free local model");
+    wrapper.unmount();
+  });
+
+  it("shows the pocket-money notice when a Models request is refused mid-turn", async () => {
+    apiMock.aiChat.mockImplementationOnce((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
+      onEvent({ type: "failed", code: "spending_ceiling", required_micro_usd: null });
+      return Promise.resolve("request-1");
+    });
+    apiMock.spendingQuote.mockResolvedValueOnce(allowedQuote()).mockResolvedValueOnce(blockedQuote());
+    const wrapper = await mountSuspended(App, { route: "/models" });
+    await flushPromises();
+
+    await wrapper.find("select").setValue("remote:metered-x");
+    await wrapper.find("textarea").setValue("hello");
+    await wrapper.find(".actions button").trigger("click");
+    await flushPromises();
+
+    expect(wrapper.find(".spending-block").exists()).toBe(true);
     wrapper.unmount();
   });
 
   it("words the blocked sentence in Persian with the locale's digits", async () => {
     await setLanguage("فارسی");
+    apiMock.talk.mockRejectedValueOnce({ code: "spending_ceiling" });
     apiMock.spendingQuote.mockResolvedValueOnce(blockedQuote());
     const wrapper = await mountSuspended(App, { route: "/talk" });
     await flushPromises();
@@ -306,6 +353,27 @@ describe("Pocket money", () => {
     expect(panel.text()).toContain("سقف هفتگی");
     expect(panel.text()).toContain(formatMicroUsd("fa", 600_000));
     expect(panel.text()).toContain("استفاده از مدل محلی رایگان");
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+
+  it("says spending is unknown on the Account page when the usage store is unavailable", async () => {
+    apiMock.spendingState.mockResolvedValue({ ...STATE, spend_known: false, spent_micro: 0, unknown_count: 0 });
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    const card = wrapper.find(".spending-card");
+    expect(card.text()).toContain("Spending is unknown right now");
+    expect(card.text()).not.toContain("$0.00");
+    wrapper.unmount();
+  });
+
+  it("shows the Account spending error when the first read fails", async () => {
+    apiMock.spendingState.mockRejectedValueOnce({ code: "internal" });
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    const card = wrapper.find(".spending-card");
+    expect(card.text()).toContain("Something went wrong on this side");
+    expect(card.text()).not.toContain("Loading…");
     wrapper.unmount();
   });
 });

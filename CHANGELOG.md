@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Set a weekly or monthly pocket-money ceiling for paid models; he warns with the cost and offers the free local model. @vhidvz
 - He feeds and waters himself, visits the park, and writes a daily line in his own words. @vhidvz
 - He can watch repeated app switches and typed fields, offer a workflow draft, and dry-run it. @vhidvz
 - The welcome-back card now sums up what waited while you were away, by kind and count. @vhidvz

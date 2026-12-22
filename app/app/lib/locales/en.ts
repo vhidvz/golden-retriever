@@ -371,6 +371,7 @@ export const en = {
     noCeiling: "No ceiling set. Choose a weekly or monthly limit.",
     resets: "Resets on {date}",
     unknown: "Some recent requests don't have a cost yet; the real total may be a little higher.",
+    spendUnknown: "Spending is unknown right now; the usage records aren't available.",
     courtesy: "This is a courtesy limit, not access control; the server still enforces your credit and pass.",
     saved: "Saved.",
     blocked: {
@@ -381,6 +382,7 @@ export const en = {
       useLocal: "Use the free local model",
       noLocal: "No free local model is ready right now.",
       raise: "Raise to {amount}",
+      atMaximum: "The ceiling is already at its maximum; turn it off on the Account page if you want to allow this.",
       cancel: "Not now",
     },
   },

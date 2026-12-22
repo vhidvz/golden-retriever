@@ -247,6 +247,32 @@ struct RecordingDriver<'a> {
     recorder: Arc<Recorder<'a>>,
 }
 
+impl RecordingDriver<'_> {
+    /// Refuses a metered round that would cross the person's local ceiling (D-068) before its
+    /// usage row is begun or any request is sent. Checked for every round, so a tool turn's
+    /// larger later prompts cannot overshoot a ceiling that allowed the first round.
+    fn ceiling_refusal(&self, req: &RoundRequest<'_>) -> Option<RoundError> {
+        let recorder = &self.recorder;
+        if recorder.route != UsageRoute::Metered {
+            return None;
+        }
+        let mut chars = 0usize;
+        for message in req.messages {
+            chars = chars.saturating_add(message.content.chars().count());
+            chars = chars.saturating_add(message.images.len().saturating_mul(2048));
+            for call in &message.tool_calls {
+                chars = chars.saturating_add(call.function.name.chars().count());
+                chars = chars.saturating_add(call.function.arguments.chars().count());
+                chars = chars.saturating_add(16);
+            }
+        }
+        if !req.tools.is_empty() {
+            chars = chars.saturating_add(3_000);
+        }
+        crate::spending::enforce_metered_chars(recorder.state, &recorder.requested_model, chars).err().map(|_| RoundError::Ceiling)
+    }
+}
+
 impl RoundDriver for RecordingDriver<'_> {
     fn round<'a>(
         &'a mut self,
@@ -254,7 +280,11 @@ impl RoundDriver for RecordingDriver<'_> {
         round: u32,
         on_event: &'a (dyn Fn(ModelEvent) + Send + Sync),
     ) -> Pin<Box<dyn Future<Output = Result<RoundOutcome, RoundError>> + Send + 'a>> {
+        let refusal = self.ceiling_refusal(&req);
         Box::pin(async move {
+            if let Some(error) = refusal {
+                return Err(error);
+            }
             let recorder = Arc::clone(&self.recorder);
             recorder.begin(round);
             let forward = |event: ModelEvent| {
@@ -372,7 +402,9 @@ impl<'a> Recorder<'a> {
                 accepted: self.remote(),
                 prompt_tokens: Some(*prompt_tokens),
                 completion_tokens: Some(*completion_tokens),
-                reported_cost_micro: *cost_micro_usd,
+                // A negative figure is a sentinel, not a charge: keep it unknown, as the
+                // reconciler refuses a negative server cost.
+                reported_cost_micro: cost_micro_usd.filter(|cost| *cost >= 0),
                 ..Observed::default()
             }),
             _ => {}
@@ -677,6 +709,49 @@ mod tests {
             events.all()
         );
         assert!(events.finished());
+    }
+
+    #[tokio::test]
+    async fn a_tool_turn_is_checked_again_every_round_against_the_spending_ceiling() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let first = [
+            "data: {\"id\":\"gen-1\",\"choices\":[{\"delta\":{\"content\":\"Let me check.\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_abc123\",\"type\":\"function\",\
+             \"function\":{\"name\":\"buddy_state\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"finish_reason\":\"tool_calls\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8,\"cost\":0.00012}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let second = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"He is fine.\"},\"finish_reason\":\"stop\"}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13,\"cost\":0.0002}}\n\n",
+            "data: [DONE]\n\n",
+        ];
+        let stub = Stub::start(vec![Reply::stream("text/event-stream", &first), Reply::stream("text/event-stream", &second)]).await;
+        gateway_settings(&paths, &stub.base);
+        let state =
+            AppState::with_ai(paths, Some(session()), Ai::with_local_url(DEAD_LOCAL), std::sync::Arc::new(crate::ports::SystemClock::new())).unwrap();
+        crate::models::seed_remote_models_for_test(&state, &[("asked-model", gateway_models::AccessClass::Metered, Some(1.5), Some(6.0))]);
+        // The first round's estimate is 7790 micro-dollars; the second round carries the tool
+        // output and crosses 7800.
+        state
+            .life
+            .set_spending_ceiling(&crate::spending::SpendingCeiling { period: crate::spending::SpendingPeriod::Weekly, limit_micro: Some(7_800) })
+            .unwrap();
+        let events = Events::default();
+        let mut tool_turn = turn("req-tools-ceiling", Route::Metered, "asked-model");
+        tool_turn.tools = true;
+
+        drive(&state, tool_turn, &events, Arc::new(Notify::new())).await;
+
+        assert_eq!(stub.requests().iter().filter(|request| request.path.contains("chat/completions")).count(), 1, "only the first round is sent");
+        let records = records(&state);
+        assert_eq!(records.len(), 1, "the refused second round begins no usage row");
+        assert_eq!(records[0].round, 0);
+        assert_eq!(records[0].request_state, RequestState::Completed);
+        assert_eq!(events.failed_codes(), [FailureCode::SpendingCeiling]);
+        assert!(!events.finished(), "the turn ends with the ceiling refusal");
     }
 
     #[tokio::test]
