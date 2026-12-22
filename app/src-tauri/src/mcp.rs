@@ -175,17 +175,23 @@ impl McpHost {
         left.name == right.name && left.transport == right.transport
     }
 
-    /// Records a server's saved definition; a change advances its generation.
+    /// Records a server's saved definition; a change advances its generation, and an endpoint
+    /// change or removal drops a pending step-up that belonged to the old endpoint.
     fn set_desired(&self, server: &ServerConfig) {
-        let changed = {
+        let (changed, moved) = {
             let mut desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-            if desired.get(&server.name) == Some(server) {
-                false
+            let previous = desired.get(&server.name).cloned();
+            if previous.as_ref() == Some(server) {
+                (false, false)
             } else {
                 desired.insert(server.name.clone(), server.clone());
-                true
+                let moved = previous.is_none_or(|old| !Self::same_endpoint(&old, server));
+                (true, moved)
             }
         };
+        if moved {
+            self.clear_step_up(&server.name);
+        }
         if changed {
             self.bump_generation(&server.name);
         }
@@ -194,17 +200,25 @@ impl McpHost {
     /// Replaces the known definitions from the saved file, advancing every changed name.
     fn replace_desired(&self, servers: &[ServerConfig]) {
         let next: BTreeMap<String, ServerConfig> = servers.iter().map(|server| (server.name.clone(), server.clone())).collect();
-        let changed: Vec<String> = {
+        let (changed, moved): (Vec<String>, Vec<String>) = {
             let mut desired = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let mut changed = Vec::new();
+            let mut moved = Vec::new();
             for name in desired.keys().chain(next.keys()) {
                 if desired.get(name) != next.get(name) && !changed.contains(name) {
                     changed.push(name.clone());
                 }
+                let endpoint_kept = desired.get(name).zip(next.get(name)).is_some_and(|(old, new)| Self::same_endpoint(old, new));
+                if !endpoint_kept && !moved.contains(name) {
+                    moved.push(name.clone());
+                }
             }
             *desired = next;
-            changed
+            (changed, moved)
         };
+        for name in moved {
+            self.clear_step_up(&name);
+        }
         for name in changed {
             self.bump_generation(&name);
         }
@@ -226,6 +240,7 @@ impl McpHost {
 
     fn remove_desired(&self, server: &str) {
         let existed = self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).remove(server).is_some();
+        self.clear_step_up(server);
         if existed {
             self.bump_generation(server);
         }
@@ -238,8 +253,14 @@ impl McpHost {
         (current.enabled && Self::same_endpoint(current, server)).then(|| current.clone())
     }
 
-    fn removed_or_disabled(&self, server: &str) -> bool {
-        self.desired.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).get(server).is_none_or(|current| !current.enabled)
+    /// True when the started endpoint was removed or changed. A server merely disabled keeps its
+    /// credentials (the contract), so a late sign-in for it is not deleted.
+    fn endpoint_changed_or_removed(&self, server: &ServerConfig) -> bool {
+        self.desired
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&server.name)
+            .is_none_or(|current| !Self::same_endpoint(current, server))
     }
 
     fn clear_step_up(&self, server: &str) {
@@ -407,7 +428,7 @@ impl McpHost {
         let current = match self.fresh_desired(server) {
             Some(current) => current,
             None => {
-                if self.removed_or_disabled(&server.name) {
+                if self.endpoint_changed_or_removed(server) {
                     self.forget_credentials(&server.name);
                 }
                 return Ok(());
@@ -424,7 +445,7 @@ impl McpHost {
             Ok(client) => client,
             Err(error) => {
                 if self.generation(&server.name) != start_generation {
-                    if self.removed_or_disabled(&server.name) {
+                    if self.endpoint_changed_or_removed(server) {
                         self.forget_credentials(&server.name);
                     }
                     return Ok(());
@@ -434,7 +455,7 @@ impl McpHost {
         };
         if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
             client.close().await;
-            if self.removed_or_disabled(&server.name) {
+            if self.endpoint_changed_or_removed(server) {
                 self.forget_credentials(&server.name);
             }
             return Ok(());
@@ -451,7 +472,7 @@ impl McpHost {
                 }
                 client.close().await;
                 if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
-                    if self.removed_or_disabled(&server.name) {
+                    if self.endpoint_changed_or_removed(server) {
                         self.forget_credentials(&server.name);
                     }
                     return Ok(());
@@ -461,14 +482,14 @@ impl McpHost {
         };
         if self.generation(&server.name) != start_generation {
             client.close().await;
-            if self.removed_or_disabled(&server.name) {
+            if self.endpoint_changed_or_removed(server) {
                 self.forget_credentials(&server.name);
             }
             return Ok(());
         }
         let Some(current) = self.fresh_desired(server) else {
             client.close().await;
-            if self.removed_or_disabled(&server.name) {
+            if self.endpoint_changed_or_removed(server) {
                 self.forget_credentials(&server.name);
             }
             return Ok(());
@@ -503,7 +524,7 @@ impl McpHost {
         // A disable or removal that raced the insert bumps the generation; take our entry back.
         if self.generation(&server.name) != start_generation || self.fresh_desired(server).is_none() {
             self.drop_connected(&server.name);
-            if self.removed_or_disabled(&server.name) {
+            if self.endpoint_changed_or_removed(server) {
                 self.forget_credentials(&server.name);
             }
             return Ok(());
@@ -1020,6 +1041,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn disabling_a_server_while_signing_in_keeps_its_credentials() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = Arc::new(McpHost::with_store(memory.clone()));
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Arc::new(Browser::manual());
+        let running = {
+            let host = Arc::clone(&host);
+            let saved = saved.clone();
+            let auth = http_auth(&browser);
+            tokio::spawn(async move { host.connect_interactive(&saved, auth).await })
+        };
+        wait_for_opened(&browser, 1).await;
+        // The person turns the server off while the sign-in waits; the saved definition stays
+        // the same endpoint, only disabled.
+        let mut disabled = saved.clone();
+        disabled.enabled = false;
+        host.set_desired(&disabled);
+        host.disconnect("remote");
+        host.clear_step_up("remote");
+        browser.visit(0).await;
+        running.await.expect("connect finishes").expect("a disabled connect is not an error");
+        assert!(host.handlers().is_empty(), "a disabled server is not offered");
+        assert!(memory.has("remote"), "disabling keeps the stored credentials for a later Connect");
+        assert_ne!(view(&host, &[disabled]).servers[0].state, "connected");
+    }
+
+    #[tokio::test]
     async fn an_interactive_sign_in_does_not_block_another_servers_connect() {
         let fixture = http_fixture(&["--auth"]).await;
         let host = Arc::new(McpHost::with_store(Arc::new(MemoryStore::new())));
@@ -1258,7 +1308,10 @@ pub async fn mcp_refresh(state: State<'_, Arc<AppState>>) -> Result<McpView, Cmd
             state.mcp.refresh(&file.servers).await;
             state.mcp.view(&file.servers, true, &path)
         }
-        Ok(None) => state.mcp.view(&[], false, &path),
+        Ok(None) => {
+            state.mcp.refresh(&[]).await;
+            state.mcp.view(&[], false, &path)
+        }
         Err(error) => {
             warning!("the MCP settings are invalid: {}: {}", error.code, error.detail);
             let mut shown = state.mcp.view(&[], true, &path);
@@ -1309,7 +1362,7 @@ pub async fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, Arc<AppStat
             state.mcp.note_error(&updated.name, error.code);
         }
     } else {
-        state.mcp.remove_desired(&updated.name);
+        state.mcp.set_desired(&updated);
         state.mcp.disconnect(&updated.name);
         state.mcp.clear_error(&updated.name);
         state.mcp.clear_step_up(&updated.name);

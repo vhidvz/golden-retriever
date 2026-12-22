@@ -874,6 +874,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_server_without_metadata_keeps_its_stored_sign_in() {
+        let fixture = http_fixture(&["--auth", "--no-metadata"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let store: Arc<dyn CredentialBackend> = memory.clone();
+        let browser = Arc::new(Browser::following());
+        let client = authorized_remote(&fixture, &store, &browser).await;
+        let stored = memory.stored("remote").expect("credentials stored");
+        let entry: Value = serde_json::from_str(&stored).expect("entry JSON");
+        assert!(entry["credentials"]["issuer"].is_null(), "legacy endpoint fallback has no issuer");
+        assert_eq!(client.list_tools().await.expect("tools").len(), 1);
+        client.close().await;
+
+        let refusing = Arc::new(Browser::refusing());
+        let again = McpClient::connect_http_interactive("remote", &fixture.url, Arc::clone(&store), http_auth(&refusing))
+            .await
+            .expect("the stored legacy sign-in is reused");
+        assert!(refusing.opened().is_empty(), "no browser opens for the stored sign-in");
+        assert_eq!(again.list_tools().await.expect("tools").len(), 1);
+        again.close().await;
+    }
+
+    #[tokio::test]
     async fn a_plain_http_authorization_endpoint_is_refused_before_the_browser_opens() {
         let fixture = http_fixture(&["--auth", "--insecure-auth-endpoint"]).await;
         let store: Arc<dyn CredentialBackend> = Arc::new(MemoryStore::new());

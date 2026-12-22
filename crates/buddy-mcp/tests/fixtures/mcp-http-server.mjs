@@ -17,6 +17,7 @@ const callScopeIndex = process.argv.indexOf("--call-scope");
 const callScope = callScopeIndex > -1 ? process.argv[callScopeIndex + 1] : null;
 const echoAuthOnCall = process.argv.includes("--echo-auth-on-call");
 const insecureAuthEndpoint = process.argv.includes("--insecure-auth-endpoint");
+const noMetadata = process.argv.includes("--no-metadata");
 
 const clients = new Map();
 const codes = new Map();
@@ -174,7 +175,7 @@ function authorize(response, url, base) {
   const target = new URL(redirectUri);
   target.searchParams.set("code", code);
   target.searchParams.set("state", state);
-  target.searchParams.set("iss", base);
+  if (!noMetadata) target.searchParams.set("iss", base);
   response.writeHead(302, { Location: target.toString() });
   return response.end();
 }
@@ -227,6 +228,10 @@ const server = http.createServer(async (request, response) => {
   const url = new URL(request.url, base);
   const path = url.pathname;
 
+  if (noMetadata && path.includes("/.well-known/")) {
+    response.writeHead(404, { "Content-Type": "text/plain" });
+    return response.end("no metadata");
+  }
   if (request.method === "GET" && (path === "/.well-known/oauth-protected-resource/mcp" || path === "/.well-known/oauth-protected-resource" || path === "/mcp/.well-known/oauth-protected-resource")) {
     return json(response, 200, {
       resource: `${base}/mcp`,

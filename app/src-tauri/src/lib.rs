@@ -346,7 +346,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         let path = mcp_state.paths.mcp_file();
         match buddy_mcp::McpFile::load(&path) {
             Ok(Some(file)) => mcp_state.mcp.refresh(&file.servers).await,
-            Ok(None) => {}
+            Ok(None) => mcp_state.mcp.refresh(&[]).await,
             Err(error) => warning!("the MCP settings are invalid (code {})", error.code),
         }
     });
