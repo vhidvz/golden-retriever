@@ -204,25 +204,55 @@ fn view(state: &AppState) -> WorkflowsView {
     }
 }
 
-fn app_matches(expected: &str, found: &str) -> bool {
-    let expected = expected.trim().to_lowercase();
-    let found = found.trim().to_lowercase();
-    !expected.is_empty() && !found.is_empty() && (expected == found || expected.contains(&found) || found.contains(&expected))
+/// The privacy/desktop gate shared by every replay step, re-read while a replay runs so a
+/// privacy toggle or a sense turning off stops it instead of acting.
+fn replay_allowed(state: &AppState) -> Result<(), &'static str> {
+    let settings = state.life.settings();
+    if settings.privacy_mode {
+        Err("privacy_on")
+    } else if !settings.senses.desktop {
+        Err("desktop_sense_off")
+    } else {
+        Ok(())
+    }
 }
 
-async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, ()> {
+/// The accessible-step gate: the stop decision, an optional 30-second deadline, privacy, the
+/// desktop sense and the accessibility sense.
+fn step_allowed(state: &Arc<AppState>, deadline: Instant, check_deadline: bool) -> Result<(), &'static str> {
+    if state.workflows.should_stop() {
+        return Err("stopped");
+    }
+    if check_deadline && Instant::now() >= deadline {
+        return Err("step_timeout");
+    }
+    let settings = state.life.settings();
+    if settings.privacy_mode {
+        return Err("privacy_on");
+    }
+    if !settings.senses.desktop {
+        return Err("desktop_sense_off");
+    }
+    if !settings.senses.accessibility {
+        return Err("accessibility_off");
+    }
+    Ok(())
+}
+
+async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, &'static str> {
     let started = Instant::now();
     loop {
         if state.workflows.should_stop() {
             return Ok(false);
         }
+        replay_allowed(state)?;
         let platform = state.senses.platform();
         let found = tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None);
-        if found.as_deref().is_some_and(|found| app_matches(expected, found)) {
+        if found.as_deref().is_some_and(|found| accessibility::app_matches(expected, found)) {
             return Ok(true);
         }
         if started.elapsed() >= STEP_TIMEOUT {
-            return Err(());
+            return Err("step_timeout");
         }
         tokio::time::sleep(POLL).await;
     }
@@ -232,58 +262,56 @@ async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, ()>
 /// application, then performs its semantic action (activate or text replacement) within the
 /// step timeout. The platform confirms the semantic event; no names or text are logged.
 async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
-    let started = Instant::now();
+    let deadline = Instant::now() + STEP_TIMEOUT;
+    let mut last_unavailable = false;
     loop {
-        if state.workflows.should_stop() {
-            return Err("stopped");
+        step_allowed(state, deadline, false)?;
+        if Instant::now() >= deadline {
+            return Err(if last_unavailable { "accessibility_unavailable" } else { "control_not_found" });
         }
+        let remaining = deadline.saturating_duration_since(Instant::now());
         let platform = state.senses.platform();
         let probe_target = target.clone();
-        let check = tokio::task::spawn_blocking(move || -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        let gate = Arc::clone(state);
+        let probe = tokio::task::spawn_blocking(move || -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            let check = move || step_allowed(&gate, deadline, true);
+            check()?;
             let Some(foreground) = platform.foreground() else { return Err("unknown_target") };
             accessibility::guard_target(&foreground.app, &foreground.title)?;
             if !accessibility::app_matches(&probe_target.app, &foreground.app) {
                 return Err("wrong_app");
             }
-            platform.find_control(&probe_target)
-        })
-        .await;
-        match check {
-            Ok(Ok(Some(_))) => break,
-            Ok(Ok(None)) | Ok(Err("control_not_found")) => {
-                if started.elapsed() >= STEP_TIMEOUT {
-                    return Err("control_not_found");
-                }
-            }
-            Ok(Err(code)) => return Err(code),
-            Err(_) => return Err("accessibility_unavailable"),
+            platform.find_control(&probe_target, &check)
+        });
+        let result = match tokio::time::timeout(remaining, probe).await {
+            Ok(joined) => joined.map_err(|_| "accessibility_unavailable")?,
+            Err(_) => return Err(if last_unavailable { "accessibility_unavailable" } else { "step_timeout" }),
+        };
+        match result {
+            Ok(Some(_)) => break,
+            Ok(None) | Err("control_not_found") => {}
+            // A restarted or briefly unavailable accessibility bus is retried until the bound.
+            Err("accessibility_unavailable") => last_unavailable = true,
+            Err(code) => return Err(code),
         }
         tokio::time::sleep(POLL).await;
     }
-    let remaining = STEP_TIMEOUT.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err("step_timeout");
-    }
+    step_allowed(state, deadline, true)?;
     let platform = state.senses.platform();
     let target = target.clone();
     let typing = text.is_some();
     let text = text.map(str::to_string);
-    let action = tokio::time::timeout(
-        remaining,
-        tokio::task::spawn_blocking(move || {
-            if let Some(text) = text { platform.set_control_text(&target, &text) } else { platform.activate_control(&target) }
-        }),
-    )
-    .await;
-    match action {
-        Ok(Ok(Ok(outcome))) => {
-            let expected = if typing { "text_set" } else { "activated" };
-            if outcome.event == expected { Ok(()) } else { Err("action_failed") }
-        }
-        Ok(Ok(Err(code))) => Err(code),
-        Ok(Err(_)) => Err("action_failed"),
-        Err(_) => Err("step_timeout"),
-    }
+    let gate = Arc::clone(state);
+    let action = tokio::task::spawn_blocking(move || -> Result<accessibility::ControlOutcome, &'static str> {
+        let check = move || step_allowed(&gate, deadline, true);
+        check()?;
+        if let Some(text) = text { platform.set_control_text(&target, &text, &check) } else { platform.activate_control(&target, &check) }
+    });
+    let outcome = action.await.map_err(|_| "accessibility_unavailable")??;
+    // A stop or sense change during the last action still fails the replay visibly.
+    step_allowed(state, deadline, false)?;
+    let expected = if typing { "text_set" } else { "activated" };
+    if outcome.event == expected { Ok(()) } else { Err("action_failed") }
 }
 
 /// Replays one workflow: each OpenApp step launches and must come to the front; each Manual
@@ -294,6 +322,10 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
     for (index, step) in workflow.steps.iter().enumerate() {
         if state.workflows.should_stop() {
             error = Some("stopped".into());
+            break;
+        }
+        if let Err(code) = replay_allowed(&state) {
+            error = Some(code.into());
             break;
         }
         match step {
@@ -310,8 +342,8 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
                         error = Some("stopped".into());
                         break;
                     }
-                    Err(()) => {
-                        error = Some("step_timeout".into());
+                    Err(code) => {
+                        error = Some(code.into());
                         break;
                     }
                 }
@@ -322,6 +354,10 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
                 loop {
                     if state.workflows.should_stop() {
                         error = Some("stopped".into());
+                        break;
+                    }
+                    if let Err(code) = replay_allowed(&state) {
+                        error = Some(code.into());
                         break;
                     }
                     if let Some(answer) = state.workflows.take_decision() {
@@ -365,7 +401,7 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
         let expected = outcome.app.clone();
         let platform = state.senses.platform();
         let found = tokio::task::spawn_blocking(move || platform.focus_app()).await.unwrap_or(None);
-        if !found.as_deref().is_some_and(|found| app_matches(&expected, found)) {
+        if !found.as_deref().is_some_and(|found| accessibility::app_matches(&expected, found)) {
             error = Some("outcome_not_met".into());
         }
     }
@@ -772,17 +808,39 @@ mod tests {
         fn accessibility_available(&self) -> bool {
             self.available
         }
-        fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
-            Ok(self.controls.first().cloned())
+        fn focused_control(
+            &self,
+            read_text: bool,
+            check: accessibility::Check<'_>,
+        ) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            check()?;
+            Ok(self.controls.first().cloned().map(|mut control| {
+                if !read_text {
+                    control.text = None;
+                }
+                control
+            }))
         }
-        fn find_control(&self, target: &ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        fn find_control(
+            &self,
+            target: &ControlTarget,
+            check: accessibility::Check<'_>,
+        ) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            check()?;
             Ok(self.controls.iter().find(|control| accessibility::target_matches(control, target)).cloned())
         }
-        fn activate_control(&self, target: &ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
+        fn activate_control(&self, target: &ControlTarget, check: accessibility::Check<'_>) -> Result<accessibility::ControlOutcome, &'static str> {
+            check()?;
             self.activated.lock().unwrap_or_else(|p| p.into_inner()).push(target.clone());
             Ok(accessibility::ControlOutcome { event: "activated" })
         }
-        fn set_control_text(&self, target: &ControlTarget, text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
+        fn set_control_text(
+            &self,
+            target: &ControlTarget,
+            text: &str,
+            check: accessibility::Check<'_>,
+        ) -> Result<accessibility::ControlOutcome, &'static str> {
+            check()?;
             self.typed.lock().unwrap_or_else(|p| p.into_inner()).push((target.clone(), text.to_string()));
             Ok(accessibility::ControlOutcome { event: "text_set" })
         }
@@ -1025,6 +1083,40 @@ mod tests {
         assert_eq!(typed.len(), 1);
         assert_eq!((typed[0].0.name.as_str(), typed[0].1.as_str()), ("Title", "Morning notes"));
         assert_eq!(view(&state).workflows[0].successes, 1);
+    }
+
+    #[tokio::test]
+    async fn privacy_during_an_accessible_replay_stops_it_before_acting() {
+        let (_dir, state) = state();
+        state.life.update_settings(|s| s.senses.accessibility = true).unwrap();
+        let saved = save_in(
+            &state,
+            "Waiting",
+            vec![
+                WorkflowStep::Activate { app: "editor".into(), frame: "Notes".into(), role: "button".into(), name: "Save".into() },
+                WorkflowStep::TypeText {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "text".into(),
+                    name: "Title".into(),
+                    text: "Morning".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+        let platform = AccessPlatform::new("editor", "Notes", Vec::new());
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        start_replay(&state, id).unwrap();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(state.workflows.is_active(), "the replay is waiting for its control");
+        state.life.apply_for_test(buddy_core::Command::Privacy(true));
+        wait_idle(&state).await;
+        let failed = state.workflows.replay();
+        assert_eq!(failed.status, ReplayStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("privacy_on"));
+        assert!(platform.activated.lock().unwrap().is_empty(), "nothing ran after privacy turned on");
+        assert!(platform.typed.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

@@ -442,7 +442,22 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
         return;
     }
     let platform = state.senses.platform();
-    let sample = tokio::task::spawn_blocking(move || platform.focused_control()).await;
+    let gate = Arc::clone(state);
+    let sample = tokio::task::spawn_blocking(move || {
+        let check = move || -> Result<(), &'static str> {
+            let current = gate.life.settings();
+            if current.privacy_mode {
+                Err("privacy_on")
+            } else if !current.senses.desktop {
+                Err("desktop_sense_off")
+            } else {
+                Ok(())
+            }
+        };
+        // Only the context sense asks the adapter to read the field's text.
+        platform.focused_control(want_context, &check)
+    })
+    .await;
     let control = match sample {
         Ok(Ok(control)) => control,
         _ => None,
@@ -482,6 +497,10 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
 pub async fn supervisor(state: Arc<AppState>) {
     loop {
         tokio::time::sleep(Duration::from_millis(300)).await;
+        let settings = state.life.settings();
+        if settings.privacy_mode || !settings.senses.desktop {
+            state.workflows.stop();
+        }
         state.senses.sync();
     }
 }
@@ -768,6 +787,7 @@ mod tests {
     struct AccessibilityPlatform {
         control: std::sync::Mutex<Option<crate::senses::accessibility::AccessibleControl>>,
         reads: std::sync::atomic::AtomicUsize,
+        text_reads: std::sync::atomic::AtomicUsize,
     }
 
     impl AccessibilityPlatform {
@@ -783,10 +803,14 @@ mod tests {
                     text: Some(text.into()),
                 })),
                 reads: std::sync::atomic::AtomicUsize::new(0),
+                text_reads: std::sync::atomic::AtomicUsize::new(0),
             })
         }
         fn reads(&self) -> usize {
             self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn text_reads(&self) -> usize {
+            self.text_reads.load(std::sync::atomic::Ordering::SeqCst)
         }
     }
 
@@ -813,9 +837,25 @@ mod tests {
         fn accessibility_available(&self) -> bool {
             true
         }
-        fn focused_control(&self) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+        fn focused_control(
+            &self,
+            read_text: bool,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            check()?;
             self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            Ok(self.control.lock().unwrap_or_else(|p| p.into_inner()).clone())
+            let control = self.control.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if read_text {
+                if control.is_some() {
+                    self.text_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(control)
+            } else {
+                Ok(control.map(|mut control| {
+                    control.text = None;
+                    control
+                }))
+            }
         }
     }
 
@@ -1026,6 +1066,25 @@ mod tests {
         accessibility_tick(&state, &mut last_note).await;
         let note = build_view(&state).context_note.expect("the updated note");
         assert_eq!((note.kind.as_str(), note.words, note.chars), ("url", 1, 24));
+
+        // With the Context sense off but Accessibility on, the control is still shown and the
+        // adapter is asked not to read the field's text at all.
+        assert_eq!(platform.text_reads(), 2, "each context sample read the text once");
+        save_settings(&state, |settings| settings.senses.context = false).unwrap();
+        *platform.control.lock().unwrap() = Some(crate::senses::accessibility::AccessibleControl {
+            app: "editor".into(),
+            frame: "Notes".into(),
+            role: "text".into(),
+            name: "Title".into(),
+            editable: true,
+            secure: false,
+            text: Some("Secret-ish text".into()),
+        });
+        accessibility_tick(&state, &mut last_note).await;
+        let view = build_view(&state);
+        assert!(view.focused_control.is_some(), "the focused control still shows");
+        assert!(view.context_note.is_none(), "no typing note while the context sense is off");
+        assert_eq!(platform.text_reads(), 2, "the field's text was not read while the context sense is off");
 
         // Privacy mode stops every read and clears both the focused control and the note.
         let before = platform.reads();

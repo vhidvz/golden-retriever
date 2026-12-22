@@ -365,13 +365,13 @@ onUnmounted(() => {
       <h2>{{ t.senses.accessibilityContext.title }}</h2>
       <p class="muted small">{{ t.senses.accessibilityContext.note }}</p>
       <h3>{{ t.senses.accessibilityContext.focusedTitle }}</h3>
-      <p v-if="!view.senses.accessibility || view.privacy" class="muted">{{ t.senses.accessibilityContext.focusedOff }}</p>
+      <p v-if="!view.senses.accessibility || !view.senses.desktop || view.privacy" class="muted">{{ t.senses.accessibilityContext.focusedOff }}</p>
       <p v-else-if="view.focused_control" dir="auto">
         {{ view.focused_control.app }} · {{ view.focused_control.role }} · {{ view.focused_control.name }}
       </p>
       <p v-else class="muted">{{ t.senses.accessibilityContext.focusedNone }}</p>
       <h3>{{ t.senses.accessibilityContext.contextTitle }}</h3>
-      <p v-if="!view.senses.context || view.privacy" class="muted">{{ t.senses.accessibilityContext.contextOff }}</p>
+      <p v-if="!view.senses.context || !view.senses.desktop || view.privacy" class="muted">{{ t.senses.accessibilityContext.contextOff }}</p>
       <p v-else-if="view.context_note" dir="auto">{{ contextLine(view.context_note) }}</p>
       <p v-else class="muted">{{ t.senses.accessibilityContext.contextNone }}</p>
       <button :disabled="busy" @click="clearObservations">{{ t.senses.accessibilityContext.clear }}</button>

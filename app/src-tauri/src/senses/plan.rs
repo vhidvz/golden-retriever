@@ -396,7 +396,7 @@ pub enum Sensitivity {
 pub fn classify_target(app: &str, title: &str) -> Sensitivity {
     let text = format!("{} {}", app.to_lowercase(), title.to_lowercase());
     let any = |words: &[&str]| words.iter().any(|word| text.contains(word));
-    const BLOCKED: [&str; 38] = [
+    const BLOCKED: [&str; 62] = [
         "1password",
         "bitwarden",
         "keepass",
@@ -407,6 +407,16 @@ pub fn classify_target(app: &str, title: &str) -> Sensitivity {
         "keychain",
         "password manager",
         "credential manager",
+        "seahorse",
+        "passwords and keys",
+        "gnome-keyring",
+        "kwallet",
+        "keepassxc",
+        "keeper ",
+        "enpass",
+        "roboform",
+        "pinentry",
+        "gpg-agent",
         "cmd.exe",
         "powershell",
         "pwsh",
@@ -420,6 +430,16 @@ pub fn classify_target(app: &str, title: &str) -> Sensitivity {
         "alacritty",
         "iterm",
         "mintty",
+        "terminator",
+        "tilix",
+        "foot ",
+        "rxvt",
+        "urxvt",
+        "ghostty",
+        "termite",
+        "guake",
+        "yakuake",
+        "sakura",
         "terminal",
         "login",
         "sign in",
@@ -430,11 +450,15 @@ pub fn classify_target(app: &str, title: &str) -> Sensitivity {
         "uac",
         "consent",
         "credential",
+        "authentication",
+        "password prompt",
+        "ورود",
+        "ثبت‌نام",
+        "احراز هویت",
+        "رمز عبور",
         "golden retriever",
         "golden-retriever",
         "io.github.vhidvz.golden-retriever",
-        "password prompt",
-        "authentication",
     ];
     if any(&BLOCKED) {
         return Sensitivity::Blocked;
@@ -557,6 +581,9 @@ mod tests {
     fn sensitive_targets_are_blocked_and_risky_targets_are_flagged() {
         assert_eq!(classify_target("1Password.exe", "Vault"), Sensitivity::Blocked);
         assert_eq!(classify_target("WindowsTerminal", "PowerShell"), Sensitivity::Blocked);
+        assert_eq!(classify_target("terminator", "user@host: ~"), Sensitivity::Blocked);
+        assert_eq!(classify_target("seahorse", "Passwords and Keys"), Sensitivity::Blocked);
+        assert_eq!(classify_target("firefox", "ورود به حساب"), Sensitivity::Blocked);
         assert_eq!(classify_target("firefox", "Sign in - example"), Sensitivity::Blocked);
         assert_eq!(classify_target("golden-retriever", "Golden Retriever"), Sensitivity::Blocked);
         assert_eq!(classify_target("chrome", "Checkout - Shop"), Sensitivity::Risky);

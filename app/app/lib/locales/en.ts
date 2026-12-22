@@ -579,7 +579,7 @@ export const en = {
   workflows: {
     title: "Workflows",
     intro: "Record a routine across apps, or build one with steps you do yourself. Keys, clicks and clipboard text are never recorded.",
-    privacyNote: "Do not put passwords or secrets in a routine's name, app names or step notes. Routines are saved on this computer and included in your export.",
+    privacyNote: "Do not put passwords or secrets in a routine's name, app names, typed text or step notes. Routines are saved on this computer and included in your export.",
     loadFailed: "Your routines could not be read. Try again in a moment.",
     record: {
       title: "Record a routine",

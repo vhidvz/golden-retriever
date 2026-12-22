@@ -1398,9 +1398,12 @@ impl Sim {
         self.typing_look_pending = false;
     }
 
-    /// Forgets only the context note, when the context sense or the desktop sense turns off.
+    /// Forgets the context note and the typing signal, when the context sense or the desktop
+    /// sense turns off.
     pub fn clear_context_note(&mut self) {
         self.context_note = None;
+        self.typing = None;
+        self.typing_look_pending = false;
     }
 
     /// The screen glance summary while it is fresh: kept for 300 seconds at most (FR-SENSE-3).
@@ -2044,8 +2047,13 @@ mod tests {
         s.settings.senses.context = true;
         s.sense(typing(), 150.0);
         assert!(s.last_context(151.0).is_some());
-        s.apply(Command::Privacy(true), 152.0);
-        assert!(s.last_context(152.0).is_none(), "privacy clears the context note");
+        assert!(s.explain(151.0)["typing"].is_object());
+        s.clear_context_note();
+        assert!(s.last_context(151.0).is_none());
+        assert!(s.explain(151.0)["typing"].is_null(), "turning the sense off clears the typing signal too");
+        s.sense(typing(), 152.0);
+        s.apply(Command::Privacy(true), 153.0);
+        assert!(s.last_context(153.0).is_none(), "privacy clears the context note");
     }
 
     #[test]

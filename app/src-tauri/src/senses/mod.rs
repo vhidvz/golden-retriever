@@ -164,20 +164,35 @@ pub trait Platform: Send + Sync {
     fn accessibility_available(&self) -> bool {
         false
     }
-    /// The focused accessible control, read only while the caller has checked its senses.
-    fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+    /// The focused accessible control. `read_text` is true only when the context sense is
+    /// sampling, so the field's text is never read while that sense is off. `check` returns
+    /// the stable code to stop with when replay is stopped, timed out or a sense turns off.
+    fn focused_control(&self, _read_text: bool, _check: accessibility::Check<'_>) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
         Err("accessibility_unavailable")
     }
-    /// A control by its semantic locator (app, frame, role, name).
-    fn find_control(&self, _target: &accessibility::ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+    /// A control by its semantic locator (app, frame, role, name); metadata only.
+    fn find_control(
+        &self,
+        _target: &accessibility::ControlTarget,
+        _check: accessibility::Check<'_>,
+    ) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
         Err("accessibility_unavailable")
     }
     /// Performs the control's semantic activate/press/toggle/select action.
-    fn activate_control(&self, _target: &accessibility::ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
+    fn activate_control(
+        &self,
+        _target: &accessibility::ControlTarget,
+        _check: accessibility::Check<'_>,
+    ) -> Result<accessibility::ControlOutcome, &'static str> {
         Err("accessibility_unavailable")
     }
     /// Replaces an editable control's text and confirms insertion.
-    fn set_control_text(&self, _target: &accessibility::ControlTarget, _text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
+    fn set_control_text(
+        &self,
+        _target: &accessibility::ControlTarget,
+        _text: &str,
+        _check: accessibility::Check<'_>,
+    ) -> Result<accessibility::ControlOutcome, &'static str> {
         Err("accessibility_unavailable")
     }
 }
@@ -218,17 +233,30 @@ impl Platform for RealPlatform {
     fn accessibility_available(&self) -> bool {
         accessibility::available()
     }
-    fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
-        accessibility::focused_control()
+    fn focused_control(&self, read_text: bool, check: accessibility::Check<'_>) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        accessibility::focused_control(read_text, check)
     }
-    fn find_control(&self, target: &accessibility::ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
-        accessibility::find_control(target)
+    fn find_control(
+        &self,
+        target: &accessibility::ControlTarget,
+        check: accessibility::Check<'_>,
+    ) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        accessibility::find_control(target, check)
     }
-    fn activate_control(&self, target: &accessibility::ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
-        accessibility::activate(target)
+    fn activate_control(
+        &self,
+        target: &accessibility::ControlTarget,
+        check: accessibility::Check<'_>,
+    ) -> Result<accessibility::ControlOutcome, &'static str> {
+        accessibility::activate(target, check)
     }
-    fn set_control_text(&self, target: &accessibility::ControlTarget, text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
-        accessibility::set_text(target, text)
+    fn set_control_text(
+        &self,
+        target: &accessibility::ControlTarget,
+        text: &str,
+        check: accessibility::Check<'_>,
+    ) -> Result<accessibility::ControlOutcome, &'static str> {
+        accessibility::set_text(target, text, check)
     }
 }
 

@@ -78,18 +78,34 @@ pub fn role_matches(wanted: &str, control_role: &str) -> bool {
     wanted == control
 }
 
+/// Application names match as whole tokens ("editor" matches "gnome-text-editor", but "edit"
+/// does not match "gedit" and "code" does not match "vscode").
 pub fn app_matches(expected: &str, found: &str) -> bool {
     let expected = expected.trim().to_lowercase();
     let found = found.trim().to_lowercase();
-    !expected.is_empty() && !found.is_empty() && (expected == found || expected.contains(&found) || found.contains(&expected))
+    if expected.is_empty() || found.is_empty() {
+        return false;
+    }
+    if expected == found {
+        return true;
+    }
+    let tokens =
+        |text: &str| -> Vec<String> { text.split(|c: char| !c.is_alphanumeric()).filter(|token| !token.is_empty()).map(str::to_string).collect() };
+    tokens(&expected).contains(&found) || tokens(&found).contains(&expected)
 }
 
-/// The frame part of a locator is forgiving: a window title may carry a document name or a
-/// suffix ("Save As — editor") that the routine did not record.
+/// The frame part of a locator may carry a document name or a suffix ("Save As — editor") that
+/// the routine did not record, but a target frame must not match an unknown (empty) window.
 pub fn frame_matches(wanted: &str, found: &str) -> bool {
     let wanted = wanted.trim().to_lowercase();
     let found = found.trim().to_lowercase();
-    wanted.is_empty() || found.is_empty() || wanted == found || wanted.contains(&found) || found.contains(&wanted)
+    if wanted.is_empty() {
+        return true;
+    }
+    if found.is_empty() {
+        return false;
+    }
+    wanted == found || wanted.contains(&found) || found.contains(&wanted)
 }
 
 pub fn name_matches(wanted: &str, found: &str) -> bool {
@@ -131,11 +147,12 @@ pub fn validate_target(target: &ControlTarget, for_typing: bool) -> Result<(), &
 }
 
 /// Whether the foreground application is refused for accessibility and context: password
-/// managers, terminals/shells, login and consent screens and Golden Retriever's own windows.
+/// managers, terminals/shells, login and consent screens, Golden Retriever's own windows and
+/// the risky (money, account, credential) windows the desktop agent treats cautiously.
 pub fn guard_target(app: &str, title: &str) -> Result<(), &'static str> {
     let text = format!("{} {}", app.to_lowercase(), title.to_lowercase());
     let own = text.contains("golden retriever") || text.contains("golden-retriever") || text.contains("io.github.vhidvz.golden-retriever");
-    if own || plan::classify_target(app, title) == Sensitivity::Blocked {
+    if own || !matches!(plan::classify_target(app, title), Sensitivity::Normal) {
         return Err("blocked_target");
     }
     Ok(())
@@ -254,38 +271,52 @@ mod platform {
     pub fn available() -> bool {
         false
     }
-    pub fn focused_control() -> AccessResult<Option<AccessibleControl>> {
+    pub fn focused_control(
+        _read_text: bool,
+        _check: &(dyn Fn() -> Result<(), &'static str> + Send + Sync),
+    ) -> AccessResult<Option<AccessibleControl>> {
         Err("accessibility_unavailable")
     }
-    pub fn find_control(_target: &ControlTarget) -> AccessResult<Option<AccessibleControl>> {
+    pub fn find_control(
+        _target: &ControlTarget,
+        _check: &(dyn Fn() -> Result<(), &'static str> + Send + Sync),
+    ) -> AccessResult<Option<AccessibleControl>> {
         Err("accessibility_unavailable")
     }
-    pub fn activate(_target: &ControlTarget) -> AccessResult<ControlOutcome> {
+    pub fn activate(_target: &ControlTarget, _check: &(dyn Fn() -> Result<(), &'static str> + Send + Sync)) -> AccessResult<ControlOutcome> {
         Err("accessibility_unavailable")
     }
-    pub fn set_text(_target: &ControlTarget, _text: &str) -> AccessResult<ControlOutcome> {
+    pub fn set_text(
+        _target: &ControlTarget,
+        _text: &str,
+        _check: &(dyn Fn() -> Result<(), &'static str> + Send + Sync),
+    ) -> AccessResult<ControlOutcome> {
         Err("accessibility_unavailable")
     }
 }
+
+/// A check run by an adapter before reading or acting: it returns the stable code to stop with
+/// (`stopped`, `step_timeout`, `privacy_on`, `desktop_sense_off`, `accessibility_off`).
+pub type Check<'a> = &'a (dyn Fn() -> Result<(), &'static str> + Send + Sync);
 
 pub fn available() -> bool {
     platform::available()
 }
 
-pub fn focused_control() -> AccessResult<Option<AccessibleControl>> {
-    platform::focused_control()
+pub fn focused_control(read_text: bool, check: Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    platform::focused_control(read_text, check)
 }
 
-pub fn find_control(target: &ControlTarget) -> AccessResult<Option<AccessibleControl>> {
-    platform::find_control(target)
+pub fn find_control(target: &ControlTarget, check: Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    platform::find_control(target, check)
 }
 
-pub fn activate(target: &ControlTarget) -> AccessResult<ControlOutcome> {
-    platform::activate(target)
+pub fn activate(target: &ControlTarget, check: Check<'_>) -> AccessResult<ControlOutcome> {
+    platform::activate(target, check)
 }
 
-pub fn set_text(target: &ControlTarget, text: &str) -> AccessResult<ControlOutcome> {
-    platform::set_text(target, text)
+pub fn set_text(target: &ControlTarget, text: &str, check: Check<'_>) -> AccessResult<ControlOutcome> {
+    platform::set_text(target, text, check)
 }
 
 #[cfg(test)]
@@ -334,8 +365,13 @@ mod tests {
         assert!(!target_matches(&save, &other_name));
         let other_app = ControlTarget { app: "browser".into(), ..target.clone() };
         assert!(!target_matches(&save, &other_app));
+        let unknown_frame = AccessibleControl { frame: "".into(), ..save.clone() };
+        assert!(!target_matches(&unknown_frame, &target), "a set frame never matches an unknown window");
         let no_frame = ControlTarget { frame: "".into(), ..target };
         assert!(target_matches(&save, &no_frame), "an empty frame does not block");
+        assert!(app_matches("editor", "gnome-text-editor"));
+        assert!(!app_matches("edit", "gedit"));
+        assert!(!app_matches("code", "vscode"));
     }
 
     #[test]
@@ -363,8 +399,12 @@ mod tests {
         ] {
             assert_eq!(guard_target(app, title).unwrap_err(), "blocked_target", "{app}: {title}");
         }
+        for (app, title) in [("terminator", "user@host: ~"), ("Tilix", "bash"), ("seahorse", "Passwords and Keys")] {
+            assert_eq!(guard_target(app, title).unwrap_err(), "blocked_target", "{app}: {title}");
+        }
         assert!(guard_target("gnome-text-editor", "notes.txt").is_ok());
         assert!(guard_target("firefox", "Wikipedia — article").is_ok());
+        assert_eq!(guard_target("firefox", "Checkout — payment").unwrap_err(), "blocked_target", "a money/credential page is refused");
     }
 
     #[test]

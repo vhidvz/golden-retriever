@@ -14,10 +14,11 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, Co
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomation2, IUIAutomationElement, IUIAutomationInvokePattern, IUIAutomationSelectionItemPattern,
-    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants, UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId,
-    UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_HyperlinkControlTypeId,
-    UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_RadioButtonControlTypeId,
-    UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationTogglePattern, IUIAutomationValuePattern, TreeScope_Descendants, TreeScope_Subtree, UIA_ButtonControlTypeId,
+    UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId, UIA_ControlTypePropertyId, UIA_DocumentControlTypeId, UIA_EditControlTypeId,
+    UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId, UIA_InvokePatternId, UIA_ListItemControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_RadioButtonControlTypeId, UIA_SelectionItemPatternId, UIA_SliderControlTypeId, UIA_TabItemControlTypeId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows::core::{BSTR, Interface};
@@ -98,21 +99,32 @@ fn control_types_for_role(role: &str) -> Vec<i32> {
     }
 }
 
-fn read_value(element: &IUIAutomationElement) -> Option<(String, bool)> {
+/// Reads the value pattern's read-only state (fail closed) and, only when the context sense
+/// is sampling, the current value.
+fn read_value(element: &IUIAutomationElement, read_text_value: bool) -> Option<(Option<String>, bool)> {
     let pattern: IUIAutomationValuePattern = unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId).ok()? };
-    let read_only = unsafe { pattern.CurrentIsReadOnly().map(|value| value.as_bool()).unwrap_or(false) };
-    let value = unsafe { pattern.CurrentValue().ok()? };
-    Some((bounded_text(&value.to_string()), read_only))
+    let read_only = match unsafe { pattern.CurrentIsReadOnly() } {
+        Ok(value) => value.as_bool(),
+        Err(_) => true,
+    };
+    let text =
+        if read_text_value && !read_only { unsafe { pattern.CurrentValue().ok().map(|value| bounded_text(&value.to_string())) } } else { None };
+    Some((text, read_only))
 }
 
-fn control_from(element: &IUIAutomationElement, app: &str, frame: &str) -> AccessibleControl {
+fn control_from(element: &IUIAutomationElement, app: &str, frame: &str, read_text_value: bool) -> AccessibleControl {
     let control_type = unsafe { element.CurrentControlType().map(|id| id.0).unwrap_or(0) };
     let role = role_for_control_type(control_type).to_string();
     let name = unsafe { element.CurrentName().map(|value| value.to_string()).unwrap_or_default() };
-    let secure = unsafe { element.CurrentIsPassword().map(|value| value.as_bool()).unwrap_or(false) } || is_password_role(&role);
-    let value = if secure { None } else { read_value(element) };
+    // Fail closed: a password property that cannot be read is treated as a secure field.
+    let password = match unsafe { element.CurrentIsPassword() } {
+        Ok(value) => value.as_bool(),
+        Err(_) => true,
+    };
+    let secure = password || is_password_role(&role);
+    let value = if secure { None } else { read_value(element, read_text_value) };
     let editable = value.as_ref().is_some_and(|(_, read_only)| !read_only);
-    let text = value.and_then(|(text, _)| editable.then_some(text));
+    let text = value.and_then(|(text, _)| text);
     AccessibleControl { app: app.to_string(), frame: frame.to_string(), role, name, secure, editable, text }
 }
 
@@ -161,15 +173,25 @@ fn find_element(automation: &IUIAutomation, hwnd: HWND, target: &ControlTarget) 
     }
 }
 
-fn locate(automation: &IUIAutomation, target: &ControlTarget) -> AccessResult<(IUIAutomationElement, AccessibleControl)> {
+fn locate(
+    automation: &IUIAutomation,
+    target: &ControlTarget,
+    check: super::Check<'_>,
+) -> AccessResult<(IUIAutomationElement, AccessibleControl, HWND)> {
+    check()?;
     let hwnd = foreground_for(target)?;
     let Some(element) = find_element(automation, hwnd, target)? else { return Err("control_not_found") };
-    let foreground = capture::foreground().ok_or("unknown_target")?;
-    let control = control_from(&element, &foreground.app, &foreground.title);
+    let Some(foreground) = capture::foreground() else { return Err("unknown_target") };
+    guard_target(&foreground.app, &foreground.title)?;
+    let control = control_from(&element, &foreground.app, &foreground.title, false);
     if !role_matches(&target.role, &control.role) {
         return Err("control_not_found");
     }
-    Ok((element, control))
+    check()?;
+    if foreground_for(target)? != hwnd {
+        return Err("wrong_app");
+    }
+    Ok((element, control, hwnd))
 }
 
 pub fn available() -> bool {
@@ -177,39 +199,69 @@ pub fn available() -> bool {
     automation().is_ok()
 }
 
-pub fn focused_control() -> AccessResult<Option<AccessibleControl>> {
+pub fn focused_control(read_text_value: bool, check: super::Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    check()?;
     let Some(foreground) = capture::foreground() else { return Ok(None) };
     guard_target(&foreground.app, &foreground.title)?;
+    let hwnd = foreground_window()?;
     let _guard = ComGuard::new();
     let automation = automation()?;
     set_connection_timeout(&automation);
-    let element = match unsafe { automation.GetFocusedElement() } {
+    let root = match unsafe { automation.ElementFromHandle(hwnd) } {
+        Ok(root) => root,
+        Err(_) => return Ok(None),
+    };
+    // Scope the focus query to the allowed foreground window, so an element of another
+    // (possibly blocked) window can never be attributed to it.
+    let focused_condition = match unsafe { automation.CreatePropertyCondition(UIA_HasKeyboardFocusPropertyId, &VARIANT::from(true)) } {
+        Ok(condition) => condition,
+        Err(_) => return Ok(None),
+    };
+    let element = match unsafe { root.FindFirst(TreeScope_Subtree, &focused_condition) } {
         Ok(element) => element,
         Err(_) => return Ok(None),
     };
-    Ok(Some(control_from(&element, &foreground.app, &foreground.title)))
+    let control = control_from(&element, &foreground.app, &foreground.title, read_text_value);
+    check()?;
+    let Some(now) = capture::foreground() else { return Ok(None) };
+    guard_target(&now.app, &now.title)?;
+    if unsafe { GetForegroundWindow() } != hwnd {
+        return Ok(None);
+    }
+    Ok(Some(control).filter(|control| app_matches(&control.app, &now.app)))
 }
 
-pub fn find_control(target: &ControlTarget) -> AccessResult<Option<AccessibleControl>> {
+pub fn find_control(target: &ControlTarget, check: super::Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    check()?;
     let hwnd = foreground_for(target)?;
     let _guard = ComGuard::new();
     let automation = automation()?;
     set_connection_timeout(&automation);
     let Some(element) = find_element(&automation, hwnd, target)? else { return Ok(None) };
-    let foreground = capture::foreground().ok_or("unknown_target")?;
-    Ok(Some(control_from(&element, &foreground.app, &foreground.title)))
+    let Some(foreground) = capture::foreground() else { return Err("unknown_target") };
+    guard_target(&foreground.app, &foreground.title)?;
+    if foreground_window()? != hwnd {
+        return Ok(None);
+    }
+    let control = control_from(&element, &foreground.app, &foreground.title, false);
+    check()?;
+    Ok(Some(control))
 }
 
-pub fn activate(target: &ControlTarget) -> AccessResult<ControlOutcome> {
+pub fn activate(target: &ControlTarget, check: super::Check<'_>) -> AccessResult<ControlOutcome> {
     let _guard = ComGuard::new();
     let automation = automation()?;
     set_connection_timeout(&automation);
-    let (element, control) = locate(&automation, target)?;
+    let (element, control, hwnd) = locate(&automation, target, check)?;
     if control.secure || is_password_role(&control.role) {
         return Err("secure_field");
     }
-    if unsafe { element.CurrentIsEnabled().map(|value| !value.as_bool()).unwrap_or(false) } {
+    if unsafe { element.CurrentIsEnabled().map(|value| !value.as_bool()).unwrap_or(true) } {
         return Err("action_failed");
+    }
+    check()?;
+    if foreground_for(target)? != hwnd {
+        return Err("wrong_app");
     }
     if let Ok(pattern) = unsafe { element.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId) }
         && unsafe { pattern.Invoke() }.is_ok()
@@ -229,21 +281,26 @@ pub fn activate(target: &ControlTarget) -> AccessResult<ControlOutcome> {
     Err("action_failed")
 }
 
-pub fn set_text(target: &ControlTarget, text: &str) -> AccessResult<ControlOutcome> {
+pub fn set_text(target: &ControlTarget, text: &str, check: super::Check<'_>) -> AccessResult<ControlOutcome> {
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err("invalid_request");
     }
     let _guard = ComGuard::new();
     let automation = automation()?;
     set_connection_timeout(&automation);
-    let (element, control) = locate(&automation, target)?;
+    let (element, control, hwnd) = locate(&automation, target, check)?;
     if control.secure || is_password_role(&control.role) {
         return Err("secure_field");
     }
     let pattern: IUIAutomationValuePattern = unsafe { element.GetCurrentPatternAs(UIA_ValuePatternId) }.map_err(|_| "not_editable")?;
-    if unsafe { pattern.CurrentIsReadOnly().map(|value| value.as_bool()).unwrap_or(false) } {
+    if unsafe { pattern.CurrentIsReadOnly().map(|value| value.as_bool()).unwrap_or(true) } {
         return Err("not_editable");
     }
+    check()?;
+    if foreground_for(target)? != hwnd {
+        return Err("wrong_app");
+    }
+    check()?;
     unsafe { pattern.SetValue(&BSTR::from(text)) }.map_err(|_| "action_failed")?;
     let stored = unsafe { pattern.CurrentValue() }.map_err(|_| "action_failed")?;
     if stored.to_string() != text {

@@ -3,18 +3,19 @@
 //! The session bus names the accessibility bus (`org.a11y.Bus.GetAddress`); applications
 //! register their roots under `org.a11y.atspi.Registry`. Controls are read and operated
 //! through the standard `org.a11y.atspi.Accessible`, `Text`, `EditableText` and `Action`
-//! interfaces. The connection is cached and dropped on a transport failure, so a restarted
-//! accessibility bus is picked up on the next call.
+//! interfaces. Each operation opens its own accessibility-bus connection from the cached
+//! address, so a slow provider never blocks another command and a restarted bus is picked up
+//! on the next call.
 
 use super::{
     AccessResult, AccessibleControl, ControlOutcome, ControlTarget, MAX_TEXT_CHARS, app_matches, bounded_text, frame_matches, guard_target,
     is_password_role, name_matches, normalise_role, role_matches,
 };
 use crate::senses::capture;
-use dbus::Message;
 use dbus::Path;
 use dbus::arg::messageitem::MessageItem;
 use dbus::blocking::{BlockingSender, Connection};
+use dbus::message::Message;
 use dbus::strings::{BusName, Interface, Member};
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -24,6 +25,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(700);
 const CALL_TIMEOUT: Duration = Duration::from_millis(400);
 const MAX_NODES: usize = 600;
 const MAX_DEPTH: usize = 16;
+/// A context poll walks for at most this long; the check closure may stop it earlier.
+const FOCUS_WALK_BUDGET: Duration = Duration::from_millis(1500);
 /// AT-SPI StateType bits (confirmed against AT-SPI2 2.52 on this platform: a focused entry
 /// reports EDITABLE and FOCUSED).
 const STATE_EDITABLE: u32 = 1 << 7;
@@ -42,43 +45,72 @@ struct Node {
     path: String,
 }
 
-static BUS: OnceLock<Mutex<Option<Bus>>> = OnceLock::new();
+static ADDRESS: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAST_FOCUSED: OnceLock<Mutex<Option<(Instant, Node, String)>>> = OnceLock::new();
 
-fn connect() -> AccessResult<Bus> {
+/// A stable code for a failed D-Bus call: a dead bus is `accessibility_unavailable`, a
+/// per-node error (the window or control disappeared) is `fallback`.
+fn call_code(error: &dbus::Error, fallback: &'static str) -> &'static str {
+    let name = error.name().unwrap_or("");
+    if name.is_empty() || name.contains("Disconnected") || name.contains("NoReply") || name.contains("Connection") || name.contains("Timeout") {
+        "accessibility_unavailable"
+    } else {
+        fallback
+    }
+}
+
+fn address() -> AccessResult<String> {
+    let cell = ADDRESS.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(address) = guard.as_ref() {
+        return Ok(address.clone());
+    }
     let session = Connection::new_session().map_err(|_| "accessibility_unavailable")?;
     let proxy = session.with_proxy("org.a11y.Bus", "/org/a11y/bus", CONNECT_TIMEOUT);
     let (address,): (String,) = proxy.method_call("org.a11y.Bus", "GetAddress", ()).map_err(|_| "accessibility_unavailable")?;
-    let a11y = Connection::new_address(address.trim_end_matches('\0')).map_err(|_| "accessibility_unavailable")?;
-    Ok(Bus { a11y })
+    let address = address.trim_end_matches('\0').to_string();
+    *guard = Some(address.clone());
+    Ok(address)
 }
 
-/// Runs a call against the cached accessibility bus. A transport/bus failure drops the cached
-/// connection so the next call reconnects after an accessibility-bus restart.
-fn with_bus<T>(work: impl FnOnce(&Bus) -> AccessResult<T>) -> AccessResult<T> {
-    let cell = BUS.get_or_init(|| Mutex::new(None));
-    let mut guard = cell.lock().unwrap_or_else(|p| p.into_inner());
-    if guard.is_none() {
-        *guard = Some(connect()?);
+fn clear_address() {
+    if let Some(cell) = ADDRESS.get() {
+        *cell.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
-    let result = work(guard.as_ref().expect("connected above"));
+}
+
+fn open_bus() -> AccessResult<Bus> {
+    let address = address()?;
+    match Connection::new_address(&address) {
+        Ok(a11y) => Ok(Bus { a11y }),
+        Err(_) => {
+            clear_address();
+            Err("accessibility_unavailable")
+        }
+    }
+}
+
+fn with_bus<T>(work: impl FnOnce(&Bus) -> AccessResult<T>) -> AccessResult<T> {
+    let bus = open_bus()?;
+    let result = work(&bus);
     if matches!(result, Err("accessibility_unavailable")) {
-        *guard = None;
+        clear_address();
     }
     result
 }
 
-fn call(bus: &Bus, dest: &str, path: &str, iface: &str, method: &str, args: &[MessageItem]) -> Result<Vec<MessageItem>, ()> {
-    let dest = BusName::new(dest).map_err(|_| ())?;
-    let path = Path::new(path).map_err(|_| ())?;
-    let iface = Interface::new(iface).map_err(|_| ())?;
-    let member = Member::new(method).map_err(|_| ())?;
+fn call(bus: &Bus, dest: &str, path: &str, iface: &str, method: &str, args: &[MessageItem]) -> Result<Vec<MessageItem>, dbus::Error> {
+    let dest = BusName::new(dest).map_err(|_| dbus::Error::new_failed("invalid destination"))?;
+    let path = Path::new(path).map_err(|_| dbus::Error::new_failed("invalid path"))?;
+    let iface = Interface::new(iface).map_err(|_| dbus::Error::new_failed("invalid interface"))?;
+    let member = Member::new(method).map_err(|_| dbus::Error::new_failed("invalid method"))?;
     let mut msg = Message::method_call(&dest, &path, &iface, &member);
     if !args.is_empty() {
         msg.append_items(args);
     }
-    let mut reply = bus.a11y.send_with_reply_and_block(msg, CALL_TIMEOUT).map_err(|_| ())?;
-    Ok(reply.as_result().map_err(|_| ())?.get_items())
+    let mut reply = bus.a11y.send_with_reply_and_block(msg, CALL_TIMEOUT)?;
+    let reply = reply.as_result()?;
+    Ok(reply.get_items())
 }
 
 fn clean(text: &str) -> String {
@@ -137,9 +169,17 @@ fn node_from_item(item: &MessageItem) -> Option<Node> {
 }
 
 fn children(bus: &Bus, node: &Node) -> AccessResult<Vec<Node>> {
-    let items = call(bus, &node.dest, &node.path, "org.a11y.atspi.Accessible", "GetChildren", &[]).map_err(|_| "accessibility_unavailable")?;
-    let Some(MessageItem::Array(items)) = items.first() else { return Ok(Vec::new()) };
-    Ok(items.iter().filter_map(node_from_item).collect())
+    match call(bus, &node.dest, &node.path, "org.a11y.atspi.Accessible", "GetChildren", &[]) {
+        Ok(items) => {
+            let Some(MessageItem::Array(items)) = items.first() else { return Ok(Vec::new()) };
+            Ok(items.iter().filter_map(node_from_item).collect())
+        }
+        // A node that vanished or refused its children is skipped; a dead bus is reported.
+        Err(error) => match call_code(&error, "") {
+            "accessibility_unavailable" => Err("accessibility_unavailable"),
+            _ => Ok(Vec::new()),
+        },
+    }
 }
 
 fn app_roots(bus: &Bus) -> AccessResult<Vec<(Node, String)>> {
@@ -173,24 +213,32 @@ fn read_text(bus: &Bus, node: &Node) -> Option<String> {
     }
 }
 
-fn control_from(bus: &Bus, node: &Node, app: &str, frame: &str) -> AccessibleControl {
+fn control_from(bus: &Bus, node: &Node, app: &str, frame: &str, read_text_value: bool) -> AccessibleControl {
     let raw_role = role_raw(bus, node).unwrap_or_default();
     let role = normalise_role(&raw_role);
     let name = property_string(bus, node, "Name").unwrap_or_default();
     let state = state_word(bus, node);
     let secure = role == "password" || is_password_role(&raw_role);
     let editable = !secure && (role == "text" || state & STATE_EDITABLE != 0);
-    let text = if editable { read_text(bus, node) } else { None };
+    // The field's text is read only when the caller is sampling the context sense.
+    let text = if read_text_value && editable { read_text(bus, node) } else { None };
     AccessibleControl { app: app.to_string(), frame: frame.to_string(), role, name, editable, secure, text }
 }
 
 /// Finds one control in an application's tree by its semantic locator. BFS order keeps
 /// shallow controls (a window's toolbar) ahead of deep document nodes.
-fn find_in_app(bus: &Bus, app_node: &Node, app: &str, target: &ControlTarget) -> AccessResult<Option<(Node, AccessibleControl)>> {
+fn find_in_app(
+    bus: &Bus,
+    app_node: &Node,
+    app: &str,
+    target: &ControlTarget,
+    check: super::Check<'_>,
+) -> AccessResult<Option<(Node, AccessibleControl)>> {
     let mut queue: VecDeque<(Node, String, usize)> = VecDeque::new();
     queue.push_back((app_node.clone(), String::new(), 0));
     let mut seen = 0usize;
     while let Some((node, frame, depth)) = queue.pop_front() {
+        check()?;
         if seen >= MAX_NODES {
             break;
         }
@@ -200,7 +248,7 @@ fn find_in_app(bus: &Bus, app_node: &Node, app: &str, target: &ControlTarget) ->
         let name = property_string(bus, &node, "Name").unwrap_or_default();
         let here_frame = if depth == 1 || (depth > 1 && role == "window" && !name.is_empty()) { name.clone() } else { frame.clone() };
         if depth > 0 && role_matches(&target.role, &role) && name_matches(&target.name, &name) && frame_matches(&target.frame, &here_frame) {
-            let control = control_from(bus, &node, app, &here_frame);
+            let control = control_from(bus, &node, app, &here_frame, false);
             return Ok(Some((node, control)));
         }
         if depth < MAX_DEPTH {
@@ -212,7 +260,8 @@ fn find_in_app(bus: &Bus, app_node: &Node, app: &str, target: &ControlTarget) ->
     Ok(None)
 }
 
-fn focused_node(bus: &Bus, root: &Node) -> AccessResult<Option<(Node, String)>> {
+fn focused_node(bus: &Bus, root: &Node, check: super::Check<'_>) -> AccessResult<Option<(Node, String)>> {
+    check()?;
     let cache = LAST_FOCUSED.get_or_init(|| Mutex::new(None));
     if let Some((at, node, frame)) = cache.lock().unwrap_or_else(|p| p.into_inner()).clone()
         && at.elapsed() < Duration::from_secs(5)
@@ -220,6 +269,7 @@ fn focused_node(bus: &Bus, root: &Node) -> AccessResult<Option<(Node, String)>> 
     {
         return Ok(Some((node, frame)));
     }
+    let started = Instant::now();
     let mut queue: VecDeque<(Node, String, usize)> = VecDeque::new();
     for child in children(bus, root)? {
         let frame = property_string(bus, &child, "Name").unwrap_or_default();
@@ -227,7 +277,8 @@ fn focused_node(bus: &Bus, root: &Node) -> AccessResult<Option<(Node, String)>> 
     }
     let mut seen = 0usize;
     while let Some((node, frame, depth)) = queue.pop_front() {
-        if seen >= MAX_NODES {
+        check()?;
+        if started.elapsed() >= FOCUS_WALK_BUDGET || seen >= MAX_NODES {
             break;
         }
         seen += 1;
@@ -253,15 +304,22 @@ pub fn available() -> bool {
     with_bus(|bus| children(bus, &registry).map(|_| ())).is_ok()
 }
 
-pub fn focused_control() -> AccessResult<Option<AccessibleControl>> {
+pub fn focused_control(read_text_value: bool, check: super::Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    check()?;
     let Some(foreground) = capture::foreground() else { return Ok(None) };
     guard_target(&foreground.app, &foreground.title)?;
-    with_bus(|bus| {
+    let control = with_bus(|bus| {
         let Some(root) = find_app(bus, &foreground.app)? else { return Ok(None) };
-        let Some((node, frame)) = focused_node(bus, &root)? else { return Ok(None) };
+        let Some((node, frame)) = focused_node(bus, &root, check)? else { return Ok(None) };
         let frame = if frame.is_empty() { foreground.title.clone() } else { frame };
-        Ok(Some(control_from(bus, &node, &foreground.app, &frame)))
-    })
+        Ok(Some(control_from(bus, &node, &foreground.app, &frame, read_text_value)))
+    })?;
+    check()?;
+    // Focus may have moved while the tree was read; attribute it only while the same allowed
+    // application is still in front.
+    let Some(now) = capture::foreground() else { return Ok(None) };
+    guard_target(&now.app, &now.title)?;
+    Ok(control.filter(|control| app_matches(&control.app, &now.app)))
 }
 
 fn foreground_check(target: &ControlTarget) -> AccessResult<()> {
@@ -274,32 +332,40 @@ fn foreground_check(target: &ControlTarget) -> AccessResult<()> {
     }
 }
 
-pub fn find_control(target: &ControlTarget) -> AccessResult<Option<AccessibleControl>> {
+pub fn find_control(target: &ControlTarget, check: super::Check<'_>) -> AccessResult<Option<AccessibleControl>> {
+    check()?;
     foreground_check(target)?;
-    with_bus(|bus| {
+    let found = with_bus(|bus| {
         let Some(root) = find_app(bus, &target.app)? else { return Ok(None) };
-        let found = find_in_app(bus, &root, &target.app, target)?.map(|(_, control)| control);
-        Ok(found.filter(|control| super::target_matches(control, target)))
-    })
+        Ok(find_in_app(bus, &root, &target.app, target, check)?.map(|(_, control)| control))
+    })?;
+    check()?;
+    Ok(found.filter(|control| super::target_matches(control, target)))
 }
 
-fn locate(target: &ControlTarget) -> AccessResult<(Node, AccessibleControl)> {
+fn locate(target: &ControlTarget, check: super::Check<'_>) -> AccessResult<(Node, AccessibleControl)> {
+    check()?;
     foreground_check(target)?;
-    with_bus(|bus| {
+    let found = with_bus(|bus| {
         let Some(root) = find_app(bus, &target.app)? else { return Err("control_not_found") };
-        match find_in_app(bus, &root, &target.app, target)? {
+        match find_in_app(bus, &root, &target.app, target, check)? {
             Some((node, control)) if super::target_matches(&control, target) => Ok((node, control)),
             _ => Err("control_not_found"),
         }
-    })
+    })?;
+    check()?;
+    foreground_check(target)?;
+    Ok(found)
 }
 
-pub fn activate(target: &ControlTarget) -> AccessResult<ControlOutcome> {
-    let (node, control) = locate(target)?;
+pub fn activate(target: &ControlTarget, check: super::Check<'_>) -> AccessResult<ControlOutcome> {
+    let (node, control) = locate(target, check)?;
     if control.secure || is_password_role(&control.role) {
         return Err("secure_field");
     }
-    let actions = with_bus(|bus| call(bus, &node.dest, &node.path, "org.a11y.atspi.Action", "GetActions", &[]).map_err(|_| "action_failed"))?;
+    let actions = with_bus(|bus| {
+        call(bus, &node.dest, &node.path, "org.a11y.atspi.Action", "GetActions", &[]).map_err(|error| call_code(&error, "action_failed"))
+    })?;
     let Some(MessageItem::Array(actions)) = actions.first() else { return Err("action_failed") };
     let mut chosen: Option<i32> = None;
     for (index, action) in actions.iter().enumerate() {
@@ -314,28 +380,38 @@ pub fn activate(target: &ControlTarget) -> AccessResult<ControlOutcome> {
         }
     }
     let Some(index) = chosen else { return Err("action_failed") };
+    // Recheck the allowed foreground window and cancellation immediately before acting.
+    check()?;
+    foreground_check(target)?;
+    check()?;
     let args = [MessageItem::Int32(index)];
-    let reply = with_bus(|bus| call(bus, &node.dest, &node.path, "org.a11y.atspi.Action", "DoAction", &args).map_err(|_| "action_failed"))?;
+    let reply = with_bus(|bus| {
+        call(bus, &node.dest, &node.path, "org.a11y.atspi.Action", "DoAction", &args).map_err(|error| call_code(&error, "action_failed"))
+    })?;
     match reply.first() {
         Some(MessageItem::Bool(true)) => Ok(ControlOutcome { event: "activated" }),
         _ => Err("action_failed"),
     }
 }
 
-pub fn set_text(target: &ControlTarget, text: &str) -> AccessResult<ControlOutcome> {
+pub fn set_text(target: &ControlTarget, text: &str, check: super::Check<'_>) -> AccessResult<ControlOutcome> {
     if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
         return Err("invalid_request");
     }
-    let (node, control) = locate(target)?;
+    let (node, control) = locate(target, check)?;
     if control.secure || is_password_role(&control.role) {
         return Err("secure_field");
     }
     if !control.editable && control.role != "text" {
         return Err("not_editable");
     }
+    check()?;
+    foreground_check(target)?;
+    check()?;
     let args = [MessageItem::Str(text.to_string())];
-    let reply =
-        with_bus(|bus| call(bus, &node.dest, &node.path, "org.a11y.atspi.EditableText", "SetTextContents", &args).map_err(|_| "action_failed"))?;
+    let reply = with_bus(|bus| {
+        call(bus, &node.dest, &node.path, "org.a11y.atspi.EditableText", "SetTextContents", &args).map_err(|error| call_code(&error, "action_failed"))
+    })?;
     if !matches!(reply.first(), Some(MessageItem::Bool(true))) {
         return Err("action_failed");
     }
