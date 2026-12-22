@@ -222,6 +222,11 @@ pub async fn run_task(state: Arc<AppState>, request: String, task_id: u64, cance
     host.finish_task_with_rewind(task_id, outcome, error.clone(), plan);
     let code = outcome_code(outcome, &error);
     state.life.journal("desktop_task", &json!({ "outcome": code, "rounds": rounds, "actions": actions }));
+    match outcome {
+        AgentState::Done if error.is_none() => state.life.task_done(true),
+        AgentState::Error => state.life.task_done(false),
+        _ => {}
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

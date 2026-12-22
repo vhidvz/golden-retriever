@@ -341,6 +341,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     // A previous run may have left usage records open (D-017); close them, then forget the
     // settled ones past their keep.
     state.startup_maintenance(state.now_unix());
+    state.life.attach_app(handle.clone());
     state.life.spawn(handle.clone());
     tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state), handle.clone()));

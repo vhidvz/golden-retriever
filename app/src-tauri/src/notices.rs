@@ -45,6 +45,7 @@ pub(crate) fn open_offered_app(state: &AppState, app: &str, opener: &dyn crate::
             warning!("offer open_app {app}: {}", failure.code);
             state.life.journal_skill("open_app", false);
             state.life.notice_record_result("open_app", &arguments, false, failure.code);
+            state.life.task_done(false);
             return false;
         }
     };
@@ -52,6 +53,7 @@ pub(crate) fn open_offered_app(state: &AppState, app: &str, opener: &dyn crate::
     if !result.ok {
         state.life.notice_record_result("open_app", &arguments, false, &result.code);
     }
+    state.life.task_done(result.ok);
     result.ok
 }
 
@@ -102,6 +104,7 @@ fn notices_action_with(
             match result {
                 Ok(result) => {
                     state.life.journal_skill(&result.skill, result.ok);
+                    state.life.task_done(result.ok);
                     state.life.notice_record_result(&proposal.skill, &proposal.arguments, result.ok, &result.code);
                 }
                 Err(failure) if failure.code == "busy" => {
@@ -111,6 +114,7 @@ fn notices_action_with(
                 Err(failure) => {
                     // The code only: a command's own output never reaches the log through here.
                     warning!("proposal {}: {}", proposal.skill, failure.code);
+                    state.life.task_done(false);
                     state.life.notice_record_result(&proposal.skill, &proposal.arguments, false, failure.code);
                 }
             }

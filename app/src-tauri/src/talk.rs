@@ -74,18 +74,22 @@ pub(crate) fn run_skill_task(state: &AppState, skill: &str, arguments: &Value, o
         Policy::Allow => match state.skills.run_approved(skill, arguments, &permissions, opener) {
             Ok(result) => {
                 state.life.journal_skill(skill, result.ok);
+                state.life.task_done(result.ok);
                 TaskOutcome::Ran { result }
             }
-            Err(failure) => TaskOutcome::Ran {
-                result: SkillResult {
-                    skill: skill.to_string(),
-                    ok: false,
-                    code: failure.code.to_string(),
-                    data: Value::Null,
-                    detail: failure.detail,
-                    can_undo: false,
-                },
-            },
+            Err(failure) => {
+                state.life.task_done(false);
+                TaskOutcome::Ran {
+                    result: SkillResult {
+                        skill: skill.to_string(),
+                        ok: false,
+                        code: failure.code.to_string(),
+                        data: Value::Null,
+                        detail: failure.detail,
+                        can_undo: false,
+                    },
+                }
+            }
         },
         Policy::Ask => {
             let proposal = state.life.notice_propose(skill, arguments);
@@ -120,17 +124,23 @@ fn run_helper_task(state: &AppState, helper: &str, values: &BTreeMap<String, Str
             });
             TaskOutcome::HelperWaiting { helper: helper.to_string(), arguments: values.clone(), preview }
         }
-        Ok(SkillOutcome::Done { result }) => TaskOutcome::Ran { result },
-        Err(failure) => TaskOutcome::Ran {
-            result: SkillResult {
-                skill: "run_helper".to_string(),
-                ok: false,
-                code: failure.code.to_string(),
-                data: Value::Null,
-                detail: failure.detail,
-                can_undo: false,
-            },
-        },
+        Ok(SkillOutcome::Done { result }) => {
+            state.life.task_done(result.ok);
+            TaskOutcome::Ran { result }
+        }
+        Err(failure) => {
+            state.life.task_done(false);
+            TaskOutcome::Ran {
+                result: SkillResult {
+                    skill: "run_helper".to_string(),
+                    ok: false,
+                    code: failure.code.to_string(),
+                    data: Value::Null,
+                    detail: failure.detail,
+                    can_undo: false,
+                },
+            }
+        }
     }
 }
 

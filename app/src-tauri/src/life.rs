@@ -93,6 +93,9 @@ struct PendingWorkflowOffer {
 pub struct Life {
     inner: Mutex<Inner>,
     stop: AtomicBool,
+    /// The window handle the one-off renderer events go to, attached in `setup`; tests run
+    /// without one and simply drop the events (D-070).
+    app: Mutex<Option<AppHandle>>,
     pub data_dir: String,
 }
 
@@ -181,7 +184,7 @@ impl Life {
             pending_offer: None,
             pending_workflow_offer: None,
         };
-        let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), data_dir };
+        let life = Life { inner: Mutex::new(inner), stop: AtomicBool::new(false), app: Mutex::new(None), data_dir };
         life.persist()?;
         if notices_broken {
             // The design's promise: an empty board and one plain error card, never a silent loss.
@@ -200,6 +203,22 @@ impl Life {
     pub fn persist(&self) -> Result<()> {
         let inner = self.lock();
         persist(&inner, now())
+    }
+
+    /// Gives the life host the app handle for one-off renderer events from paths that have no
+    /// handle of their own (hearing a cue, finishing a task). Called once in setup.
+    pub fn attach_app(&self, app: AppHandle) {
+        *self.app.lock().unwrap_or_else(|p| p.into_inner()) = Some(app);
+    }
+
+    fn emit_events(&self, events: Vec<RendererEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let handle = self.app.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        if let Some(app) = handle {
+            emit_all(&app, events);
+        }
     }
 
     pub fn status(&self) -> LifeStatus {
@@ -752,17 +771,34 @@ impl Life {
 
     /// Something was said to him: the simulation acts, every output is recorded (the
     /// journal, the memory) and the mind is saved. The outputs are returned so a command can
-    /// report what changed; the renderer-only ones are dropped by the caller as usual.
+    /// report what changed; the renderer-only ones (a look, a sound) reach the overlay through
+    /// the attached app handle (D-070).
     pub fn hear(&self, heard: Heard) -> Vec<Output> {
-        let mut inner = self.lock();
-        let at = now();
-        let outputs = inner.sim.hear(heard, at);
-        let seen = outputs.clone();
-        absorb(&mut inner, outputs, at);
-        if let Err(e) = persist(&inner, at) {
-            warning!("could not save what he understood: {e:#}");
-        }
+        let (seen, events) = {
+            let mut inner = self.lock();
+            let at = now();
+            let outputs = inner.sim.hear(heard, at);
+            let seen = outputs.clone();
+            let events = absorb(&mut inner, outputs, at);
+            if let Err(e) = persist(&inner, at) {
+                warning!("could not save what he understood: {e:#}");
+            }
+            (seen, events)
+        };
+        self.emit_events(events);
         seen
+    }
+
+    /// A task he did for the person on the computer finished (D-070): success looks at them,
+    /// a failed action gets a small ear-drop look. The renderer events go to the overlay.
+    pub fn task_done(&self, worked: bool) {
+        let events = {
+            let mut inner = self.lock();
+            let at = now();
+            let outputs = inner.sim.task_done(worked, at);
+            absorb(&mut inner, outputs, at)
+        };
+        self.emit_events(events);
     }
 
     /// Keeps something the person asked him to remember. The simulation takes it to heart and

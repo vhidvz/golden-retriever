@@ -49,6 +49,13 @@ describe("DogEngine", () => {
     expect(later.clip).toBe("stand_idle");
   });
 
+  it("plays the small ear-drop look for a down event", () => {
+    const engine = new DogEngine({ seed: 1 });
+    engine.advance(1 / 30, state({ activity: "stand" }), []);
+    const shot = engine.advance(1 / 30, state({ activity: "stand" }), [{ name: "look", args: { at: "down", secs: 1.5 } }]);
+    expect(shot.clip).toBe("look_down_stand");
+  });
+
   it("picks a sound look's side from the core's per-instance seed", () => {
     const left = new DogEngine({ seed: 1, clock: () => 1_000 });
     left.advance(1 / 30, state({ activity: "stand", seed: 1 }), []);

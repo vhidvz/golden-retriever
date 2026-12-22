@@ -478,6 +478,7 @@ fn save(state: &AppState, permissions: &Permissions) -> Result<(), CmdError> {
 fn journal(state: &AppState, outcome: &SkillOutcome) {
     if let SkillOutcome::Done { result } = outcome {
         state.life.journal_skill(&result.skill, result.ok);
+        state.life.task_done(result.ok);
     }
 }
 
@@ -621,6 +622,7 @@ fn confirm_in(state: &AppState, name: &str, arguments: &Value, remember: bool, o
 fn undo_in(state: &AppState) -> Result<SkillResult, CmdError> {
     let result = state.skills.undo_last().map_err(cmd)?;
     state.life.journal_skill(&result.skill, result.ok);
+    state.life.task_done(result.ok);
     Ok(result)
 }
 

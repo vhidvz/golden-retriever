@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- His body now answers the same events as the panel: cue looks, task looks and a small ear-drop after a failure. @vhidvz
 - Every card says why in one tap with Don't offer this here; a desktop task can be rewound where possible. @vhidvz
 - Set a weekly or monthly pocket-money ceiling for paid models; he warns with the cost and offers the free local model. @vhidvz
 - He feeds and waters himself, visits the park, and writes a daily line in his own words. @vhidvz

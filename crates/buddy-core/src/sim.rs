@@ -98,9 +98,9 @@ pub enum Output {
         app: String,
         standing: bool,
     },
-    /// He looks at the person in front of the screen for about this long.
+    /// He looks toward a target for about this long.
     Look {
-        /// "you", "screen", "notification" or "sound".
+        /// "you", "screen", "notification", "sound" or "down" (the small ear-drop look).
         at: &'static str,
         secs: f64,
     },
@@ -1254,7 +1254,14 @@ impl Sim {
                 // A tired or over-excited dog has less attention to give.
                 let focus = (1.0 - 0.5 * self.needs.fatigue - 1.6 * (self.mood.arousal - 0.75).max(0.0)).clamp(0.2, 1.0);
                 match self.training.hear(&cue, &TRICKS, focus, now, &mut self.rng) {
-                    Response::Does(trick) => self.perform(&trick, &cue, now),
+                    Response::Does(trick) => {
+                        self.perform(&trick, &cue, now);
+                        // D-070: he turns toward where the cue came from (the person in front)
+                        // when he understands it; the "look" trick already set its own gaze.
+                        if trick != "look" {
+                            self.look("screen", 2.0, now);
+                        }
+                    }
                     Response::Puzzled => self.puzzle(now),
                 }
             }
@@ -1565,13 +1572,15 @@ impl Sim {
         std::mem::take(&mut self.out)
     }
 
-    /// Something he did for you on the computer finished.
+    /// Something he did for you on the computer finished (D-070): he looks at the person on
+    /// success; a failed action gets a small ear-drop look, not the puzzled head tilt.
     pub fn task_done(&mut self, worked: bool, now: f64) -> Vec<Output> {
         if worked {
             self.mood.lift(0.12, 0.2);
             self.look("you", 3.0, now);
         } else if self.activity != Activity::Sleep {
-            self.puzzle(now);
+            self.mood.valence = (self.mood.valence - 0.03).max(-0.2);
+            self.look("down", 1.5, now);
         }
         std::mem::take(&mut self.out)
     }
@@ -2757,5 +2766,36 @@ mod tests {
         s.finish(60.0);
         let out = std::mem::take(&mut s.out);
         assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "napped")));
+    }
+    #[test]
+    fn he_looks_toward_the_source_when_he_understands_a_cue() {
+        let mut s = sim(0);
+        s.training.teach("mycue", "sit");
+        let mut now = 1.0;
+        let mut looked = false;
+        for _ in 0..40 {
+            now += 40.0;
+            s.needs.fatigue = 0.0;
+            s.mood.arousal = 0.3;
+            let out = s.hear(Heard::Cue("mycue".into()), now);
+            if out.iter().any(|output| matches!(output, Output::Look { at: "screen", .. })) {
+                looked = true;
+                break;
+            }
+        }
+        assert!(looked, "an understood cue turns him toward the source");
+    }
+
+    #[test]
+    fn a_finished_task_looks_at_you_and_a_failed_one_gets_an_ear_drop_look() {
+        let mut s = sim(0);
+        s.tick(1.0, 12.0);
+        let done = s.task_done(true, 1.1);
+        assert!(done.iter().any(|output| matches!(output, Output::Look { at: "you", .. })), "{done:?}");
+        let before = s.mood.valence;
+        let failed = s.task_done(false, 1.2);
+        assert!(failed.iter().any(|output| matches!(output, Output::Look { at: "down", secs } if *secs > 0.0)), "{failed:?}");
+        assert!(s.mood.valence <= before, "a failure is felt slightly, never pressed");
+        assert!(s.snapshot(1.2).confusion < 0.1, "a failed action is not the puzzled head tilt");
     }
 }

@@ -18,6 +18,7 @@ describe("lookForEvent", () => {
     expect(lookForEvent("notification", 0)).toBe("up");
     expect(lookForEvent("sound", 1)).toBe("left");
     expect(lookForEvent("sound", 2)).toBe("right");
+    expect(lookForEvent("down", 0)).toBe("down");
   });
 });
 

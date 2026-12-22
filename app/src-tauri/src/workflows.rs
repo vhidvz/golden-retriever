@@ -439,7 +439,11 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow, dry_run
     let ok = error.is_none();
     if dry_run {
         info!("workflow {} dry run: {}", workflow.id, if ok { "targets found" } else { "failed" });
+        let stopped = error.as_deref() == Some("stopped");
         state.workflows.finish(ok, error);
+        if !stopped {
+            state.life.task_done(ok);
+        }
         return;
     }
     state.life.workflow_outcome(workflow.id, ok, error.clone());
@@ -447,7 +451,11 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow, dry_run
     if ok {
         info!("workflow {} replayed", workflow.id);
     }
+    let stopped = error.as_deref() == Some("stopped");
     state.workflows.finish(ok, error);
+    if !stopped {
+        state.life.task_done(ok);
+    }
 }
 
 fn clean_name(name: &str) -> Result<String, &'static str> {

@@ -994,9 +994,13 @@ export function applyActivity(
   pose.spin = spinAt(clip, spec, t);
 
   if (look) {
-    const offset = LOOKS[look[1] as Gaze];
+    const gaze = look[1] as Gaze;
+    const offset = LOOKS[gaze];
     pose.headYaw += offset.yaw;
     pose.head += offset.pitch;
+    // The down look is the small ear-drop after a failed action (D-070): ears ease back a
+    // little instead of staying pricked like the attentive front/side looks.
+    if (gaze === "down") pose.ears += 0.45;
   }
 
   const phaseOffset = mulberry32(seed)() * TAU;

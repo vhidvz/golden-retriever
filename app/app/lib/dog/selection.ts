@@ -11,8 +11,8 @@ import type { Gaze, Posture } from "./types";
 export const PLAYBACK_MIN = 0.6;
 export const PLAYBACK_MAX = 1.6;
 
-/** The core's look targets. */
-export type LookAt = "you" | "screen" | "notification" | "sound";
+/** The core's look targets. `down` is the small ear-drop look after a failed action. */
+export type LookAt = "you" | "screen" | "notification" | "sound" | "down";
 
 /**
  * The gaze a look event asks for (dog-motion.md 5.2). A `sound` carries no direction in the
@@ -27,6 +27,8 @@ export function lookForEvent(at: LookAt, seed: number): Gaze {
       return "up";
     case "sound":
       return seed % 2 === 0 ? "right" : "left";
+    case "down":
+      return "down";
   }
 }
 

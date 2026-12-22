@@ -40,7 +40,7 @@ export interface DogEngineOptions {
   clock?: () => number;
 }
 
-const LOOK_TARGETS: readonly LookAt[] = ["you", "screen", "notification", "sound"];
+const LOOK_TARGETS: readonly LookAt[] = ["you", "screen", "notification", "sound", "down"];
 
 function lookTarget(value: unknown): LookAt | null {
   return typeof value === "string" && (LOOK_TARGETS as readonly string[]).includes(value)

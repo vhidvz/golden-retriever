@@ -208,6 +208,13 @@ describe("channels", () => {
     expect(look.ears).toBeLessThan(0);
   });
 
+  it("lets the ears drop a little on the down look and keeps other looks attentive", () => {
+    const front = applyActivity(NEUTRAL, "look_front_stand", 1.0, 1, 1);
+    const down = applyActivity(NEUTRAL, "look_down_stand", 1.0, 1, 1);
+    expect(down.ears).toBeGreaterThan(front.ears);
+    expect(down.ears).toBeGreaterThan(0);
+  });
+
   it("stays finite and in range for every clip and frame", () => {
     const inRange = (value: number, lo: number, hi: number) =>
       Number.isFinite(value) && value >= lo && value <= hi;
