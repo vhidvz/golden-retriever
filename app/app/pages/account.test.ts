@@ -17,6 +17,8 @@ const apiMock = vi.hoisted(() => ({
   topUp: vi.fn(),
   pollPurchase: vi.fn(),
   resumePurchase: vi.fn(),
+  spendingState: vi.fn(),
+  spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -33,6 +35,8 @@ vi.mock("~/lib/api", () => ({
     topUp: apiMock.topUp,
     pollPurchase: apiMock.pollPurchase,
     resumePurchase: apiMock.resumePurchase,
+    spendingState: apiMock.spendingState,
+    spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -310,6 +314,22 @@ beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.setLanguage.mockResolvedValue(undefined);
+  apiMock.spendingState.mockResolvedValue({
+    period: "weekly",
+    limit_micro: null,
+    spent_micro: 0,
+    unknown_count: 0,
+    window_start: 1_799_000_000,
+    resets_at: 1_800_000_000,
+  });
+  apiMock.spendingSetCeiling.mockResolvedValue({
+    period: "weekly",
+    limit_micro: 1_000_000,
+    spent_micro: 0,
+    unknown_count: 0,
+    window_start: 1_799_000_000,
+    resets_at: 1_800_000_000,
+  });
   apiMock.accountActivity.mockImplementation(respond(ACTIVITY_PAGE));
 });
 

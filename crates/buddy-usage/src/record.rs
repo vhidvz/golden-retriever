@@ -124,6 +124,16 @@ impl Settlement {
     }
 }
 
+/// What the usage records in one time window say about credit spent: the known cost in
+/// micro-dollars and how many accepted metered rows have no cost figure yet. Local and
+/// time-pass rows are excluded: they never draw on credit. Server figures win over reported
+/// ones when both are known.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpendWindow {
+    pub spent_micro: i64,
+    pub unknown: u32,
+}
+
 /// A request round about to be sent. The record is written before the request leaves the app.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewRecord {

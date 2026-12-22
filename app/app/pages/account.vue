@@ -8,6 +8,8 @@ import {
   type ActivityKind,
   type ActivityRoute,
   type Plan,
+  type SpendingPeriod,
+  type SpendingStateView,
 } from "~/lib/api";
 import { fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
@@ -20,6 +22,15 @@ const error = ref<string | null>(null);
 const busy = ref(false);
 // A sign-in waits for the person in the system browser; this shows its Cancel while it does.
 const signingIn = ref(false);
+
+// Pocket money (D-068): the local courtesy ceiling for paid models.
+const spending = ref<SpendingStateView | null>(null);
+const spendingAmount = ref("");
+const spendingPeriod = ref<SpendingPeriod>("weekly");
+const spendingError = ref<string | null>(null);
+const spendingBusy = ref(false);
+const spendingSaved = ref(false);
+const spendingTouched = ref(false);
 
 // The activity list (T2.3). Its pages arrive from the server; a failed read is "unknown",
 // never "empty", and a failed "load more" keeps the rows already shown.
@@ -154,8 +165,62 @@ watch(view, (current) => {
   }, 5000);
 });
 
+function loadSpending(): void {
+  api
+    .spendingState()
+    .then((value) => {
+      spending.value = value;
+      spendingPeriod.value = value.period;
+      if (!spendingTouched.value) {
+        spendingAmount.value = value.limit_micro === null ? "" : (value.limit_micro / 1_000_000).toFixed(2);
+      }
+    })
+    .catch(() => {
+      spendingError.value = "internal";
+    });
+}
+
+function saveSpending(off = false): void {
+  if (spendingBusy.value) return;
+  spendingBusy.value = true;
+  spendingError.value = null;
+  spendingSaved.value = false;
+  api
+    .spendingSetCeiling(off ? null : spendingAmount.value, spendingPeriod.value)
+    .then((value) => {
+      spending.value = value;
+      spendingPeriod.value = value.period;
+      spendingAmount.value = value.limit_micro === null ? "" : (value.limit_micro / 1_000_000).toFixed(2);
+      spendingTouched.value = false;
+      spendingSaved.value = true;
+    })
+    .catch((err) => {
+      spendingError.value = errorCode(err);
+    })
+    .finally(() => {
+      spendingBusy.value = false;
+    });
+}
+
+const spendingSpentLine = computed(() => {
+  const current = spending.value;
+  if (!current) return "";
+  const spent = formatMicroUsd(lang.value, current.spent_micro);
+  const base = fill(t.value.spending.spent[current.period], { spent });
+  return current.limit_micro === null
+    ? base
+    : `${base} ${fill(t.value.spending.ofLimit, { limit: formatMicroUsd(lang.value, current.limit_micro) })}`;
+});
+
+const spendingErrorText = computed(() => {
+  const code = spendingError.value;
+  if (!code) return null;
+  return t.value.errors[code] ?? t.value.errors.internal;
+});
+
 onMounted(() => {
   load();
+  loadSpending();
   const request = ++overviewRequest;
   api
     .accountRefresh()
@@ -228,6 +293,7 @@ function planActionWord(plan: Plan): string {
 }
 
 function refreshAccount(): void {
+  loadSpending();
   const request = ++overviewRequest;
   api
     .accountRefresh()
@@ -379,6 +445,39 @@ function signOut(): void {
           })
         }}
       </p>
+    </section>
+
+    <section class="card spending-card">
+      <h2>{{ t.spending.title }}</h2>
+      <p class="muted small">{{ t.spending.intro }}</p>
+      <template v-if="spending">
+        <p>{{ spendingSpentLine }}</p>
+        <p class="muted small">{{ fill(t.spending.resets, { date: formatDate(lang, spending.resets_at) }) }}</p>
+        <p v-if="spending.limit_micro === null" class="muted">{{ t.spending.noCeiling }}</p>
+        <p v-if="spending.unknown_count > 0" class="muted small">{{ t.spending.unknown }}</p>
+        <form class="inline" @submit.prevent="saveSpending(false)">
+          <select v-model="spendingPeriod" :aria-label="t.spending.period">
+            <option value="weekly">{{ t.spending.weekly }}</option>
+            <option value="monthly">{{ t.spending.monthly }}</option>
+          </select>
+          <input
+            v-model="spendingAmount"
+            inputmode="decimal"
+            :placeholder="t.spending.amountPlaceholder"
+            :aria-label="t.spending.amountPlaceholder"
+            dir="ltr"
+            @input="spendingTouched = true; spendingSaved = false"
+          />
+          <button type="submit" :disabled="spendingBusy">{{ t.spending.save }}</button>
+          <button v-if="spending.limit_micro !== null" type="button" class="link" :disabled="spendingBusy" @click="saveSpending(true)">
+            {{ t.spending.off }}
+          </button>
+        </form>
+        <p v-if="spendingSaved" class="ok small">{{ t.spending.saved }}</p>
+        <p v-if="spendingErrorText" role="alert" class="warn">{{ spendingErrorText }}</p>
+        <p class="muted small">{{ t.spending.courtesy }}</p>
+      </template>
+      <p v-else class="muted">{{ t.common.loading }}</p>
     </section>
 
     <section v-if="view.signed_in" class="card activity-card">

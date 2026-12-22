@@ -12,6 +12,8 @@ const apiMock = vi.hoisted(() => ({
   aiChat: vi.fn(),
   aiCancel: vi.fn(),
   usageRecent: vi.fn(),
+  spendingQuote: vi.fn(),
+  spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -23,6 +25,8 @@ vi.mock("~/lib/api", () => ({
     aiChat: apiMock.aiChat,
     aiCancel: apiMock.aiCancel,
     usageRecent: apiMock.usageRecent,
+    spendingQuote: apiMock.spendingQuote,
+    spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -113,6 +117,25 @@ beforeEach(() => {
   apiMock.aiRefresh.mockResolvedValue(OVERVIEW);
   apiMock.aiCancel.mockResolvedValue(undefined);
   apiMock.usageRecent.mockResolvedValue([]);
+  apiMock.spendingQuote.mockResolvedValue({
+    allowed: true,
+    metered: true,
+    cost_micro: 6_000,
+    spent_micro: 0,
+    limit_micro: null,
+    period: "weekly",
+    resets_at: 1_800_000_000,
+    raise_to_micro: null,
+    unknown_count: 0,
+  });
+  apiMock.spendingSetCeiling.mockResolvedValue({
+    period: "weekly",
+    limit_micro: 1_000_000,
+    spent_micro: 0,
+    unknown_count: 0,
+    window_start: 1_799_000_000,
+    resets_at: 1_800_000_000,
+  });
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 

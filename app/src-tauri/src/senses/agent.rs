@@ -129,6 +129,11 @@ async fn ask_model(
     cancel: Arc<tokio::sync::Notify>,
     request_id: &str,
 ) -> Result<String, ModelFailure> {
+    if route == Route::Metered
+        && let Err(error) = crate::spending::enforce(state, "remote", model, prompt)
+    {
+        return Err(ModelFailure { code: error.code.to_string(), stopped: false });
+    }
     let messages = vec![ChatMessage { role: "user".into(), content: prompt.to_owned(), tool_calls: Vec::new(), tool_call_id: None, images }];
     let turn = ChatTurn { request_id: request_id.to_owned(), route, model: model.to_owned(), messages, tools: false };
     let answer = std::sync::Mutex::new(String::new());
@@ -181,6 +186,7 @@ fn outcome_code(state: AgentState, error: &Option<String>) -> &'static str {
             "no_progress" => "no_progress",
             "round_limit" => "round_limit",
             "unknown_model" => "unknown_model",
+            "spending_ceiling" => "spending_ceiling",
             _ => "model_failed",
         };
     }

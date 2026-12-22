@@ -638,6 +638,31 @@ export interface AiOverview {
   routes: Record<Route, Availability>;
 }
 
+/** The person's local pocket-money ceiling (D-068): weekly or monthly, in micro-dollars. */
+export type SpendingPeriod = "weekly" | "monthly";
+
+export interface SpendingStateView {
+  period: SpendingPeriod;
+  limit_micro: number | null;
+  spent_micro: number;
+  unknown_count: number;
+  window_start: number;
+  resets_at: number;
+}
+
+/** One request's estimate and whether the local ceiling allows it (D-068). */
+export interface SpendingQuoteView {
+  allowed: boolean;
+  metered: boolean;
+  cost_micro: number | null;
+  spent_micro: number;
+  limit_micro: number | null;
+  period: SpendingPeriod;
+  resets_at: number;
+  raise_to_micro: number | null;
+  unknown_count: number;
+}
+
 export type FailureCode =
   | "local_runtime_not_running" | "local_model_missing" | "gateway_not_configured" | "gateway_unreachable"
   | "not_signed_in" | "unauthorized" | "sign_in_unreachable" | "identity_not_configured" | "identity_invalid"
@@ -827,6 +852,12 @@ export const api = {
   aiCancel: (requestId: string) => invoke<void>("ai_cancel", { requestId }),
   usageRecent: (limit: number, before: number | null = null, beforeId: string | null = null) =>
     invoke<UsageRecordView[]>("usage_recent", { limit, before, beforeId }),
+
+  spendingState: () => invoke<SpendingStateView>("spending_state"),
+  spendingSetCeiling: (amount: string | null, period: SpendingPeriod) =>
+    invoke<SpendingStateView>("spending_set_ceiling", { amount, period }),
+  spendingQuote: (route: "local" | "remote", model: string, prompt: string) =>
+    invoke<SpendingQuoteView>("spending_quote", { route, model, prompt }),
 
   trainingState: () => invoke<TrainingState>("training_state"),
   trainingTeach: (cue: string, trick: string) => invoke<TrainingState>("training_teach", { cue, trick }),

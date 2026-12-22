@@ -52,6 +52,7 @@ fn code_error(code: &str) -> CmdError {
         "screen_unavailable" => "screen_unavailable",
         "camera_unavailable" => "camera_unavailable",
         "unknown_model" => "unknown_model",
+        "spending_ceiling" => "spending_ceiling",
         "privacy_on" => "privacy_on",
         "desktop_control_off" => "desktop_control_off",
         "screen_sense_off" => "screen_sense_off",

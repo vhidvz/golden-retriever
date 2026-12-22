@@ -14,6 +14,8 @@ const apiMock = vi.hoisted(() => ({
   memoryForget: vi.fn(),
   helperRun: vi.fn(),
   skillApprovalRevoke: vi.fn(),
+  spendingQuote: vi.fn(),
+  spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -27,6 +29,8 @@ vi.mock("~/lib/api", () => ({
     memoryForget: apiMock.memoryForget,
     helperRun: apiMock.helperRun,
     skillApprovalRevoke: apiMock.skillApprovalRevoke,
+    spendingQuote: apiMock.spendingQuote,
+    spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -98,6 +102,25 @@ beforeEach(() => {
   apiMock.trainingFeedback.mockResolvedValue({ heard: { kind: "praise" }, trick: null, strength: null, memory: null, message: "praised" });
   apiMock.memoryForget.mockResolvedValue(true);
   apiMock.skillApprovalRevoke.mockResolvedValue(true);
+  apiMock.spendingQuote.mockResolvedValue({
+    allowed: true,
+    metered: true,
+    cost_micro: 6_000,
+    spent_micro: 0,
+    limit_micro: null,
+    period: "weekly",
+    resets_at: 1_800_000_000,
+    raise_to_micro: null,
+    unknown_count: 0,
+  });
+  apiMock.spendingSetCeiling.mockResolvedValue({
+    period: "weekly",
+    limit_micro: 1_000_000,
+    spent_micro: 0,
+    unknown_count: 0,
+    window_start: 1_799_000_000,
+    resets_at: 1_800_000_000,
+  });
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 

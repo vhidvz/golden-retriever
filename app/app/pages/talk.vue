@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
-import { api, errorCode, type AiOverview, type ChatLine, type HearOutcome, type TaskOutcome } from "~/lib/api";
+import { api, errorCode, type AiOverview, type ChatLine, type HearOutcome, type SpendingQuoteView, type TaskOutcome } from "~/lib/api";
 import { fill, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -26,6 +26,9 @@ const failure = ref<string | null>(null);
 const toolLines = ref<string[]>([]);
 const feedbackNote = ref<string | null>(null);
 const helperBusy = ref(false);
+// D-068: a paid request past the local pocket-money ceiling waits here for a choice.
+const blocked = ref<SpendingQuoteView | null>(null);
+const spendingBusy = ref(false);
 let requestId: string | null = null;
 let announceTimer: number | undefined;
 
@@ -215,9 +218,26 @@ async function cancelHelper(turn: Turn): Promise<void> {
   if (turn.heard) turn.heard = { ...turn.heard, message: "task" };
 }
 
-function send(): void {
+async function send(): Promise<void> {
   const text = input.value.trim();
   if (!text || running.value) return;
+  const target = chosen.value?.target ?? null;
+  // A remote request is quoted first; local requests and his own cues never consult the ceiling.
+  if (target && target.route === "remote") {
+    try {
+      const quote = await api.spendingQuote(target.route, target.model, text);
+      if (!quote.allowed) {
+        blocked.value = quote;
+        return;
+      }
+    } catch {
+      // The shell enforces the same ceiling when talk runs; let the request report its answer.
+    }
+  }
+  startTalk(text, target);
+}
+
+function startTalk(text: string, target: Target | null): void {
   // The visible transcript before this line goes with the turn; the page keeps it, not disk.
   const history: ChatLine[] = messages.value.map((m) => ({ from: m.from, text: m.text }));
   input.value = "";
@@ -235,7 +255,7 @@ function send(): void {
   // Fixed before the first attempt, so a Stop can name the same request the shell runs.
   requestId = `talk-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   api
-    .talk(text, history, chosen.value?.target ?? null, requestId, (event) => {
+    .talk(text, history, target, requestId, (event) => {
       switch (event.type) {
         case "delta":
           streaming.value = (streaming.value ?? "") + event.text;
@@ -271,11 +291,60 @@ function send(): void {
       requestId = null;
     })
     .catch((e) => {
-      failure.value = errorCode(e);
+      const code = errorCode(e);
       streaming.value = null;
       announced.value = "";
       running.value = false;
       requestId = null;
+      if (code === "spending_ceiling" && target?.route === "remote") {
+        // The shell refused the request before any model call: restore the line and offer
+        // the same choice the preflight quote would have shown.
+        if (messages.value[messages.value.length - 1]?.from === "person" && messages.value[messages.value.length - 1]?.text === text) {
+          messages.value.pop();
+        }
+        if (!input.value.trim()) input.value = text;
+        api
+          .spendingQuote(target.route, target.model, text)
+          .then((quote) => {
+            if (!quote.allowed) blocked.value = quote;
+            else failure.value = code;
+          })
+          .catch(() => {
+            failure.value = code;
+          });
+        return;
+      }
+      failure.value = code;
+    });
+}
+
+const localChoice = computed(() => choices.value.find((c) => c.access === "local") ?? null);
+
+/** The blocked request goes to the free local model instead, sent at once. */
+function useLocalForBlocked(): void {
+  const local = localChoice.value;
+  const text = input.value.trim();
+  if (!local || !text) return;
+  choice.value = local.key;
+  blocked.value = null;
+  startTalk(text, local.target);
+}
+
+/** One tap raises the ceiling to the next whole unit above what the request needs, then sends it. */
+function raiseForBlocked(): void {
+  const quote = blocked.value;
+  if (!quote || quote.raise_to_micro === null || spendingBusy.value) return;
+  spendingBusy.value = true;
+  api
+    .spendingSetCeiling((quote.raise_to_micro / 1_000_000).toFixed(2), quote.period)
+    .then(() => {
+      blocked.value = null;
+      spendingBusy.value = false;
+      void send();
+    })
+    .catch((e) => {
+      spendingBusy.value = false;
+      failure.value = errorCode(e);
     });
 }
 
@@ -317,6 +386,16 @@ const failureMessage = computed(() => {
       <li v-for="reason in routeReasons" :key="reason">{{ reason }}</li>
     </ul>
   </section>
+
+  <SpendingNotice
+    v-if="blocked"
+    :quote="blocked"
+    :local-available="!!localChoice"
+    :busy="spendingBusy"
+    @local="useLocalForBlocked"
+    @raise="raiseForBlocked"
+    @cancel="blocked = null"
+  />
 
   <section class="card talk-conversation">
     <!-- Persistent from mount, so the stream (and a no-delta answer) is announced; a live

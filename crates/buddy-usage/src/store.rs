@@ -8,7 +8,7 @@
 //! The file is replaceable without losing the rest of the app's data: it sits apart from his
 //! life's database, and a damaged file is kept aside rather than deleted.
 
-use crate::record::{CheckResult, NewRecord, Observed, RequestState, Settlement, UsageRecord, UsageRoute};
+use crate::record::{CheckResult, NewRecord, Observed, RequestState, Settlement, SpendWindow, UsageRecord, UsageRoute};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use std::fmt;
 use std::fs;
@@ -401,6 +401,26 @@ impl UsageStore {
             recent.push(read_record(row)?);
         }
         Ok(recent)
+    }
+
+    /// What the metered rows started in `[from, until)` cost, in micro-dollars. The server's
+    /// figure wins when known; a streamed figure is the fallback. An accepted row with neither
+    /// figure yet counts in `unknown` so the interface can say the total may be a little higher,
+    /// and a refused row with no figure is not charged. Local and time-pass rows are excluded.
+    pub fn spent_between(&self, from: i64, until: i64) -> Result<SpendWindow, UsageError> {
+        let conn = self.conn()?;
+        let (spent, unknown): (i64, i64) = conn.query_row(
+            "SELECT
+                 COALESCE(SUM(COALESCE(server_cost_micro, reported_cost_micro, 0)), 0),
+                 COALESCE(SUM(CASE
+                     WHEN accepted = 1 AND server_cost_micro IS NULL AND reported_cost_micro IS NULL
+                          AND settlement IN ('pending', 'unavailable') THEN 1 ELSE 0 END), 0)
+             FROM usage_record
+             WHERE route = 'metered' AND started_at >= ?1 AND started_at < ?2",
+            params![from, until],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok(SpendWindow { spent_micro: spent, unknown: u32::try_from(unknown).unwrap_or(u32::MAX) })
     }
 
     /// Deletes settled records older than 400 days. Open and pending records are never deleted.
@@ -1142,5 +1162,57 @@ mod tests {
             ],
             "schema v1 is exactly these columns, so no column can hold a prompt or an answer (NFR-PRIV-1)"
         );
+    }
+    #[test]
+    fn spent_between_counts_metered_rows_by_server_then_reported_and_marks_unknowns() {
+        let store = UsageStore::open_in_memory().unwrap();
+        let window = 10_000..20_000;
+        // Outside the window, and the two free/paid routes: never part of credit spend.
+        let early = begin(&store, "early", UsageRoute::Metered, window.start - 1);
+        store.observe(&early, &Observed { accepted: true, reported_cost_micro: Some(9_999), ..Observed::default() }).unwrap();
+        let late = begin(&store, "late", UsageRoute::Metered, window.end);
+        store.observe(&late, &Observed { accepted: true, reported_cost_micro: Some(9_999), ..Observed::default() }).unwrap();
+        let local = begin(&store, "local", UsageRoute::Local, window.start + 1);
+        store.observe(&local, &Observed { accepted: false, reported_cost_micro: Some(5_000), ..Observed::default() }).unwrap();
+        let pass = begin(&store, "pass", UsageRoute::TimePass, window.start + 1);
+        store.observe(&pass, &Observed { accepted: true, reported_cost_micro: Some(5_000), ..Observed::default() }).unwrap();
+
+        // Metered in the window: the server figure wins over the streamed one.
+        let reconciled = begin(&store, "reconciled", UsageRoute::Metered, window.start);
+        accept_with_generation(&store, &reconciled, "gen-r");
+        store.observe(&reconciled, &Observed { reported_cost_micro: Some(100), ..Observed::default() }).unwrap();
+        store.close(&reconciled, RequestState::Completed, None, window.start + 40).unwrap();
+        store
+            .record_check(
+                &reconciled,
+                CheckResult::Found {
+                    server_cost_micro: Some(120),
+                    served_model: None,
+                    prompt_tokens: None,
+                    completion_tokens: None,
+                    reasoning_tokens: None,
+                    cached_tokens: None,
+                },
+                window.start + 50,
+            )
+            .unwrap();
+        // Reported only: counted at the reported figure.
+        let reported = begin(&store, "reported", UsageRoute::Metered, window.start + 1);
+        store.observe(&reported, &Observed { accepted: true, reported_cost_micro: Some(50), ..Observed::default() }).unwrap();
+        // Accepted with a generation but no figure: unknown.
+        let pending = begin(&store, "pending", UsageRoute::Metered, window.start + 2);
+        accept_with_generation(&store, &pending, "gen-p");
+        // Accepted with no figure and no generation: unknown once closed.
+        let unavailable = begin(&store, "unavailable", UsageRoute::Metered, window.start + 3);
+        store.observe(&unavailable, &Observed { accepted: true, ..Observed::default() }).unwrap();
+        store.close(&unavailable, RequestState::Completed, None, window.start + 43).unwrap();
+        // Refused before processing: no figure and not unknown.
+        let refused = begin(&store, "refused", UsageRoute::Metered, window.start + 4);
+        store.close(&refused, RequestState::Failed, None, window.start + 44).unwrap();
+
+        let spend = store.spent_between(window.start, window.end).unwrap();
+        assert_eq!(spend.spent_micro, 170, "120 from the server + 50 reported");
+        assert_eq!(spend.unknown, 2, "pending and accepted-without-figure");
+        assert_eq!(store.spent_between(window.end, window.end + 1).unwrap().spent_micro, 9_999, "the other window's row is seen there");
     }
 }

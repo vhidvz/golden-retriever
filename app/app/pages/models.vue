@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, errorCode, type AiOverview, type UsageRecordView } from "~/lib/api";
+import { api, errorCode, type AiOverview, type SpendingQuoteView, type UsageRecordView } from "~/lib/api";
 import { fill, formatCents, formatMicroUsd, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -21,6 +21,9 @@ const running = ref(false);
 const toolLines = ref<string[]>([]);
 const recent = ref<UsageRecordView[]>([]);
 const sentRoute = ref<"local" | "remote" | null>(null);
+// D-068: a paid request past the local pocket-money ceiling waits here for a choice.
+const blocked = ref<SpendingQuoteView | null>(null);
+const spendingBusy = ref(false);
 // Totals across the turn's rounds: a tool turn asks the model more than once.
 const totals = ref({ prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false });
 let requestId: string | null = null;
@@ -123,9 +126,24 @@ const targets = computed<Choice[]>(() => {
   ];
 });
 
-function send(): void {
+async function send(): Promise<void> {
   const chosen = targets.value.find((x) => x.key === target.value);
   if (!chosen || !prompt.value.trim()) return;
+  if (chosen.target.route === "remote") {
+    try {
+      const quote = await api.spendingQuote(chosen.target.route, chosen.target.model, prompt.value);
+      if (!quote.allowed) {
+        blocked.value = quote;
+        return;
+      }
+    } catch {
+      // The shell enforces the same ceiling when the request starts.
+    }
+  }
+  startChat(chosen, prompt.value);
+}
+
+function startChat(chosen: Choice, text: string): void {
   answer.value = "";
   totals.value = { prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false };
   toolLines.value = [];
@@ -134,7 +152,7 @@ function send(): void {
   requiredMicroUsd.value = null;
   running.value = true;
   api
-    .aiChat(chosen.target, prompt.value, (event) => {
+    .aiChat(chosen.target, text, (event) => {
       switch (event.type) {
         case "delta":
           answer.value += event.text;
@@ -174,8 +192,47 @@ function send(): void {
       requestId = id;
     })
     .catch((e) => {
-      failure.value = errorCode(e);
+      const code = errorCode(e);
+      failure.value = code;
       running.value = false;
+      if (code === "spending_ceiling" && chosen.target.route === "remote") {
+        api
+          .spendingQuote(chosen.target.route, chosen.target.model, text)
+          .then((quote) => {
+            if (!quote.allowed) {
+              blocked.value = quote;
+              failure.value = null;
+            }
+          })
+          .catch(() => {});
+      }
+    });
+}
+
+const localTarget = computed(() => targets.value.find((x) => x.target.route === "local") ?? null);
+
+function useLocalForBlocked(): void {
+  const local = localTarget.value;
+  if (!local || !prompt.value.trim()) return;
+  target.value = local.key;
+  blocked.value = null;
+  startChat(local, prompt.value);
+}
+
+function raiseForBlocked(): void {
+  const quote = blocked.value;
+  if (!quote || quote.raise_to_micro === null || spendingBusy.value) return;
+  spendingBusy.value = true;
+  api
+    .spendingSetCeiling((quote.raise_to_micro / 1_000_000).toFixed(2), quote.period)
+    .then(() => {
+      blocked.value = null;
+      spendingBusy.value = false;
+      void send();
+    })
+    .catch((e) => {
+      spendingBusy.value = false;
+      failure.value = errorCode(e);
     });
 }
 
@@ -268,6 +325,15 @@ function tokensLine(record: UsageRecordView): string {
         <button :disabled="running || !target || !prompt.trim()" @click="send">{{ t.common.send }}</button>
         <button :disabled="!running" @click="stop">{{ t.common.cancel }}</button>
       </div>
+      <SpendingNotice
+        v-if="blocked"
+        :quote="blocked"
+        :local-available="!!localTarget"
+        :busy="spendingBusy"
+        @local="useLocalForBlocked"
+        @raise="raiseForBlocked"
+        @cancel="blocked = null"
+      />
       <p v-for="(line, index) in toolLines" :key="index" class="muted small tool-used">{{ line }}</p>
       <pre v-if="answer" class="answer" dir="auto">{{ answer }}</pre>
       <p v-if="usageLine" class="muted small">{{ usageLine }}</p>

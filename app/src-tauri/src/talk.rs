@@ -366,6 +366,9 @@ pub(crate) async fn talk_in(
         match models::plan_for(state, route, model) {
             Ok((plan, tools)) => {
                 let prompt = build_prompt(text, &history);
+                // D-068: a paid request past the person's local ceiling is refused before any
+                // model call, with the same code the panel's preflight quotes.
+                crate::spending::enforce(state, route, model, &prompt)?;
                 answer = ask(state, plan, model, prompt, tools, request_id, send).await;
             }
             Err(error) => {
@@ -767,6 +770,37 @@ mod tests {
         assert_eq!(outcome.heard.heard, Heard::Unknown);
         assert_eq!(outcome.answer, None, "no model, but the words still count");
         assert!(stub.requests().is_empty(), "an unknown model is refused before any request");
+    }
+
+    #[tokio::test]
+    async fn a_request_past_the_pocket_money_ceiling_never_reaches_the_model() {
+        let dir = TempDir::new();
+        let stub = Stub::start(Vec::new()).await;
+        let state = state(&dir, &stub.base);
+        crate::models::seed_remote_models_for_test(&state, &[("metered-x", gateway_models::AccessClass::Metered, Some(1.5), Some(6.0))]);
+        state
+            .life
+            .set_spending_ceiling(&crate::spending::SpendingCeiling { period: crate::spending::SpendingPeriod::Weekly, limit_micro: Some(0) })
+            .unwrap();
+        let events = Events::default();
+        let send = |event| events.send(event);
+
+        let error = talk_in(
+            &state,
+            "What's the weather like?",
+            Vec::new(),
+            Some("remote".into()),
+            Some("metered-x".into()),
+            "req-ceiling",
+            &send,
+            &TestOpener::new(),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(error.code, "spending_ceiling");
+        assert!(events.all().is_empty(), "no model event reaches the page for a refused request");
+        assert!(stub.requests().is_empty(), "nothing is sent upstream");
     }
 
     #[tokio::test]

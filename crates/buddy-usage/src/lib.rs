@@ -17,5 +17,5 @@
 pub mod record;
 pub mod store;
 
-pub use record::{CheckResult, NewRecord, Observed, RequestState, Settlement, UsageRecord, UsageRoute};
+pub use record::{CheckResult, NewRecord, Observed, RequestState, Settlement, SpendWindow, UsageRecord, UsageRoute};
 pub use store::{CHECK_DEADLINE_SECS, UsageError, UsageStore};

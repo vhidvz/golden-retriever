@@ -280,6 +280,27 @@ pub(crate) fn seed_local_models_raw_for_test(state: &AppState, models: &[(&str, 
     cache.local_models = models;
 }
 
+/// Seeds the remote catalogue with explicit models, so a spending test can price a request
+/// without a gateway.
+#[cfg(test)]
+pub(crate) fn seed_remote_models_for_test(state: &AppState, models: &[(&str, AccessClass, Option<f64>, Option<f64>)]) {
+    let mut cache = state.ai.cache();
+    cache.refreshed = true;
+    cache.remote_models = models
+        .iter()
+        .map(|(id, access, prompt, completion)| RemoteModel {
+            id: (*id).to_string(),
+            name: (*id).to_string(),
+            access: *access,
+            context_length: None,
+            prompt_per_million: *prompt,
+            completion_per_million: *completion,
+            supported_parameters: Vec::new(),
+            input_modalities: Vec::new(),
+        })
+        .collect();
+}
+
 /// Seeds the local model cache for a test that drives the senses or the desktop agent without
 /// a real runtime.
 #[cfg(test)]
@@ -497,8 +518,11 @@ pub async fn ai_chat(app: AppHandle, route: String, model: String, prompt: Strin
     if prompt.is_empty() || prompt.chars().count() > MAX_PROMPT_CHARS {
         return Err(CmdError::new("invalid_request"));
     }
-    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }];
     let (plan, tools) = plan_for(&state, &route, &model)?;
+    // D-068: the local courtesy ceiling refuses a paid request before it is sent; local and
+    // time-pass requests never consult it.
+    crate::spending::enforce(&state, &route, &model, &prompt)?;
+    let messages = vec![ChatMessage { role: "user".into(), content: prompt, tool_calls: Vec::new(), tool_call_id: None, images: Vec::new() }];
 
     let id = uuid::Uuid::new_v4().to_string();
     let cancel = state.ai.begin_request(&id);

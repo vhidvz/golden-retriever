@@ -27,6 +27,7 @@ mod roles;
 mod senses;
 mod settings;
 pub mod skills;
+mod spending;
 mod talk;
 mod tools;
 mod tray;
@@ -457,6 +458,9 @@ pub fn run() {
             models::ai_chat,
             models::ai_cancel,
             models::usage_recent,
+            spending::spending_state,
+            spending::spending_set_ceiling,
+            spending::spending_quote,
             mind::training_state,
             mind::training_teach,
             mind::training_forget,

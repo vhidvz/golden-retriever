@@ -902,6 +902,27 @@ impl Life {
         Ok(true)
     }
 
+    /// The local spending ceiling (D-068). A missing or unreadable document means no ceiling:
+    /// the server still owns the balance, and a broken courtesy setting must not block chat.
+    pub fn spending_ceiling(&self) -> crate::spending::SpendingCeiling {
+        let inner = self.lock();
+        match inner.store.load::<crate::spending::SpendingCeiling>("spending") {
+            Ok(Some(ceiling)) => ceiling,
+            Ok(None) => crate::spending::SpendingCeiling::default(),
+            Err(error) => {
+                warning!("the spending ceiling could not be read ({error:#}); using no ceiling");
+                crate::spending::SpendingCeiling::default()
+            }
+        }
+    }
+
+    /// Saves the spending ceiling as one state document, so the export carries it and every
+    /// command reads the same value.
+    pub fn set_spending_ceiling(&self, ceiling: &crate::spending::SpendingCeiling) -> Result<()> {
+        let inner = self.lock();
+        inner.store.save("spending", ceiling, now() as i64)
+    }
+
     /// The reflection document (D-063): whether the nightly run is on, the chosen local model
     /// and the notes. One state document, so the export carries it and nothing here reaches
     /// the network or a model.
