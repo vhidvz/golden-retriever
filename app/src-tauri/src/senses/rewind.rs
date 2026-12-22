@@ -93,16 +93,21 @@ pub(crate) fn own_window(foreground: &Foreground) -> bool {
 }
 
 /// Reads the focused allowed, editable, non-secure field before a Type action, when both
-/// senses allow it. Any refusal, unavailable adapter or unknown old value answers `None`.
+/// senses allow it. Any refusal, unavailable adapter or unknown old value answers `None`. A
+/// value that reaches the context bound may have been truncated, so restoring its prefix
+/// would delete text the app never read; it is treated as unknown and never written back.
 pub(crate) fn field_before_type(platform: &dyn Platform, check: accessibility::Check<'_>) -> Option<FieldUndo> {
     let control = platform.focused_control(true, check).ok().flatten()?;
     if !control.editable || control.secure || accessibility::is_password_role(&control.role) {
         return None;
     }
     let old = control.text?;
+    if old.chars().count() >= accessibility::MAX_TEXT_CHARS {
+        return None;
+    }
     let target = ControlTarget { app: control.app, frame: control.frame, role: control.role, name: control.name };
     accessibility::validate_target(&target, true).ok()?;
-    Some(FieldUndo { target, old: accessibility::bounded_text(&old) })
+    Some(FieldUndo { target, old })
 }
 
 fn add_limit(limits: &mut Vec<String>, code: &str) {
@@ -111,8 +116,17 @@ fn add_limit(limits: &mut Vec<String>, code: &str) {
     }
 }
 
+/// Removes the busy marker when a rewind returns, including on an early error.
+struct RewindGuard<'a>(&'a crate::senses::SensesHost);
+impl Drop for RewindGuard<'_> {
+    fn drop(&mut self) {
+        self.0.end_rewind();
+    }
+}
+
 /// Rewinds the last task once. The plan is taken first, so a second press finds nothing; a
-/// privacy or control switch that is off refuses before taking it.
+/// privacy or control switch that is off refuses before taking it, and a running task or
+/// another rewind is refused with `busy`.
 pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
     let settings = state.life.settings();
     if settings.privacy_mode {
@@ -121,6 +135,10 @@ pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
     if !settings.desktop_control {
         return Err(CmdError::new("desktop_control_off"));
     }
+    if !state.senses.begin_rewind() {
+        return Err(CmdError::new("busy"));
+    }
+    let _guard = RewindGuard(&state.senses);
     let Some(plan) = state.senses.take_rewind() else {
         return Err(CmdError::new("nothing_to_rewind"));
     };
@@ -132,6 +150,12 @@ pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
             Err("privacy_on")
         } else if !current.desktop_control {
             Err("desktop_control_off")
+        } else if !current.senses.desktop {
+            Err("desktop_sense_off")
+        } else if !current.senses.accessibility {
+            Err("accessibility_off")
+        } else if !current.senses.context {
+            Err("context_off")
         } else {
             Ok(())
         }
@@ -139,9 +163,8 @@ pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
     let mut restored_fields = 0u32;
     let mut fields_failed = false;
     for field in plan.fields.iter().rev() {
-        if check().is_err() {
-            fields_failed = true;
-            break;
+        if let Err(code) = check() {
+            return Err(CmdError::new(code));
         }
         // A field can only be written while its app is in front; bring it forward if needed.
         let in_front = platform.foreground().is_some_and(|foreground| accessibility::app_matches(&field.target.app, &foreground.app));
@@ -156,6 +179,11 @@ pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
     if fields_failed {
         add_limit(&mut limits, "fields_not_restored");
     }
+    // Privacy or a sense switch can change while a slow accessibility call runs: never touch
+    // the window or a skill after it did.
+    if let Err(code) = check() {
+        return Err(CmdError::new(code));
+    }
     let mut restored_window = false;
     if let Some(foreground) = &plan.foreground {
         match platform.focus_window(&foreground.app, &foreground.title) {
@@ -163,15 +191,14 @@ pub fn run(state: &AppState) -> Result<RewindResultView, CmdError> {
             Err(_) => add_limit(&mut limits, "window_not_restored"),
         }
     }
+    if let Err(code) = check() {
+        return Err(CmdError::new(code));
+    }
     let mut undone_skill = false;
     if let Some(generation) = plan.skill_generation {
-        if state.skills.undo_generation() == generation && state.skills.can_undo() {
-            match state.skills.undo_last() {
-                Ok(result) if result.ok => undone_skill = true,
-                _ => add_limit(&mut limits, "skill_not_undone"),
-            }
-        } else {
-            add_limit(&mut limits, "skill_not_undone");
+        match state.skills.undo_last_if_generation(generation) {
+            Ok(result) if result.ok => undone_skill = true,
+            _ => add_limit(&mut limits, "skill_not_undone"),
         }
     }
     state.life.journal("desktop_rewind", &json!({ "fields": restored_fields, "window": restored_window, "skill": undone_skill, "limits": limits }));
@@ -225,6 +252,7 @@ mod tests {
         focus_calls: Vec<(String, String)>,
         focus_fails: bool,
         set_fails: bool,
+        set_delay_ms: u64,
     }
 
     impl Platform for FakeRewindPlatform {
@@ -256,10 +284,16 @@ mod tests {
             Ok(state.control.clone())
         }
         fn set_control_text(&self, target: &ControlTarget, text: &str, _check: accessibility::Check<'_>) -> Result<ControlOutcome, &'static str> {
-            let mut state = self.state.lock().unwrap();
-            state.set_calls.push((target.clone(), text.to_string()));
-            if state.set_fails {
-                return Err("action_failed");
+            let delay = {
+                let mut state = self.state.lock().unwrap();
+                state.set_calls.push((target.clone(), text.to_string()));
+                if state.set_fails {
+                    return Err("action_failed");
+                }
+                state.set_delay_ms
+            };
+            if delay > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay));
             }
             Ok(ControlOutcome { event: "text_set" })
         }
@@ -366,6 +400,128 @@ mod tests {
         assert!(state.senses.rewind_view().is_some(), "a refusal keeps the plan");
         state.senses.sync();
         assert!(state.senses.rewind_view().is_none(), "privacy drops recorded old values");
+    }
+
+    #[test]
+    fn an_empty_old_field_is_restored_and_a_possibly_truncated_one_is_not_written_back() {
+        let platform = std::sync::Arc::new(FakeRewindPlatform::default());
+        *platform.state.lock().unwrap() = FakeState {
+            control: Some(AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "text".into(),
+                name: "Search".into(),
+                editable: true,
+                secure: false,
+                text: Some(String::new()),
+            }),
+            ..Default::default()
+        };
+        let empty = field_before_type(platform.as_ref(), &|| Ok(())).expect("an empty field has a known old value");
+        assert_eq!(empty.old, "");
+        let (_dir, state) = state_with(&platform);
+        state.senses.set_rewind(RewindPlan { fields: vec![empty], changed: true, ..Default::default() });
+        let result = run(&state).unwrap();
+        assert_eq!(result.restored_fields, 1, "clearing the typed text is a restore too");
+        assert_eq!(platform.state.lock().unwrap().set_calls[0].1, "");
+
+        // A value at the context bound may have been truncated by the adapter; restoring its
+        // prefix would delete the rest, so it is treated as unknown and never written.
+        for text in ["x".repeat(crate::senses::accessibility::MAX_TEXT_CHARS), "y".repeat(crate::senses::accessibility::MAX_TEXT_CHARS + 10)] {
+            platform.state.lock().unwrap().control = Some(AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "text".into(),
+                name: "Document".into(),
+                editable: true,
+                secure: false,
+                text: Some(text),
+            });
+            assert!(field_before_type(platform.as_ref(), &|| Ok(())).is_none(), "a possibly truncated value is never restored");
+        }
+    }
+
+    #[test]
+    fn privacy_mid_rewind_stops_before_focus_and_skill_undo_and_sense_switches_drop_the_plan() {
+        let platform = std::sync::Arc::new(FakeRewindPlatform::default());
+        platform.state.lock().unwrap().set_delay_ms = 50;
+        let (_dir, state) = state_with(&platform);
+        let mut permissions = state.life.permissions();
+        permissions.set_policy("make_note", crate::skills::Policy::Allow).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let opener = crate::ports::TestOpener::new();
+        state.skills.run_approved("make_note", &json!({ "text": "keep me" }), &state.life.permissions(), &opener).unwrap();
+        let generation = state.skills.undo_generation();
+        state.senses.set_rewind(RewindPlan {
+            foreground: Some(Foreground { app: "browser".into(), title: "News".into() }),
+            fields: vec![field()],
+            changed: true,
+            skill_generation: Some(generation),
+            ..Default::default()
+        });
+        let state_ref = &state;
+        let result = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                state_ref.life.update_settings(|settings| settings.privacy_mode = true).unwrap();
+            });
+            run(state_ref)
+        });
+        assert_eq!(result.unwrap_err().code, "privacy_on", "privacy turned on mid-restore stops the rewind");
+        assert!(
+            !platform.state.lock().unwrap().focus_calls.iter().any(|(app, _)| app == "browser"),
+            "the previous window is not focused after privacy"
+        );
+        assert!(state.skills.can_undo(), "the skill change is not undone after privacy");
+        assert!(
+            state.paths.data_dir.join("notes.md").exists()
+                && std::fs::read_to_string(state.paths.data_dir.join("notes.md")).unwrap().contains("keep me")
+        );
+
+        // Turning Accessibility or Typing context off drops the stored old text.
+        state.life.update_settings(|settings| settings.privacy_mode = false).unwrap();
+        state.senses.set_rewind(RewindPlan { fields: vec![field()], changed: true, ..Default::default() });
+        state.life.update_settings(|settings| settings.senses.context = false).unwrap();
+        state.senses.sync();
+        assert!(state.senses.rewind_view().is_none(), "context off clears the plan");
+    }
+
+    #[test]
+    fn a_newer_skill_change_is_not_undone_by_an_older_rewind() {
+        let platform = std::sync::Arc::new(FakeRewindPlatform::default());
+        let (_dir, state) = state_with(&platform);
+        let mut permissions = state.life.permissions();
+        permissions.set_policy("make_note", crate::skills::Policy::Allow).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let opener = crate::ports::TestOpener::new();
+        state.skills.run_approved("make_note", &json!({ "text": "newer" }), &state.life.permissions(), &opener).unwrap();
+        let generation = state.skills.undo_generation();
+        state.senses.set_rewind(RewindPlan { changed: true, skill_generation: Some(generation + 7), ..Default::default() });
+        let result = run(&state).unwrap();
+        assert!(!result.undone_skill);
+        assert!(result.limits.contains(&"skill_not_undone".to_string()));
+        assert!(state.skills.can_undo(), "the newer change is untouched");
+        assert!(std::fs::read_to_string(state.paths.data_dir.join("notes.md")).unwrap().contains("newer"));
+    }
+
+    #[test]
+    fn accessibility_or_context_off_refuses_a_stored_field_restore() {
+        let platform = std::sync::Arc::new(FakeRewindPlatform::default());
+        let (_dir, state) = state_with(&platform);
+        state.senses.set_rewind(RewindPlan { fields: vec![field()], changed: true, ..Default::default() });
+        state.life.update_settings(|settings| settings.senses.accessibility = false).unwrap();
+        assert_eq!(run(&state).unwrap_err().code, "accessibility_off");
+        assert!(platform.state.lock().unwrap().set_calls.is_empty());
+        state.senses.set_rewind(RewindPlan { fields: vec![field()], changed: true, ..Default::default() });
+        state
+            .life
+            .update_settings(|settings| {
+                settings.senses.accessibility = true;
+                settings.senses.context = false;
+            })
+            .unwrap();
+        assert_eq!(run(&state).unwrap_err().code, "context_off");
+        assert!(platform.state.lock().unwrap().set_calls.is_empty());
     }
 
     #[tokio::test]

@@ -319,6 +319,9 @@ struct Runtime {
     pending: Option<Pending>,
     /// The last task's rewind plan, in memory only (D-069).
     rewind: Option<rewind::RewindPlan>,
+    /// True while a rewind is restoring fields or focusing a window, so no new task starts
+    /// concurrently and a second rewind is refused.
+    rewinding: bool,
     decision: Option<Decision>,
     cancel: Option<Arc<TaskCancel>>,
     current_task: Option<u64>,
@@ -341,6 +344,7 @@ impl Default for Runtime {
             last_actions: Vec::new(),
             pending: None,
             rewind: None,
+            rewinding: false,
             decision: None,
             cancel: None,
             current_task: None,
@@ -508,7 +512,7 @@ impl SensesHost {
     /// pending plan; returns the task id and its cancellation token.
     pub fn begin_task(&self) -> Option<(u64, Arc<TaskCancel>)> {
         let mut r = self.runtime();
-        if r.busy {
+        if r.busy || r.rewinding {
             return None;
         }
         let id = self.next_task.fetch_add(1, Ordering::SeqCst);
@@ -530,6 +534,12 @@ impl SensesHost {
     }
 
     pub fn finish_task(&self, task_id: u64, state: AgentState, error: Option<String>) {
+        self.finish_task_with_rewind(task_id, state, error, None);
+    }
+
+    /// Finishes a task and installs its rewind plan under the same lock, so no task can start
+    /// between releasing busy and storing the plan (D-069).
+    pub(crate) fn finish_task_with_rewind(&self, task_id: u64, state: AgentState, error: Option<String>, rewind: Option<rewind::RewindPlan>) {
         let mut r = self.runtime();
         if r.current_task != Some(task_id) {
             return;
@@ -541,9 +551,26 @@ impl SensesHost {
         }
         r.pending = None;
         r.decision = None;
+        if let Some(plan) = rewind {
+            r.rewind = Some(plan);
+        }
         if matches!(state, AgentState::Done | AgentState::Stopped | AgentState::Error) {
             r.cancel = None;
         }
+    }
+
+    /// Marks a rewind in progress; false when a task or another rewind is already running.
+    pub(crate) fn begin_rewind(&self) -> bool {
+        let mut r = self.runtime();
+        if r.busy || r.rewinding {
+            return false;
+        }
+        r.rewinding = true;
+        true
+    }
+
+    pub(crate) fn end_rewind(&self) {
+        self.runtime().rewinding = false;
     }
 
     pub fn set_state(&self, task_id: u64, state: AgentState) {
@@ -574,6 +601,7 @@ impl SensesHost {
     }
 
     /// Stores the last task's rewind plan (memory only) and its panel view.
+    #[cfg(test)]
     pub(crate) fn set_rewind(&self, plan: rewind::RewindPlan) {
         self.runtime().rewind = Some(plan);
     }
@@ -875,8 +903,10 @@ impl SensesHost {
         if settings.privacy_mode || !settings.senses.desktop || !settings.senses.context {
             self.life.clear_context_note();
         }
-        if settings.privacy_mode || !settings.desktop_control {
+        if settings.privacy_mode || !settings.desktop_control || !settings.senses.accessibility || !settings.senses.context {
             self.clear_rewind();
+        }
+        if settings.privacy_mode || !settings.desktop_control {
             let has_task = {
                 let r = self.runtime();
                 r.busy || r.pending.is_some()

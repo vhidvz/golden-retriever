@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, onUnmounted, ref } from "vue";
 import { api, errorCode, type Notice, type NoticesView, type WorkflowStep } from "~/lib/api";
-import { fill, formatDuration, formatNumber } from "~/lib/i18n";
+import { fill, formatDuration, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -115,15 +115,18 @@ function whyLines(notice: Notice): string[] {
     return Number.isFinite(number) && number > 0 ? Math.floor(number) : 0;
   };
   const lines: string[] = [];
+  const plural = (forms: { one: string; other: string }, amount: number) =>
+    fill(amount === 1 ? forms.one : forms.other, { count: formatNumber(lang.value, amount) });
   const observations = (observedKey: "sequence" | "routine") => {
-    if (!why || typeof why.times !== "number") {
+    const times = count(why?.times);
+    if (!why || typeof why.times !== "number" || times <= 0) {
       lines.push(t.value.notices.why.older);
       return;
     }
     lines.push(
       fill(t.value.notices.why[observedKey], {
-        times: formatNumber(lang.value, count(why.times)),
-        days: formatNumber(lang.value, count(why.days)),
+        times: plural(t.value.notices.why.times, times),
+        days: plural(t.value.notices.why.days, count(why.days)),
       }),
     );
     const yes = count(why.accepted);
@@ -131,8 +134,8 @@ function whyLines(notice: Notice): string[] {
     if (yes === 0 && no === 0) {
       lines.push(t.value.notices.why.notAnswered);
     } else {
-      if (yes > 0) lines.push(fill(t.value.notices.why.saidYes, { count: formatNumber(lang.value, yes) }));
-      if (no > 0) lines.push(fill(t.value.notices.why.saidNo, { count: formatNumber(lang.value, no) }));
+      if (yes > 0) lines.push(fill(t.value.notices.why.saidYes, { times: plural(t.value.notices.why.times, yes) }));
+      if (no > 0) lines.push(fill(t.value.notices.why.saidNo, { times: plural(t.value.notices.why.times, no) }));
     }
   };
   switch (notice.kind) {
@@ -150,10 +153,25 @@ function whyLines(notice: Notice): string[] {
       lines.push(fill(t.value.notices.why.asked, { would: wouldText(String(notice.data.skill ?? ""), notice.data.arguments) }));
       lines.push(notice.data.ok ? t.value.notices.why.worked : fill(t.value.notices.why.failed, { error: errorText(String(notice.data.code ?? "")) }));
       break;
-    case "need":
-      lines.push(t.value.notices.why.need);
+    case "need": {
+      const value = Number(notice.data.value);
+      const threshold = Number(notice.data.threshold);
+      if (Number.isFinite(value) && Number.isFinite(threshold) && threshold > 0) {
+        const key = String(notice.data.need ?? "");
+        const need = (t.value.needs as Record<string, string>)[key] ?? key;
+        lines.push(
+          fill(t.value.notices.why.need, {
+            need,
+            value: formatPercent(lang.value, value),
+            threshold: formatPercent(lang.value, threshold),
+          }),
+        );
+      } else {
+        lines.push(t.value.notices.why.needGeneric);
+      }
       lines.push(t.value.notices.why.needOpen);
       break;
+    }
     case "welcome_back":
       lines.push(t.value.notices.why.welcome);
       lines.push(t.value.notices.why.welcomeCounts);
@@ -224,6 +242,8 @@ async function load(): Promise<void> {
     first = false;
     previous = new Set(next.notices.map((notice) => notice.key));
     view.value = next;
+    const present = new Set(next.notices.map((notice) => notice.key));
+    expanded.value = expanded.value.filter((key) => present.has(key));
     loadFailed.value = false;
     if (added.length > 0) announced.value = added.map(noticeTitle).join(" ");
     // The shell marks the cards seen only while the panel is visible; a hidden page is a no-op.
@@ -269,6 +289,7 @@ async function clearAll(): Promise<void> {
   error.value = null;
   try {
     view.value = await api.noticesAction("", "clear");
+    expanded.value = [];
     previous = new Set(view.value.notices.map((item) => item.key));
   } catch (e) {
     error.value = errorText(errorCode(e));

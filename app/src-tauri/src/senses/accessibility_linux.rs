@@ -395,7 +395,7 @@ pub fn activate(target: &ControlTarget, check: super::Check<'_>) -> AccessResult
 }
 
 pub fn set_text(target: &ControlTarget, text: &str, check: super::Check<'_>) -> AccessResult<ControlOutcome> {
-    if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+    if text.chars().count() > MAX_TEXT_CHARS {
         return Err("invalid_request");
     }
     let (node, control) = locate(target, check)?;

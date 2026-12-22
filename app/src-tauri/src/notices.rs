@@ -431,7 +431,8 @@ mod tests {
         let opener = TestOpener::new();
         // An application-order offer: the same persistent "never" answer.
         let key = seed_offer(&state, "browser");
-        notices_action_with(&state, &key, "dont_offer_here", &opener, None).unwrap();
+        let view = notices_action_with(&state, &key, "dont_offer_here", &opener, None).unwrap();
+        assert!(view.notices.iter().all(|notice| notice.kind != NoticeKind::Offer), "the offer card is removed");
         let journal = state.life.recent_journal(20).unwrap();
         assert!(
             journal.iter().any(|row| row["kind"] == "offer_answered" && row["data"]["answer"] == "never"),

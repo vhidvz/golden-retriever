@@ -58,6 +58,7 @@ windows-sys = { version = "0.61.2", features = [
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 # The accessibility sense (FR-SENSE-6): UI Automation COM interfaces for focused controls,
 # semantic workflow actions and the typing context. Already in the workspace graph through

@@ -263,8 +263,23 @@ impl Skills {
     /// Takes the last change back, once. A failure puts the way back again. Serialized with
     /// new runs so a concurrent change cannot save an undo the archive then clears.
     pub fn undo_last(&self) -> Result<SkillResult, SkillFailure> {
+        self.undo_last_checked(None)
+    }
+
+    /// Like [`undo_last`](Self::undo_last), but only when the stored undo is still the one
+    /// from `expected` (D-069: a desktop task's rewind never takes back a newer change).
+    pub fn undo_last_if_generation(&self, expected: u64) -> Result<SkillResult, SkillFailure> {
+        self.undo_last_checked(Some(expected))
+    }
+
+    fn undo_last_checked(&self, expected: Option<u64>) -> Result<SkillResult, SkillFailure> {
         let _guard = self.busy.try_lock().map_err(|_| SkillFailure::new("busy", ""))?;
         let mut slot = self.undo.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(expected) = expected
+            && self.undo_generation.load(Ordering::SeqCst) != expected
+        {
+            return Err(SkillFailure::new("undo_changed", ""));
+        }
         let Some(what) = slot.take() else { return Err(SkillFailure::new("nothing_to_undo", "")) };
         match undo(&what) {
             Ok(result) => {

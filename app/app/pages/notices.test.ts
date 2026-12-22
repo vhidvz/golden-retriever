@@ -49,7 +49,7 @@ const NEED = {
   created: NOW - 180,
   read: false,
   quiet: false,
-  data: { need: "hunger", value: 0.8 },
+  data: { need: "hunger", value: 0.8, threshold: 0.66 },
 };
 
 const PROPOSAL = {
@@ -373,7 +373,7 @@ describe("Notices", () => {
     expect(why.exists()).toBe(true);
     expect(why.text()).toContain("You did this sequence 6 times on 3 days.");
     expect(why.text()).toContain("You said yes 2 times.");
-    expect(why.text()).toContain("You said not now 1 times.");
+    expect(why.text()).toContain("You said not now once.");
     expect(card.find("button.why-toggle").text()).toBe("Hide why");
     expect(card.find("button.why-toggle").attributes("aria-expanded")).toBe("true");
 
@@ -397,8 +397,49 @@ describe("Notices", () => {
 
     const need = notice(wrapper, "My bowl is looking empty");
     await need.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
-    expect(need.find(".why").text()).toContain("One of his needs passed the point where he speaks up.");
+    expect(need.find(".why").text()).toContain("His Hunger is at 80%; the mark where he speaks up is 66%.");
     expect(need.find(".why").findAll("button")).toHaveLength(0);
+    wrapper.unmount();
+  });
+
+  it("shows the cautious line for an older card with no evidence and prunes a closed Why when the card goes", async () => {
+    const older = { ...OFFER, data: { id: "9", habit: "terminal > editor > browser", app: "browser", his_idea: true } };
+    apiMock.noticesList.mockResolvedValueOnce(view([older])).mockResolvedValue(view([NEED]));
+    apiMock.noticesSeen.mockResolvedValueOnce(view([older])).mockResolvedValue(view([NEED]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+    const card = notice(wrapper, "I have an idea");
+    await card.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
+    expect(card.find(".why").text()).toContain("He noticed this from what you have been doing lately.");
+    expect(card.find(".why").text()).not.toContain("0 times");
+    // The card disappears on a poll; a later card with the same fixed key must open closed.
+    await vi.waitFor(() => {
+      expect(wrapper.findAll("article.notice").some((item) => item.find("h3").text() === "My bowl is looking empty")).toBe(true);
+    }, { timeout: 3500 });
+    const need = notice(wrapper, "My bowl is looking empty");
+    expect(need.find(".why").exists()).toBe(false);
+    await need.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
+    expect(need.find(".why").text()).toContain("His Hunger is at 80%");
+    wrapper.unmount();
+  });
+
+  it("offers Don't offer this here on a watched routine and sends it", async () => {
+    const offer = {
+      ...WORKFLOW_OFFER,
+      data: { ...WORKFLOW_OFFER.data, why: { times: 5, days: 2, accepted: 0, declined: 0 } },
+    };
+    apiMock.noticesList.mockResolvedValue(view([offer]));
+    apiMock.noticesSeen.mockResolvedValue(view([offer]));
+    apiMock.noticesAction.mockResolvedValue(view([]));
+    const wrapper = await mountSuspended(App, { route: "/notices" });
+    await flushPromises();
+    const card = notice(wrapper, "I noticed a routine");
+    await card.findAll("button").find((button) => button.text() === "Why?")!.trigger("click");
+    expect(card.find(".why").text()).toContain("This routine happened 5 times on 2 days.");
+    expect(card.find(".why").text()).toContain("You haven't answered this one yet.");
+    await card.find(".why").findAll("button").find((button) => button.text() === "Don't offer this here")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.noticesAction).toHaveBeenCalledWith("workflow-offer-42", "dont_offer_here");
     wrapper.unmount();
   });
 

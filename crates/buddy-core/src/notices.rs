@@ -226,7 +226,7 @@ impl NoticeBoard {
                 created: now,
                 read: false,
                 quiet: input.quiet,
-                data: json!({ "need": name, "value": value }),
+                data: json!({ "need": name, "value": value, "threshold": threshold }),
             });
         }
 
@@ -448,6 +448,7 @@ mod tests {
         assert_eq!(keys(&board), ["need-hunger"]);
         assert_eq!(board.notices()[0].kind, NoticeKind::Need);
         assert_eq!(board.notices()[0].data["need"], "hunger");
+        assert_eq!(board.notices()[0].data["threshold"], 0.66);
         assert_eq!(board.unread(), 1);
     }
 

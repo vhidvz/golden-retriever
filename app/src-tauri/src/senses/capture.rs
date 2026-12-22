@@ -252,17 +252,17 @@ pub fn foreground() -> Option<Foreground> {
 
 /// Brings the named window back to the front, best effort (D-069). Finds the window by its
 /// application and title, then uses the desktop's own activation path: `_NET_ACTIVE_WINDOW`
-/// on Linux X11/XWayland, `SetForegroundWindow` on Windows. A Wayland-native session with no
-/// X11 windows, an unknown window or a refused call reports `focus_unavailable`, never a
-/// guess.
+/// on Linux X11/XWayland (confirmed against the foreground window), `SetForegroundWindow`
+/// on Windows from a real HWND found by `EnumWindows` (never reconstructed from a truncated
+/// id). Minimized windows are included so the activation can restore them. An unknown window,
+/// a Wayland-native session with no X11 windows or a refused activation reports
+/// `focus_unavailable`, never a guess.
+#[cfg(not(windows))]
 pub fn focus_window(app: &str, title: &str) -> Result<(), String> {
     let windows = xcap::Window::all().map_err(|_| "focus_unavailable".to_string())?;
     let wanted_title = title.trim().to_lowercase();
     let mut best: Option<(u8, u32)> = None;
     for window in windows {
-        if window.is_minimized().unwrap_or(false) {
-            continue;
-        }
         let found_app = window.app_name().unwrap_or_default();
         if !super::accessibility::app_matches(app, &found_app) {
             continue;
@@ -282,11 +282,11 @@ pub fn focus_window(app: &str, title: &str) -> Result<(), String> {
         }
     }
     let (_, id) = best.ok_or_else(|| "focus_unavailable".to_string())?;
-    focus_id(id)
+    focus_id(id, app, title)
 }
 
 #[cfg(target_os = "linux")]
-fn focus_id(window: u32) -> Result<(), String> {
+fn focus_id(window: u32, app: &str, title: &str) -> Result<(), String> {
     use x11rb::connection::Connection;
     use x11rb::protocol::xproto::{ClientMessageEvent, ConnectionExt, EventMask};
     let (connection, screen) = x11rb::connect(None).map_err(|_| "focus_unavailable".to_string())?;
@@ -302,25 +302,107 @@ fn focus_id(window: u32) -> Result<(), String> {
         .send_event(false, root, EventMask::SUBSTRUCTURE_REDIRECT | EventMask::SUBSTRUCTURE_NOTIFY, event)
         .map_err(|_| "focus_unavailable".to_string())?;
     connection.flush().map_err(|_| "focus_unavailable".to_string())?;
-    Ok(())
-}
-
-#[cfg(windows)]
-fn focus_id(window: u32) -> Result<(), String> {
-    use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::WindowsAndMessaging::{IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow};
-    let hwnd = HWND(window as usize as *mut core::ffi::c_void);
-    unsafe {
-        if IsIconic(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+    // The window manager may ignore the request (focus-stealing prevention, a vanished
+    // window): confirm the foreground really changed before claiming it came back.
+    let wanted = title.trim().to_lowercase();
+    for attempt in 0..10 {
+        if attempt > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
         }
-        if SetForegroundWindow(hwnd).as_bool() { Ok(()) } else { Err("focus_unavailable".into()) }
+        if let Some(found) = foreground() {
+            let found_title = found.title.to_lowercase();
+            let title_ok = wanted.is_empty() || found_title == wanted || found_title.contains(&wanted) || wanted.contains(&found_title);
+            if super::accessibility::app_matches(app, &found.app) && title_ok {
+                return Ok(());
+            }
+        }
     }
+    Err("focus_unavailable".into())
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-fn focus_id(_window: u32) -> Result<(), String> {
+fn focus_id(_window: u32, _app: &str, _title: &str) -> Result<(), String> {
     Err("focus_unavailable".into())
+}
+
+#[cfg(windows)]
+pub fn focus_window(app: &str, title: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{HWND, LPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SW_RESTORE, SetForegroundWindow,
+        ShowWindow,
+    };
+    struct Search<'a> {
+        app: &'a str,
+        title: &'a str,
+        best: Option<(u8, HWND)>,
+    }
+    unsafe extern "system" fn visit(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let search = unsafe { &mut *(lparam as *mut Search<'_>) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let length = unsafe { GetWindowTextLengthW(hwnd) };
+        if length <= 0 {
+            return 1;
+        }
+        let mut buffer = vec![0u16; (length + 1) as usize];
+        let written = unsafe { GetWindowTextW(hwnd, buffer.as_mut_ptr(), buffer.len() as i32) };
+        if written <= 0 {
+            return 1;
+        }
+        let found_title = String::from_utf16_lossy(&buffer[..written as usize]).to_lowercase();
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        let found_app = unsafe { process_app_name(pid) }.unwrap_or_default();
+        if !super::accessibility::app_matches(search.app, &found_app) {
+            return 1;
+        }
+        let wanted = search.title.trim().to_lowercase();
+        let score = if !wanted.is_empty() && found_title == wanted {
+            3
+        } else if !wanted.is_empty() && found_title.contains(&wanted) {
+            2
+        } else {
+            1
+        };
+        if search.best.is_none_or(|(known, _)| score > known) {
+            search.best = Some((score, hwnd));
+        }
+        1
+    }
+    let mut search = Search { app, title, best: None };
+    unsafe {
+        EnumWindows(Some(visit), (&mut search as *mut Search<'_>) as LPARAM);
+    }
+    let (_, hwnd) = search.best.ok_or_else(|| "focus_unavailable".to_string())?;
+    unsafe {
+        if IsIconic(hwnd) != 0 {
+            ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd) != 0 { Ok(()) } else { Err("focus_unavailable".into()) }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn process_app_name(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buffer = [0u16; 1024];
+    let mut size = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buffer.as_mut_ptr(), &mut size) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || size == 0 {
+        return None;
+    }
+    let path = String::from_utf16_lossy(&buffer[..size as usize]);
+    let file = path.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(&path);
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    Some(stem.to_string())
 }
 
 #[cfg(test)]

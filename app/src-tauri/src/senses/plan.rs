@@ -133,8 +133,10 @@ impl PlanError {
 struct RawPlan {
     #[serde(default)]
     say: Option<String>,
+    /// Any JSON value is accepted, so a number like `0.9` still parses as a plan and simply
+    /// reads `not_sure`; only the exact string `sure` is trusted.
     #[serde(default)]
-    confidence: Option<String>,
+    confidence: Option<serde_json::Value>,
     #[serde(default)]
     actions: Vec<DesktopAction>,
 }
@@ -158,7 +160,7 @@ pub fn validate_plan(text: &str, image_w: u32, image_h: u32, screen_w: u32, scre
     if say.as_ref().is_some_and(|s| s.chars().count() > MAX_SAY_CHARS) {
         return Err(PlanError::new("bad_plan", "the note is too long"));
     }
-    let confidence = match raw.confidence.as_deref().map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+    let confidence = match raw.confidence.as_ref().and_then(serde_json::Value::as_str).map(str::trim).map(str::to_ascii_lowercase).as_deref() {
         Some("sure") => PlanConfidence::Sure,
         _ => PlanConfidence::NotSure,
     };
@@ -545,7 +547,10 @@ mod tests {
         let missing = image_plan(r#"{"actions":[{"action":"wait","ms":10}]}"#).unwrap();
         assert_eq!(missing.confidence, PlanConfidence::NotSure, "missing reads as the cautious word");
         let percent = image_plan(r#"{"confidence":"0.9","actions":[{"action":"wait","ms":10}]}"#).unwrap();
-        assert_eq!(percent.confidence, PlanConfidence::NotSure, "a percentage is never kept");
+        assert_eq!(percent.confidence, PlanConfidence::NotSure, "a percentage string is never kept");
+        let number =
+            image_plan(r#"{"confidence":0.9,"actions":[{"action":"wait","ms":10}]}"#).expect("a numeric confidence still makes a valid plan");
+        assert_eq!(number.confidence, PlanConfidence::NotSure, "a numeric percentage never fails the plan");
     }
 
     #[test]
