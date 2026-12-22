@@ -203,6 +203,23 @@ export interface SensesCapabilities {
   screen: boolean;
   camera: boolean;
   microphone: boolean;
+  accessibility: boolean;
+}
+
+/** The focused accessible control: app, role and name only, never its text. */
+export interface FocusedControlView {
+  app: string;
+  role: string;
+  name: string;
+}
+
+/** The memory-only typing context note: app, kind and counts only, never the text. */
+export interface ContextNoteView {
+  app: string;
+  kind: string;
+  words: number;
+  chars: number;
+  age_secs: number;
 }
 
 /** The Senses page's whole view of the shell's senses and desktop agent (D-042). */
@@ -220,6 +237,10 @@ export interface SensesView {
   last_glance: string | null;
   /** Movement-only camera presence while the camera sense is on; null when unknown or off. */
   presence: boolean | null;
+  /** The focused accessible control while the accessibility sense is on. */
+  focused_control: FocusedControlView | null;
+  /** The memory-only typing context note while fresh; never the field's text. */
+  context_note: ContextNoteView | null;
   privacy: boolean;
   desktop_control: boolean;
   desktop_listen: boolean;

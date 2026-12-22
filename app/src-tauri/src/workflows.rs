@@ -9,6 +9,7 @@
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::{info, warning};
+use crate::senses::accessibility::{self, ControlTarget, MAX_TEXT_CHARS};
 use buddy_core::workflow::{Workflow, WorkflowStep, Workflows};
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -227,8 +228,67 @@ async fn wait_for_app(state: &Arc<AppState>, expected: &str) -> Result<bool, ()>
     }
 }
 
+/// Waits for one accessible control to appear under the expected, allowed foreground
+/// application, then performs its semantic action (activate or text replacement) within the
+/// step timeout. The platform confirms the semantic event; no names or text are logged.
+async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
+    let started = Instant::now();
+    loop {
+        if state.workflows.should_stop() {
+            return Err("stopped");
+        }
+        let platform = state.senses.platform();
+        let probe_target = target.clone();
+        let check = tokio::task::spawn_blocking(move || -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            let Some(foreground) = platform.foreground() else { return Err("unknown_target") };
+            accessibility::guard_target(&foreground.app, &foreground.title)?;
+            if !accessibility::app_matches(&probe_target.app, &foreground.app) {
+                return Err("wrong_app");
+            }
+            platform.find_control(&probe_target)
+        })
+        .await;
+        match check {
+            Ok(Ok(Some(_))) => break,
+            Ok(Ok(None)) | Ok(Err("control_not_found")) => {
+                if started.elapsed() >= STEP_TIMEOUT {
+                    return Err("control_not_found");
+                }
+            }
+            Ok(Err(code)) => return Err(code),
+            Err(_) => return Err("accessibility_unavailable"),
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    let remaining = STEP_TIMEOUT.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err("step_timeout");
+    }
+    let platform = state.senses.platform();
+    let target = target.clone();
+    let typing = text.is_some();
+    let text = text.map(str::to_string);
+    let action = tokio::time::timeout(
+        remaining,
+        tokio::task::spawn_blocking(move || {
+            if let Some(text) = text { platform.set_control_text(&target, &text) } else { platform.activate_control(&target) }
+        }),
+    )
+    .await;
+    match action {
+        Ok(Ok(Ok(outcome))) => {
+            let expected = if typing { "text_set" } else { "activated" };
+            if outcome.event == expected { Ok(()) } else { Err("action_failed") }
+        }
+        Ok(Ok(Err(code))) => Err(code),
+        Ok(Err(_)) => Err("action_failed"),
+        Err(_) => Err("step_timeout"),
+    }
+}
+
 /// Replays one workflow: each OpenApp step launches and must come to the front; each Manual
-/// step waits for Continue or Abort; accessible steps fail visibly.
+/// step waits for Continue or Abort; each accessible step waits for its control and confirms
+/// its semantic event.
 pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
     let mut error: Option<String> = None;
     for (index, step) in workflow.steps.iter().enumerate() {
@@ -281,9 +341,21 @@ pub(crate) async fn run_replay(state: Arc<AppState>, workflow: Workflow) {
                 }
                 state.workflows.set_status(ReplayStatus::Running);
             }
-            WorkflowStep::Activate { .. } | WorkflowStep::TypeText { .. } => {
-                error = Some("accessibility_unavailable".into());
-                break;
+            WorkflowStep::Activate { app, frame, role, name } => {
+                state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
+                let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
+                if let Err(code) = run_accessible(&state, &target, None).await {
+                    error = Some(code.into());
+                    break;
+                }
+            }
+            WorkflowStep::TypeText { app, frame, role, name, text } => {
+                state.workflows.set_current(index as u32, step.clone(), ReplayStatus::Running);
+                let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
+                if let Err(code) = run_accessible(&state, &target, Some(text)).await {
+                    error = Some(code.into());
+                    break;
+                }
             }
         }
     }
@@ -344,7 +416,30 @@ pub(crate) fn clean_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>,
                 }
                 clean.push(WorkflowStep::Manual { app: app.to_string(), note: note.to_string() });
             }
-            WorkflowStep::Activate { .. } | WorkflowStep::TypeText { .. } => return Err("accessibility_unavailable"),
+            WorkflowStep::Activate { app, frame, role, name } => {
+                let target = ControlTarget { app, frame, role, name };
+                accessibility::validate_target(&target, false)?;
+                clean.push(WorkflowStep::Activate {
+                    app: target.app.trim().to_string(),
+                    frame: target.frame.trim().to_string(),
+                    role: target.role.trim().to_string(),
+                    name: target.name.trim().to_string(),
+                });
+            }
+            WorkflowStep::TypeText { app, frame, role, name, text } => {
+                let target = ControlTarget { app, frame, role, name };
+                accessibility::validate_target(&target, true)?;
+                if text.is_empty() || text.chars().count() > MAX_TEXT_CHARS {
+                    return Err("invalid_request");
+                }
+                clean.push(WorkflowStep::TypeText {
+                    app: target.app.trim().to_string(),
+                    frame: target.frame.trim().to_string(),
+                    role: target.role.trim().to_string(),
+                    name: target.name.trim().to_string(),
+                    text,
+                });
+            }
         }
     }
     if clean.iter().all(|step| matches!(step, WorkflowStep::OpenApp { .. })) {
@@ -365,19 +460,24 @@ pub(crate) fn clean_steps(steps: Vec<WorkflowStep>) -> Result<Vec<WorkflowStep>,
 }
 
 /// Validates a replay request and starts it in the background. Returns the stable error code
-/// the interface words (`unknown_workflow`, `accessibility_unavailable`, `privacy_on`,
-/// `desktop_sense_off`, `workflow_busy`).
+/// the interface words (`unknown_workflow`, `accessibility_off`, `accessibility_unavailable`,
+/// `privacy_on`, `desktop_sense_off`, `workflow_busy`).
 pub(crate) fn begin_replay(state: &Arc<AppState>, id: u64) -> Result<Workflow, &'static str> {
     let workflow = state.life.workflow(id).ok_or("unknown_workflow")?;
-    if Workflows::needs_accessibility(&workflow) {
-        return Err("accessibility_unavailable");
-    }
     let settings = state.life.settings();
     if settings.privacy_mode {
         return Err("privacy_on");
     }
     if !settings.senses.desktop {
         return Err("desktop_sense_off");
+    }
+    if Workflows::needs_accessibility(&workflow) {
+        if !settings.senses.accessibility {
+            return Err("accessibility_off");
+        }
+        if !state.senses.platform().accessibility_available() {
+            return Err("accessibility_unavailable");
+        }
     }
     if !state.workflows.begin(&workflow) {
         return Err("workflow_busy");
@@ -627,6 +727,67 @@ mod tests {
         }
     }
 
+    /// A fake accessibility edge for replay tests: a foreground window, zero or more
+    /// controls, and the actions performed.
+    struct AccessPlatform {
+        foreground: Mutex<Foreground>,
+        controls: Vec<accessibility::AccessibleControl>,
+        available: bool,
+        activated: Mutex<Vec<ControlTarget>>,
+        typed: Mutex<Vec<(ControlTarget, String)>>,
+    }
+
+    impl AccessPlatform {
+        fn new(app: &str, title: &str, controls: Vec<accessibility::AccessibleControl>) -> Arc<AccessPlatform> {
+            Arc::new(AccessPlatform {
+                foreground: Mutex::new(Foreground { app: app.into(), title: title.into() }),
+                controls,
+                available: true,
+                activated: Mutex::new(Vec::new()),
+                typed: Mutex::new(Vec::new()),
+            })
+        }
+    }
+
+    impl Platform for AccessPlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            Some(self.foreground.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+        fn accessibility_available(&self) -> bool {
+            self.available
+        }
+        fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            Ok(self.controls.first().cloned())
+        }
+        fn find_control(&self, target: &ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+            Ok(self.controls.iter().find(|control| accessibility::target_matches(control, target)).cloned())
+        }
+        fn activate_control(&self, target: &ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
+            self.activated.lock().unwrap_or_else(|p| p.into_inner()).push(target.clone());
+            Ok(accessibility::ControlOutcome { event: "activated" })
+        }
+        fn set_control_text(&self, target: &ControlTarget, text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
+            self.typed.lock().unwrap_or_else(|p| p.into_inner()).push((target.clone(), text.to_string()));
+            Ok(accessibility::ControlOutcome { event: "text_set" })
+        }
+    }
+
     async fn wait_idle(state: &AppState) {
         for _ in 0..200 {
             if !state.workflows.is_active() {
@@ -656,7 +817,7 @@ mod tests {
     }
 
     #[test]
-    fn an_app_only_routine_needs_two_distinct_apps_and_accessibility_steps_are_refused() {
+    fn an_app_only_routine_needs_two_distinct_apps_and_accessible_steps_are_validated() {
         assert_eq!(clean_steps(vec![WorkflowStep::OpenApp { app: "terminal".into() }]).unwrap_err(), "workflow_too_short");
         assert_eq!(
             clean_steps(vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "terminal".into() },]).unwrap_err(),
@@ -675,18 +836,56 @@ mod tests {
             .len(),
             2
         );
-        assert_eq!(
-            clean_steps(vec![
-                WorkflowStep::OpenApp { app: "editor".into() },
-                WorkflowStep::Activate { app: "editor".into(), frame: "f".into(), role: "button".into(), name: "Save".into() },
-            ])
-            .unwrap_err(),
-            "accessibility_unavailable"
-        );
+        let accessible = clean_steps(vec![
+            WorkflowStep::OpenApp { app: "editor".into() },
+            WorkflowStep::Activate { app: "editor".into(), frame: "Notes".into(), role: "button".into(), name: "Save".into() },
+            WorkflowStep::TypeText { app: "editor".into(), frame: "Notes".into(), role: "text".into(), name: "Title".into(), text: "Morning".into() },
+        ])
+        .unwrap();
+        assert_eq!(accessible.len(), 3);
+        assert!(matches!(accessible[1], WorkflowStep::Activate { .. }));
+        assert!(matches!(&accessible[2], WorkflowStep::TypeText { text, .. } if text == "Morning"));
         assert_eq!(
             clean_steps(vec![
                 WorkflowStep::Manual { app: "editor".into(), note: "x".repeat(241) },
                 WorkflowStep::Manual { app: "editor".into(), note: "Done".into() },
+            ])
+            .unwrap_err(),
+            "invalid_request"
+        );
+        // Passwords are refused at save time, and an empty or oversized field is invalid.
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::OpenApp { app: "editor".into() },
+                WorkflowStep::TypeText {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "password text".into(),
+                    name: "Password".into(),
+                    text: "secret".into(),
+                },
+            ])
+            .unwrap_err(),
+            "invalid_request"
+        );
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::OpenApp { app: "editor".into() },
+                WorkflowStep::Activate { app: "editor".into(), frame: "Notes".into(), role: "button".into(), name: " ".into() },
+            ])
+            .unwrap_err(),
+            "invalid_request"
+        );
+        assert_eq!(
+            clean_steps(vec![
+                WorkflowStep::OpenApp { app: "editor".into() },
+                WorkflowStep::TypeText {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "text".into(),
+                    name: "Title".into(),
+                    text: "x".repeat(2001),
+                },
             ])
             .unwrap_err(),
             "invalid_request"
@@ -761,6 +960,96 @@ mod tests {
         assert_eq!(saved[0].successes, 1);
         assert_eq!(saved[0].failures, 0);
         assert!(saved[0].last_run.is_some());
+    }
+
+    #[tokio::test]
+    async fn accessible_steps_need_the_sense_and_replay_with_verified_events() {
+        let (_dir, state) = state();
+        let saved = save_in(
+            &state,
+            "Accessible",
+            vec![
+                WorkflowStep::Activate { app: "editor".into(), frame: "Notes".into(), role: "button".into(), name: "Save".into() },
+                WorkflowStep::TypeText {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "text".into(),
+                    name: "Title".into(),
+                    text: "Morning notes".into(),
+                },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+
+        // The accessibility sense is off by default; the replay refuses before starting.
+        assert_eq!(start_replay(&state, id).unwrap_err().code, "accessibility_off");
+        state.life.update_settings(|s| s.senses.accessibility = true).unwrap();
+        // A sense on a machine without an accessibility tree refuses visibly.
+        let mut unavailable = AccessPlatform::new("editor", "Notes", Vec::new());
+        Arc::get_mut(&mut unavailable).expect("sole owner").available = false;
+        state.senses.set_platform(unavailable);
+        assert_eq!(start_replay(&state, id).unwrap_err().code, "accessibility_unavailable");
+
+        let controls = vec![
+            accessibility::AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "button".into(),
+                name: "Save".into(),
+                editable: false,
+                secure: false,
+                text: None,
+            },
+            accessibility::AccessibleControl {
+                app: "editor".into(),
+                frame: "Notes".into(),
+                role: "text".into(),
+                name: "Title".into(),
+                editable: true,
+                secure: false,
+                text: Some("".into()),
+            },
+        ];
+        let platform = AccessPlatform::new("editor", "Notes", controls);
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        start_replay(&state, id).unwrap();
+        wait_idle(&state).await;
+        let finished = state.workflows.replay();
+        assert_eq!(finished.status, ReplayStatus::Done, "{:?}", finished.error);
+        assert_eq!(finished.error, None);
+        let activated = platform.activated.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(activated.len(), 1);
+        assert_eq!((activated[0].role.as_str(), activated[0].name.as_str()), ("button", "Save"));
+        let typed = platform.typed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert_eq!(typed.len(), 1);
+        assert_eq!((typed[0].0.name.as_str(), typed[0].1.as_str()), ("Title", "Morning notes"));
+        assert_eq!(view(&state).workflows[0].successes, 1);
+    }
+
+    #[tokio::test]
+    async fn an_accessible_replay_refuses_a_sensitive_foreground_and_a_missing_control() {
+        let (_dir, state) = state();
+        state.life.update_settings(|s| s.senses.accessibility = true).unwrap();
+        let saved = save_in(
+            &state,
+            "Blocked",
+            vec![
+                WorkflowStep::Activate { app: "editor".into(), frame: "Terminal".into(), role: "button".into(), name: "Save".into() },
+                WorkflowStep::Activate { app: "editor".into(), frame: "Terminal".into(), role: "button".into(), name: "Cancel".into() },
+            ],
+        )
+        .unwrap();
+        let id = saved.workflows[0].id;
+        // A terminal in front is refused by the sensitive-target gate even if a control name matches.
+        let platform = AccessPlatform::new("gnome-terminal", "Terminal", vec![]);
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        start_replay(&state, id).unwrap();
+        wait_idle(&state).await;
+        let failed = state.workflows.replay();
+        assert_eq!(failed.status, ReplayStatus::Failed);
+        assert_eq!(failed.error.as_deref(), Some("blocked_target"));
+        assert!(platform.activated.lock().unwrap().is_empty(), "nothing was activated");
     }
 
     #[tokio::test]

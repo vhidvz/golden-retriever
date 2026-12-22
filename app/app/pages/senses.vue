@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   api,
   errorCode,
+  type ContextNoteView,
   type DesktopAction,
   type SenseModelChoice,
   type SenseSource,
@@ -25,7 +26,6 @@ let pollTimer: number | undefined;
 let lastEscape = 0;
 
 const sources: SenseSource[] = ["system", "desktop", "window_titles", "screen", "camera", "microphone", "accessibility", "context", "glances"];
-const notBuilt: SenseSource[] = ["accessibility", "context"];
 const activeStates = ["thinking", "awaiting_approval", "executing"] as const;
 
 const working = computed(() => !!view.value && (activeStates as readonly string[]).includes(view.value.state));
@@ -79,6 +79,18 @@ const systemLoad = computed(() => {
 
 function errorText(code: string): string {
   return t.value.senses.errors[code] ?? t.value.errors[code] ?? t.value.errors.internal ?? code;
+}
+
+/** The memory-only typing note in words: app, kind and counts, never the text. */
+function contextLine(note: ContextNoteView): string {
+  const kind = t.value.senses.accessibilityContext.kinds[note.kind] ?? note.kind;
+  return fill(t.value.senses.accessibilityContext.contextLine, {
+    app: note.app,
+    kind,
+    words: formatNumber(lang.value, note.words),
+    chars: formatNumber(lang.value, note.chars),
+    age: fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, note.age_secs) }),
+  });
 }
 
 function modelLabel(choice: SenseModelChoice): string {
@@ -305,7 +317,6 @@ onUnmounted(() => {
           <div class="grow">
             <strong>{{ t.senses.senses[source] }}</strong>
             <p class="muted small">{{ t.senses.senseHints[source] }}</p>
-            <p v-if="notBuilt.includes(source)" class="muted small">{{ t.senses.notBuilt }}</p>
           </div>
           <label class="inline">
             <input
@@ -329,6 +340,8 @@ onUnmounted(() => {
         <dd>{{ view.capabilities.camera ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
         <dt>{{ t.senses.availability.microphone }}</dt>
         <dd>{{ view.capabilities.microphone ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
+        <dt>{{ t.senses.availability.accessibility }}</dt>
+        <dd>{{ view.capabilities.accessibility ? t.senses.availability.available : t.senses.availability.unavailable }}</dd>
       </dl>
       <p v-if="view.audio_active" class="small muted">
         {{ t.senses.control.audioLevel }}: {{ formatPercent(lang, view.audio_level) }}
@@ -346,6 +359,22 @@ onUnmounted(() => {
         <dt>{{ t.senses.systemReading.loadLabel }}</dt>
         <dd>{{ systemLoad }}</dd>
       </dl>
+    </section>
+
+    <section class="card">
+      <h2>{{ t.senses.accessibilityContext.title }}</h2>
+      <p class="muted small">{{ t.senses.accessibilityContext.note }}</p>
+      <h3>{{ t.senses.accessibilityContext.focusedTitle }}</h3>
+      <p v-if="!view.senses.accessibility || view.privacy" class="muted">{{ t.senses.accessibilityContext.focusedOff }}</p>
+      <p v-else-if="view.focused_control" dir="auto">
+        {{ view.focused_control.app }} · {{ view.focused_control.role }} · {{ view.focused_control.name }}
+      </p>
+      <p v-else class="muted">{{ t.senses.accessibilityContext.focusedNone }}</p>
+      <h3>{{ t.senses.accessibilityContext.contextTitle }}</h3>
+      <p v-if="!view.senses.context || view.privacy" class="muted">{{ t.senses.accessibilityContext.contextOff }}</p>
+      <p v-else-if="view.context_note" dir="auto">{{ contextLine(view.context_note) }}</p>
+      <p v-else class="muted">{{ t.senses.accessibilityContext.contextNone }}</p>
+      <button :disabled="busy" @click="clearObservations">{{ t.senses.accessibilityContext.clear }}</button>
     </section>
 
     <section class="card">

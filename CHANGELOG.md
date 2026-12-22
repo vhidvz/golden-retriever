@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Accessibility and typing context: a focused control, a memory-only note, and Linux and Windows readers. @vhidvz
+- Workflows can activate a control or type into a field, and confirm each action on replay. @vhidvz
 - Home is a portrait of him: his name large, needs in plain words, three sidebar groups and his face as the mark. @vhidvz
 - The last undo is kept across restarts, so a move or note can be taken back after reopening the app. @vhidvz
 - Talk lets a local model propose one of your helpers, shows its exact command, and runs it only on your Run. @vhidvz
@@ -116,6 +118,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
+- Context reads only a focused editable non-secure field, keeps app/kind/counts only, and refuses sensitive windows. @vhidvz
 - An export never carries the permissions, an approved command, a notice card or the last undo. @vhidvz
 - A cancelled skill or helper approval is withdrawn at once and can no longer run later. @vhidvz
 - Setting a skill to Deny stops an open confirmation and a waiting card at once. @vhidvz

@@ -289,7 +289,8 @@ async fn run_inner(
         {
             images.push(camera.jpeg_base64);
         }
-        let base_prompt = build_prompt(request, round, &history, &screen, images.len() > 1, foreground.as_ref(), settings.senses.window_titles);
+        let titles_allowed = settings.senses.window_titles && settings.senses.desktop;
+        let base_prompt = build_prompt(request, round, &history, &screen, images.len() > 1, foreground.as_ref(), titles_allowed);
         let mut prompt = base_prompt.clone();
         let mut plan = None;
         for attempt in 1..=2 {

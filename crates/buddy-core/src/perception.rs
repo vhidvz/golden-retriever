@@ -8,6 +8,20 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// How long the memory-only context note is kept (FR-SENSE-6).
+pub const CONTEXT_TTL_SECS: f64 = 120.0;
+
+/// The typing context note: what an editable field is roughly about, never its text. Kept in
+/// memory only, bounded, and cleared by privacy mode and the Clear button.
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
+pub struct ContextReport {
+    pub app: String,
+    pub kind: String,
+    pub words: u32,
+    pub chars: u32,
+    pub age_secs: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Senses {

@@ -5,6 +5,7 @@
 //! audio and the agent loop are isolated here. Model calls go only through the existing
 //! routes (local runtime or the configured model gateway); no other service is used.
 
+pub mod accessibility;
 pub mod agent;
 pub mod audio;
 pub mod capture;
@@ -68,6 +69,15 @@ pub struct SensesCapabilities {
     pub screen: bool,
     pub camera: bool,
     pub microphone: bool,
+    pub accessibility: bool,
+}
+
+/// The focused control as the Senses page shows it: app, role and name only, never its text.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct FocusedControlView {
+    pub app: String,
+    pub role: String,
+    pub name: String,
 }
 
 /// The system sense as the Senses page shows it: a short reading, never content.
@@ -97,6 +107,10 @@ pub struct SensesView {
     pub last_glance: Option<String>,
     /// Movement-only camera presence while the camera sense is on; unknown otherwise.
     pub presence: Option<bool>,
+    /// The focused accessible control while the accessibility sense is on; never its text.
+    pub focused_control: Option<FocusedControlView>,
+    /// The memory-only typing context note while fresh; never the field's text.
+    pub context_note: Option<buddy_core::perception::ContextReport>,
     pub privacy: bool,
     pub desktop_control: bool,
     pub desktop_listen: bool,
@@ -146,6 +160,26 @@ pub trait Platform: Send + Sync {
     fn presence_grid(&self) -> Result<Vec<f32>, String> {
         Err("camera unavailable".into())
     }
+    /// Whether an accessibility tree can be read and operated (FR-SENSE-6).
+    fn accessibility_available(&self) -> bool {
+        false
+    }
+    /// The focused accessible control, read only while the caller has checked its senses.
+    fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        Err("accessibility_unavailable")
+    }
+    /// A control by its semantic locator (app, frame, role, name).
+    fn find_control(&self, _target: &accessibility::ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        Err("accessibility_unavailable")
+    }
+    /// Performs the control's semantic activate/press/toggle/select action.
+    fn activate_control(&self, _target: &accessibility::ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
+        Err("accessibility_unavailable")
+    }
+    /// Replaces an editable control's text and confirms insertion.
+    fn set_control_text(&self, _target: &accessibility::ControlTarget, _text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
+        Err("accessibility_unavailable")
+    }
 }
 
 pub struct RealPlatform;
@@ -180,6 +214,21 @@ impl Platform for RealPlatform {
     }
     fn camera_available(&self) -> bool {
         capture::camera_available()
+    }
+    fn accessibility_available(&self) -> bool {
+        accessibility::available()
+    }
+    fn focused_control(&self) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        accessibility::focused_control()
+    }
+    fn find_control(&self, target: &accessibility::ControlTarget) -> Result<Option<accessibility::AccessibleControl>, &'static str> {
+        accessibility::find_control(target)
+    }
+    fn activate_control(&self, target: &accessibility::ControlTarget) -> Result<accessibility::ControlOutcome, &'static str> {
+        accessibility::activate(target)
+    }
+    fn set_control_text(&self, target: &accessibility::ControlTarget, text: &str) -> Result<accessibility::ControlOutcome, &'static str> {
+        accessibility::set_text(target, text)
     }
 }
 
@@ -288,6 +337,7 @@ pub struct SensesHost {
     hardware: Mutex<Option<(Instant, SensesCapabilities)>>,
     system: Mutex<system::SystemReading>,
     presence: Mutex<Option<bool>>,
+    focused_control: Mutex<Option<FocusedControlView>>,
     next_task: AtomicU64,
 }
 
@@ -304,6 +354,7 @@ impl SensesHost {
             hardware: Mutex::new(None),
             system: Mutex::new(system::SystemReading::unavailable()),
             presence: Mutex::new(None),
+            focused_control: Mutex::new(None),
             next_task: AtomicU64::new(1),
         })
     }
@@ -332,6 +383,19 @@ impl SensesHost {
 
     pub fn set_presence(&self, present: Option<bool>) {
         *self.presence.lock().unwrap_or_else(|p| p.into_inner()) = present;
+    }
+
+    /// The last focused accessible control reading while the accessibility sense is on.
+    pub fn focused_control(&self) -> Option<FocusedControlView> {
+        self.focused_control.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_focused_control(&self, control: Option<FocusedControlView>) {
+        *self.focused_control.lock().unwrap_or_else(|p| p.into_inner()) = control;
+    }
+
+    pub fn clear_focused_control(&self) {
+        *self.focused_control.lock().unwrap_or_else(|p| p.into_inner()) = None;
     }
 
     #[cfg(test)]
@@ -579,12 +643,21 @@ impl SensesHost {
         let stale = guard.as_ref().is_none_or(|(at, _)| at.elapsed() > Duration::from_secs(30));
         if refresh || stale {
             let platform = self.platform();
-            let caps =
-                SensesCapabilities { screen: platform.screen_available(), camera: platform.camera_available(), microphone: self.audio_available() };
+            let caps = SensesCapabilities {
+                screen: platform.screen_available(),
+                camera: platform.camera_available(),
+                microphone: self.audio_available(),
+                accessibility: platform.accessibility_available(),
+            };
             *guard = Some((Instant::now(), caps.clone()));
             return caps;
         }
-        guard.as_ref().map(|(_, caps)| caps.clone()).unwrap_or(SensesCapabilities { screen: false, camera: false, microphone: false })
+        guard.as_ref().map(|(_, caps)| caps.clone()).unwrap_or(SensesCapabilities {
+            screen: false,
+            camera: false,
+            microphone: false,
+            accessibility: false,
+        })
     }
 
     fn push_utterance(&self, wav: Vec<u8>) {
@@ -629,6 +702,12 @@ impl SensesHost {
         let settings = self.life.settings();
         if settings.privacy_mode || !settings.senses.system {
             self.clear_system_reading();
+        }
+        if settings.privacy_mode || !settings.senses.desktop || !settings.senses.accessibility {
+            self.clear_focused_control();
+        }
+        if settings.privacy_mode || !settings.senses.desktop || !settings.senses.context {
+            self.life.clear_context_note();
         }
         if settings.privacy_mode || !settings.desktop_control {
             let has_task = {

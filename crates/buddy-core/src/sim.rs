@@ -7,7 +7,7 @@ use crate::model::{self, Activity, Body, Identity, Life, Settings};
 use crate::mood::Mood;
 use crate::needs::Needs;
 use crate::patterns::Patterns;
-use crate::perception::Stimulus;
+use crate::perception::{CONTEXT_TTL_SECS, ContextReport, Stimulus};
 use crate::personality::{Personality, drift};
 use crate::proto::StateMsg;
 use crate::rng::Rng;
@@ -256,6 +256,9 @@ pub struct Sim {
     /// The last debounced semantic typing report: when, a local kind, and word count.
     /// The text itself never reaches the simulation.
     typing: Option<(f64, String, u32)>,
+    /// The memory-only context note: when, app, semantic kind, words and characters. Never
+    /// the text itself; expires after 120 seconds and privacy mode clears it (FR-SENSE-6).
+    context_note: Option<(f64, String, String, u32, u32)>,
     /// A work burst ended; he has not yet looked up from it.
     typing_look_pending: bool,
     /// When a learned routine last earned a greeting, so it stays a greeting.
@@ -327,6 +330,7 @@ impl Sim {
             last_startle: f64::NEG_INFINITY,
             glimpse: None,
             typing: None,
+            context_note: None,
             typing_look_pending: false,
             last_routine_greet: f64::NEG_INFINITY,
             training: mind.training,
@@ -1390,7 +1394,13 @@ impl Sim {
     pub fn clear_observations(&mut self) {
         self.glimpse = None;
         self.typing = None;
+        self.context_note = None;
         self.typing_look_pending = false;
+    }
+
+    /// Forgets only the context note, when the context sense or the desktop sense turns off.
+    pub fn clear_context_note(&mut self) {
+        self.context_note = None;
     }
 
     /// The screen glance summary while it is fresh: kept for 300 seconds at most (FR-SENSE-3).
@@ -1398,10 +1408,23 @@ impl Sim {
         self.glimpse.as_ref().filter(|(at, _)| now - at < GLANCE_TTL_SECS).map(|(_, what)| what.clone())
     }
 
+    /// The memory-only context note while it is fresh: kept for 120 seconds at most (FR-SENSE-6).
+    pub fn last_context(&self, now: f64) -> Option<ContextReport> {
+        self.context_note.as_ref().filter(|(at, ..)| now - at < CONTEXT_TTL_SECS).map(|(at, app, kind, words, chars)| ContextReport {
+            app: app.clone(),
+            kind: kind.clone(),
+            words: *words,
+            chars: *chars,
+            age_secs: (now - at).max(0.0).floor() as u64,
+        })
+    }
+
     /// Takes in something perceived. Ignored unless that sense is allowed and privacy mode is off.
     pub fn sense(&mut self, stimulus: Stimulus, now: f64) -> Vec<Output> {
         let allowed = self.settings.senses.get(stimulus.source()) == Some(true)
-            && (!matches!(stimulus, Stimulus::Glimpse { .. }) || (self.settings.senses.glances && self.settings.senses.screen));
+            && (!matches!(stimulus, Stimulus::Glimpse { .. }) || (self.settings.senses.glances && self.settings.senses.screen))
+            // FR-SENSE-8: the context path never reports while the desktop sense is off.
+            && (!matches!(stimulus, Stimulus::Typing { .. }) || self.settings.senses.desktop);
         if self.settings.privacy_mode || !allowed {
             if matches!(stimulus, Stimulus::Focus { .. }) {
                 self.patterns.pause();
@@ -1497,10 +1520,11 @@ impl Sim {
                 }
             }
             Stimulus::Load(level) => self.load = level,
-            Stimulus::Typing { kind, words, .. } => {
+            Stimulus::Typing { app, kind, words, chars } => {
                 // He knows only that you are typing, roughly what kind of thing, and
                 // for how long. The text stays in the daemon's short-lived note.
-                self.typing = Some((now, kind, words));
+                self.typing = Some((now, kind.clone(), words));
+                self.context_note = Some((now, app, kind, words, chars));
                 self.typing_look_pending = true;
                 self.busy += (1.0 - self.busy) * 0.25;
             }
@@ -1992,6 +2016,36 @@ mod tests {
             "a standing yes turns the next offer into an action: {second:?}"
         );
         assert_ne!(s.activity(), Activity::Invite, "he does not wait for an answer");
+    }
+
+    #[test]
+    fn the_context_note_is_bounded_expires_and_needs_context_and_desktop() {
+        let mut s = sim(0);
+        s.settings.senses.desktop = true;
+        s.settings.senses.context = true;
+        let typing = || Stimulus::Typing { app: "editor".into(), kind: "code".into(), words: 4, chars: 20 };
+        assert!(s.sense(typing(), 1.0).is_empty());
+        let note = s.last_context(2.0).expect("a fresh note");
+        assert_eq!((note.app.as_str(), note.kind.as_str(), note.words, note.chars), ("editor", "code", 4, 20));
+        let note = s.last_context(60.0).expect("still fresh inside two minutes");
+        assert_eq!(note.age_secs, 59, "the age counts from the last report");
+        assert!(s.last_context(121.0).is_none(), "kept for 120 seconds at most");
+
+        // Desktop off: the context path reports nothing (FR-SENSE-8).
+        s.clear_context_note();
+        s.settings.senses.desktop = false;
+        s.sense(typing(), 130.0);
+        assert!(s.last_context(131.0).is_none(), "no context while the desktop sense is off");
+        s.settings.senses.desktop = true;
+        // Context off: nothing either.
+        s.settings.senses.context = false;
+        s.sense(typing(), 140.0);
+        assert!(s.last_context(141.0).is_none(), "no context while the context sense is off");
+        s.settings.senses.context = true;
+        s.sense(typing(), 150.0);
+        assert!(s.last_context(151.0).is_some());
+        s.apply(Command::Privacy(true), 152.0);
+        assert!(s.last_context(152.0).is_none(), "privacy clears the context note");
     }
 
     #[test]

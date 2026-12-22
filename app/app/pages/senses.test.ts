@@ -61,6 +61,8 @@ const BASE: SensesView = {
   system: { idle_secs: null, locked: null, load_percent: null },
   last_glance: null,
   presence: null,
+  focused_control: null,
+  context_note: null,
   privacy: false,
   desktop_control: false,
   desktop_listen: false,
@@ -78,7 +80,7 @@ const BASE: SensesView = {
   audio_level: 0,
   audio_active: false,
   audio_error: null,
-  capabilities: { screen: true, camera: false, microphone: true },
+  capabilities: { screen: true, camera: false, microphone: true, accessibility: true },
   vision_models: [{ route: "local", model: "gemma4:e4b" }],
   audio_models: [{ route: "local", model: "gemma4:e2b" }],
 };
@@ -155,7 +157,7 @@ describe("Senses", () => {
     const rows = section.findAll(".known li");
     expect(rows).toHaveLength(9);
     expect(section.text()).toContain("Screen");
-    expect(section.text()).toContain("Not built yet");
+    expect(section.text()).not.toContain("Not built yet");
     const screen = rows.find((row) => row.text().includes("Look at the screen on request"))!;
     expect((screen.find("input[type='checkbox']").element as HTMLInputElement).checked).toBe(false);
     expect(card(wrapper, "Hardware").text()).toContain("Unavailable");
@@ -292,6 +294,35 @@ describe("Senses", () => {
     expect(wrapper.text()).toContain("نوشتن: hello");
     wrapper.unmount();
     await setLanguage("English");
+  });
+
+  it("shows the focused control and typing context without any text and clears the notes", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      senses: { ...BASE.senses, accessibility: true, context: true },
+      focused_control: { app: "editor", role: "text", name: "Title" },
+      context_note: { app: "editor", kind: "url", words: 1, chars: 24, age_secs: 3 },
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+
+    const section = card(wrapper, "Accessibility and context");
+    expect(section.text()).toContain("editor · text · Title");
+    expect(section.text()).toContain("editor · a link · 1 words · 24 characters · 3 s ago");
+    expect(section.text()).toContain("the text is never stored");
+    await section.find("button").trigger("click");
+    await flushPromises();
+    expect(apiMock.sensesClearObservations).toHaveBeenCalledTimes(1);
+    wrapper.unmount();
+
+    // Off or privacy mode shows the honest off state instead of a stale reading.
+    apiMock.sensesState.mockResolvedValue({ ...BASE, focused_control: null, context_note: null });
+    const off = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const offCard = card(off, "Accessibility and context");
+    expect(offCard.text()).toContain("Not reporting while the sense or privacy is off.");
+    expect(off.text()).not.toContain("Not built yet");
+    off.unmount();
   });
 
   it("shows movement-only camera presence while the camera sense is on", async () => {

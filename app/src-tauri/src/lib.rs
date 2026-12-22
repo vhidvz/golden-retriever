@@ -338,6 +338,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::spawn(senses::commands::system_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::glance_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::presence_loop(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::accessibility_loop(Arc::clone(&state)));
     // Connect the enabled MCP servers in the background; a server that is down never delays
     // the panel, his life or a local answer.
     let mcp_state = Arc::clone(&state);

@@ -4,7 +4,8 @@ import { api, errorCode, type ReplayView, type Workflow, type WorkflowStep, type
 import { fill, formatDate, formatNumber, formatTime } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
-type BuilderStep = { kind: "open_app" | "manual"; app: string; note: string };
+type BuilderKind = "open_app" | "activate" | "type_text" | "manual";
+type BuilderStep = { kind: BuilderKind; app: string; frame: string; role: string; name: string; text: string; note: string };
 
 const { lang, t } = useI18n();
 
@@ -14,10 +15,8 @@ const error = ref<string | null>(null);
 const busy = ref(false);
 const recordingName = ref("");
 const builderName = ref("");
-const builderSteps = ref<BuilderStep[]>([
-  { kind: "open_app", app: "", note: "" },
-  { kind: "manual", app: "", note: "" },
-]);
+const blankStep = (kind: BuilderKind): BuilderStep => ({ kind, app: "", frame: "", role: "", name: "", text: "", note: "" });
+const builderSteps = ref<BuilderStep[]>([blankStep("open_app"), blankStep("manual")]);
 const confirmingDelete = ref<number | null>(null);
 const editingId = ref<number | null>(null);
 let timer: number | undefined;
@@ -121,7 +120,7 @@ function cancelRecording(): void {
 
 function addStep(): void {
   if (!canAddStep.value) return;
-  builderSteps.value.push({ kind: "manual", app: "", note: "" });
+  builderSteps.value.push(blankStep("manual"));
 }
 
 function removeStep(index: number): void {
@@ -132,24 +131,35 @@ function removeStep(index: number): void {
 function resetBuilder(): void {
   editingId.value = null;
   builderName.value = "";
-  builderSteps.value = [
-    { kind: "open_app", app: "", note: "" },
-    { kind: "manual", app: "", note: "" },
-  ];
+  builderSteps.value = [blankStep("open_app"), blankStep("manual")];
 }
 
 function startEdit(workflow: Workflow): void {
-  if (workflow.steps.some((step) => step.kind === "activate" || step.kind === "type_text")) {
-    error.value = errorText("accessibility_unavailable");
-    return;
-  }
   editingId.value = workflow.id;
   builderName.value = workflow.name;
-  builderSteps.value = workflow.steps.map((step) =>
-    step.kind === "manual"
-      ? { kind: "manual", app: step.app, note: step.note }
-      : { kind: "open_app", app: step.app, note: "" },
-  );
+  builderSteps.value = workflow.steps.map((step) => {
+    const mapped = blankStep(step.kind);
+    mapped.app = step.app;
+    switch (step.kind) {
+      case "manual":
+        mapped.note = step.note;
+        break;
+      case "activate":
+        mapped.frame = step.frame;
+        mapped.role = step.role;
+        mapped.name = step.name;
+        break;
+      case "type_text":
+        mapped.frame = step.frame;
+        mapped.role = step.role;
+        mapped.name = step.name;
+        mapped.text = step.text;
+        break;
+      case "open_app":
+        break;
+    }
+    return mapped;
+  });
   error.value = null;
 }
 
@@ -159,11 +169,25 @@ function cancelEdit(): void {
 }
 
 function saveRoutine(): void {
-  const steps: WorkflowStep[] = builderSteps.value.map((step) =>
-    step.kind === "open_app"
-      ? { kind: "open_app", app: step.app.trim() }
-      : { kind: "manual", app: step.app.trim(), note: step.note.trim() },
-  );
+  const steps: WorkflowStep[] = builderSteps.value.map((step) => {
+    switch (step.kind) {
+      case "open_app":
+        return { kind: "open_app", app: step.app.trim() };
+      case "activate":
+        return { kind: "activate", app: step.app.trim(), frame: step.frame.trim(), role: step.role.trim(), name: step.name.trim() };
+      case "type_text":
+        return {
+          kind: "type_text",
+          app: step.app.trim(),
+          frame: step.frame.trim(),
+          role: step.role.trim(),
+          name: step.name.trim(),
+          text: step.text,
+        };
+      case "manual":
+        return { kind: "manual", app: step.app.trim(), note: step.note.trim() };
+    }
+  });
   const editing = editingId.value;
   const work = editing === null
     ? api.workflowSave(builderName.value, steps)
@@ -294,7 +318,7 @@ onUnmounted(() => {
     <div class="card">
       <h2>{{ editingId === null ? t.workflows.builder.title : t.workflows.builder.editTitle }}</h2>
       <p class="muted small">{{ t.workflows.builder.intro }}</p>
-      <p class="muted small">{{ t.workflows.builder.accessibility }}</p>
+      <p class="muted small">{{ t.workflows.builder.accessibleHint }}</p>
 
       <div class="arg-field">
         <label for="workflow-builder-name">{{ t.workflows.builder.nameLabel }}</label>
@@ -312,6 +336,8 @@ onUnmounted(() => {
         <label :for="`workflow-step-kind-${index}`">{{ t.workflows.builder.kindLabel }}</label>
         <select :id="`workflow-step-kind-${index}`" v-model="step.kind">
           <option value="open_app">{{ t.workflows.builder.openApp }}</option>
+          <option value="activate">{{ t.workflows.builder.activate }}</option>
+          <option value="type_text">{{ t.workflows.builder.typeText }}</option>
           <option value="manual">{{ t.workflows.builder.manual }}</option>
         </select>
         <label :for="`workflow-step-app-${index}`">{{ t.workflows.builder.appLabel }}</label>
@@ -322,6 +348,44 @@ onUnmounted(() => {
           maxlength="120"
           :placeholder="t.workflows.builder.appPlaceholder"
         />
+        <template v-if="step.kind === 'activate' || step.kind === 'type_text'">
+          <label :for="`workflow-step-frame-${index}`">{{ t.workflows.builder.frameLabel }}</label>
+          <input
+            :id="`workflow-step-frame-${index}`"
+            v-model="step.frame"
+            type="text"
+            maxlength="120"
+            :placeholder="t.workflows.builder.framePlaceholder"
+          />
+          <label :for="`workflow-step-role-${index}`">{{ t.workflows.builder.roleLabel }}</label>
+          <input
+            :id="`workflow-step-role-${index}`"
+            v-model="step.role"
+            type="text"
+            maxlength="60"
+            dir="ltr"
+            :placeholder="t.workflows.builder.rolePlaceholder"
+          />
+          <label :for="`workflow-step-name-${index}`">{{ t.workflows.builder.controlNameLabel }}</label>
+          <input
+            :id="`workflow-step-name-${index}`"
+            v-model="step.name"
+            type="text"
+            maxlength="240"
+            :placeholder="t.workflows.builder.controlNamePlaceholder"
+          />
+        </template>
+        <template v-if="step.kind === 'type_text'">
+          <label :for="`workflow-step-text-${index}`">{{ t.workflows.builder.textLabel }}</label>
+          <input
+            :id="`workflow-step-text-${index}`"
+            v-model="step.text"
+            type="text"
+            maxlength="2000"
+            dir="auto"
+            :placeholder="t.workflows.builder.textPlaceholder"
+          />
+        </template>
         <template v-if="step.kind === 'manual'">
           <label :for="`workflow-step-note-${index}`">{{ t.workflows.builder.noteLabel }}</label>
           <input

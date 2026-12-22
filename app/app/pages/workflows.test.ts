@@ -261,8 +261,72 @@ describe("Workflows", () => {
     wrapper.unmount();
   });
 
+  it("builds accessible steps with their semantic fields", async () => {
+    const wrapper = await mountSuspended(App, { route: "/workflows" });
+    await flushPromises();
+
+    const builder = card(wrapper, "Build a routine");
+    expect(builder.text()).toContain("Accessibility sense");
+    await builder.find("#workflow-builder-name").setValue("Accessible");
+    await builder.find("#workflow-step-app-0").setValue("editor");
+    await builder.find("#workflow-step-kind-1").setValue("activate");
+    await flushPromises();
+    const withActivate = card(wrapper, "Build a routine");
+    await withActivate.find("#workflow-step-app-1").setValue("editor");
+    await withActivate.find("#workflow-step-frame-1").setValue("Notes");
+    await withActivate.find("#workflow-step-role-1").setValue("button");
+    await withActivate.find("#workflow-step-name-1").setValue("Save");
+    await withActivate.findAll("button").find((button) => button.text() === "Add step")!.trigger("click");
+    await flushPromises();
+    const withThird = card(wrapper, "Build a routine");
+    await withThird.find("#workflow-step-kind-2").setValue("type_text");
+    await flushPromises();
+    const typed = card(wrapper, "Build a routine");
+    await typed.find("#workflow-step-app-2").setValue("editor");
+    await typed.find("#workflow-step-frame-2").setValue("Notes");
+    await typed.find("#workflow-step-role-2").setValue("text");
+    await typed.find("#workflow-step-name-2").setValue("Title");
+    await typed.find("#workflow-step-text-2").setValue("Morning notes");
+    await typed.findAll("button").find((button) => button.text() === "Save routine")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.workflowSave).toHaveBeenCalledWith("Accessible", [
+      { kind: "open_app", app: "editor" },
+      { kind: "activate", app: "editor", frame: "Notes", role: "button", name: "Save" },
+      { kind: "type_text", app: "editor", frame: "Notes", role: "text", name: "Title", text: "Morning notes" },
+    ]);
+    wrapper.unmount();
+  });
+
+  it("edits a routine with accessible steps into the builder fields", async () => {
+    const accessible = {
+      ...WORKFLOWS[0],
+      id: 7,
+      name: "Accessible",
+      steps: [
+        { kind: "activate", app: "editor", frame: "Notes", role: "button", name: "Save" },
+        { kind: "type_text", app: "editor", frame: "Notes", role: "text", name: "Title", text: "Hello" },
+      ],
+    };
+    apiMock.workflowsState.mockResolvedValue({ ...VIEW, workflows: [accessible] });
+    const wrapper = await mountSuspended(App, { route: "/workflows" });
+    await flushPromises();
+    const list = card(wrapper, "Saved routines");
+    expect(list.text()).toContain("Activate Save in editor");
+    expect(list.text()).toContain("Type in Title in editor");
+    await list.findAll("button").find((button) => button.text() === "Edit")!.trigger("click");
+    await flushPromises();
+    const builder = card(wrapper, "Edit routine");
+    expect((builder.find("#workflow-step-kind-0").element as HTMLSelectElement).value).toBe("activate");
+    expect((builder.find("#workflow-step-frame-0").element as HTMLInputElement).value).toBe("Notes");
+    expect((builder.find("#workflow-step-role-0").element as HTMLInputElement).value).toBe("button");
+    expect((builder.find("#workflow-step-name-0").element as HTMLInputElement).value).toBe("Save");
+    expect((builder.find("#workflow-step-kind-1").element as HTMLSelectElement).value).toBe("type_text");
+    expect((builder.find("#workflow-step-text-1").element as HTMLInputElement).value).toBe("Hello");
+    wrapper.unmount();
+  });
+
   it("asks before deleting a routine and shows a stable error code in words", async () => {
-    apiMock.workflowSave.mockRejectedValueOnce({ code: "accessibility_unavailable" });
+    apiMock.workflowSave.mockRejectedValueOnce({ code: "accessibility_off" });
     const wrapper = await mountSuspended(App, { route: "/workflows" });
     await flushPromises();
 
@@ -270,7 +334,7 @@ describe("Workflows", () => {
     await builder.find("#workflow-builder-name").setValue("Bad");
     await builder.findAll("button").find((button) => button.text() === "Save routine")!.trigger("click");
     await flushPromises();
-    expect(wrapper.find("[role='alert']").text()).toContain("needs accessibility");
+    expect(wrapper.find("[role='alert']").text()).toContain("Turn on the Accessibility sense");
 
     const list = card(wrapper, "Saved routines");
     await list.findAll("button").find((button) => button.text() === "Delete")!.trigger("click");

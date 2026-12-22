@@ -1,10 +1,11 @@
 //! The Senses page's commands, the voice transcription loop and the background supervisor.
 
+use super::accessibility;
 use super::agent;
 use super::glance::{GlanceDecision, GlanceScheduler};
 use super::plan::{self, Sensitivity};
 use super::system::SystemSensor;
-use super::{AgentState, ModelChoice, SensesView, SystemView};
+use super::{AgentState, FocusedControlView, ModelChoice, SensesView, SystemView};
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::warning;
@@ -122,11 +123,15 @@ fn build_view(state: &AppState) -> SensesView {
             vision_models.push(ModelChoice { route: "remote".into(), model: model.id.clone() });
         }
     }
+    let accessibility_on = !settings.privacy_mode && settings.senses.desktop && settings.senses.accessibility;
+    let context_on = !settings.privacy_mode && settings.senses.desktop && settings.senses.context;
     SensesView {
         senses: settings.senses.clone(),
         system: SystemView::from(&state.senses.system_reading()),
         last_glance: state.life.last_glance(),
         presence: state.senses.presence(),
+        focused_control: if accessibility_on { state.senses.focused_control() } else { None },
+        context_note: if context_on { state.life.last_context() } else { None },
         privacy: settings.privacy_mode,
         desktop_control: settings.desktop_control,
         desktop_listen: settings.desktop_listen,
@@ -180,6 +185,12 @@ pub fn senses_set(state: State<'_, Arc<AppState>>, source: String, on: bool) -> 
         return Err(CmdError::new("unknown_sense"));
     }
     save_settings(&state, move |settings| settings.senses = senses)?;
+    if !on && (source == "context" || source == "desktop") {
+        state.life.clear_context_note();
+    }
+    if !on && (source == "accessibility" || source == "desktop") {
+        state.senses.clear_focused_control();
+    }
     state.senses.sync();
     Ok(build_view(&state))
 }
@@ -276,6 +287,7 @@ async fn look_screen_in(state: &AppState) -> Result<LookResult, CmdError> {
         "Describe what is on the screen right now in one or two plain sentences: the application, what the person is looking at, and any notable detail. Do not speculate.",
     );
     if settings.senses.window_titles
+        && settings.senses.desktop
         && let Some(fg) = &foreground
     {
         prompt.push_str(&format!("\nThe focused window is {} — {}.", fg.app, fg.title));
@@ -400,6 +412,70 @@ pub fn desktop_voice(state: State<'_, Arc<AppState>>, on: bool) -> Result<Senses
     state.senses.set_listening(on && settings.desktop_control && settings.senses.microphone && !settings.privacy_mode);
     state.senses.sync();
     Ok(build_view(&state))
+}
+
+/// Watches the focused accessible control and the focused editable text for the context
+/// sense (FR-SENSE-6/8). Nothing is read while privacy is on or the desktop sense is off; the
+/// context also needs its own switch and is cleared when it or the accessibility sense is off.
+/// Only the semantic note (app, kind, word and character counts) reaches the simulation; the
+/// text itself stays in this loop's memory for one comparison and is dropped.
+pub async fn accessibility_loop(state: Arc<AppState>) {
+    let mut last_note: Option<u64> = None;
+    loop {
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+        accessibility_tick(&state, &mut last_note).await;
+    }
+}
+
+/// One sample of the accessibility/context loop, split out so a test can drive it once.
+async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+    let settings = state.life.settings();
+    let allowed = !settings.privacy_mode && settings.senses.desktop;
+    let want_focus = allowed && settings.senses.accessibility;
+    let want_context = allowed && settings.senses.context;
+    if !want_focus && !want_context {
+        state.senses.clear_focused_control();
+        state.life.clear_context_note();
+        *last_note = None;
+        return;
+    }
+    let platform = state.senses.platform();
+    let sample = tokio::task::spawn_blocking(move || platform.focused_control()).await;
+    let control = match sample {
+        Ok(Ok(control)) => control,
+        _ => None,
+    };
+    let Some(control) = control else {
+        state.senses.clear_focused_control();
+        state.life.clear_context_note();
+        *last_note = None;
+        return;
+    };
+    if want_focus {
+        state.senses.set_focused_control(Some(FocusedControlView {
+            app: control.app.clone(),
+            role: control.role.clone(),
+            name: control.name.clone(),
+        }));
+    } else {
+        state.senses.clear_focused_control();
+    }
+    if want_context && let Some((kind, words, chars)) = accessibility::context_sample(&control) {
+        let mut hasher = DefaultHasher::new();
+        control.app.hash(&mut hasher);
+        control.name.hash(&mut hasher);
+        control.text.as_deref().unwrap_or("").hash(&mut hasher);
+        let digest = hasher.finish();
+        if *last_note != Some(digest) {
+            state.life.sense_typing(&control.app, kind, words, chars);
+            *last_note = Some(digest);
+        }
+    } else {
+        state.life.clear_context_note();
+        *last_note = None;
+    }
 }
 
 /// Keeps capture and the agent consistent with the settings as privacy and senses change.
@@ -689,6 +765,60 @@ mod tests {
         }
     }
 
+    struct AccessibilityPlatform {
+        control: std::sync::Mutex<Option<crate::senses::accessibility::AccessibleControl>>,
+        reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AccessibilityPlatform {
+        fn new(text: &str) -> Arc<AccessibilityPlatform> {
+            Arc::new(AccessibilityPlatform {
+                control: std::sync::Mutex::new(Some(crate::senses::accessibility::AccessibleControl {
+                    app: "editor".into(),
+                    frame: "Notes".into(),
+                    role: "text".into(),
+                    name: "Title".into(),
+                    editable: true,
+                    secure: false,
+                    text: Some(text.into()),
+                })),
+                reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+        fn reads(&self) -> usize {
+            self.reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Platform for AccessibilityPlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            Some(Foreground { app: "editor".into(), title: "Notes".into() })
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+        fn accessibility_available(&self) -> bool {
+            true
+        }
+        fn focused_control(&self) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(self.control.lock().unwrap_or_else(|p| p.into_inner()).clone())
+        }
+    }
+
     fn glance_reply(content: &str) -> Reply {
         let escaped = content.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n");
         let first = format!("{{\"message\":{{\"role\":\"assistant\",\"content\":\"{escaped}\"}},\"done\":false}}\n");
@@ -858,6 +988,63 @@ mod tests {
         })
         .unwrap();
         assert!(state.life.sense_glance("a browser").is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_accessibility_tick_shows_a_semantic_note_never_text_and_clears_when_off() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        let platform = AccessibilityPlatform::new("This is a sentence about the dog.");
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        save_settings(&state, |settings| {
+            settings.senses.accessibility = true;
+            settings.senses.context = true;
+        })
+        .unwrap();
+        let mut last_note = None;
+        accessibility_tick(&state, &mut last_note).await;
+        let view = build_view(&state);
+        assert_eq!(view.focused_control, Some(FocusedControlView { app: "editor".into(), role: "text".into(), name: "Title".into() }));
+        let note = view.context_note.as_ref().expect("a context note");
+        assert_eq!((note.app.as_str(), note.kind.as_str(), note.words, note.chars), ("editor", "prose", 7, 33));
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("This is a sentence"), "the field's text never reaches the view: {json}");
+        let export = state.life.export(state.now_unix()).unwrap().to_string();
+        assert!(!export.contains("This is a sentence"), "the context text is never exported");
+        assert!(!export.contains("focused_control") && !export.contains("context_note"), "neither note is stored at all");
+
+        // Changing the focused text changes the note's kind and counts (and refreshes it).
+        *platform.control.lock().unwrap() = Some(crate::senses::accessibility::AccessibleControl {
+            app: "editor".into(),
+            frame: "Notes".into(),
+            role: "text".into(),
+            name: "Title".into(),
+            editable: true,
+            secure: false,
+            text: Some("https://example.org/docs".into()),
+        });
+        accessibility_tick(&state, &mut last_note).await;
+        let note = build_view(&state).context_note.expect("the updated note");
+        assert_eq!((note.kind.as_str(), note.words, note.chars), ("url", 1, 24));
+
+        // Privacy mode stops every read and clears both the focused control and the note.
+        let before = platform.reads();
+        state.life.apply_for_test(buddy_core::Command::Privacy(true));
+        accessibility_tick(&state, &mut last_note).await;
+        let view = build_view(&state);
+        assert_eq!(platform.reads(), before, "no OS read while privacy is on");
+        assert!(view.focused_control.is_none() && view.context_note.is_none());
+
+        // With privacy off but the desktop sense off, nothing is read or kept either.
+        save_settings(&state, |settings| {
+            settings.privacy_mode = false;
+            settings.senses.desktop = false;
+        })
+        .unwrap();
+        state.life.clear_observations();
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(platform.reads(), before, "no OS read while the desktop sense is off");
+        assert!(build_view(&state).context_note.is_none());
     }
 
     #[tokio::test]

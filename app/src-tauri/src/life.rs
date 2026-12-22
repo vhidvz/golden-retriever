@@ -496,10 +496,40 @@ impl Life {
         self.lock().sim.last_glance(now())
     }
 
+    /// Takes one debounced typing report into the simulation's memory-only context note
+    /// (FR-SENSE-6). Nothing is taken while privacy is on or the context or desktop sense is
+    /// off; the simulation repeats the same gate.
+    pub(crate) fn sense_typing(&self, app: &str, kind: &str, words: u32, chars: u32) -> Vec<RendererEvent> {
+        let mut inner = self.lock();
+        let settings = &inner.sim.settings;
+        if settings.privacy_mode || !settings.senses.context || !settings.senses.desktop {
+            return Vec::new();
+        }
+        let at = now();
+        let outputs = inner.sim.sense(Stimulus::Typing { app: app.to_string(), kind: kind.to_string(), words, chars }, at);
+        let changed = !outputs.is_empty();
+        let events = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        if changed {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    /// The memory-only context note while fresh (two minutes at most).
+    pub fn last_context(&self) -> Option<buddy_core::perception::ContextReport> {
+        self.lock().sim.last_context(now())
+    }
+
     /// Forgets the in-memory context note and screen glance; the panel's Clear button and
     /// privacy mode both call this.
     pub fn clear_observations(&self) {
         self.lock().sim.clear_observations();
+    }
+
+    /// Forgets only the typing context note (when its sense or the desktop sense turns off).
+    pub fn clear_context_note(&self) {
+        self.lock().sim.clear_context_note();
     }
 
     fn sense_focus_at(&self, app: &str, at: f64) -> Vec<RendererEvent> {
