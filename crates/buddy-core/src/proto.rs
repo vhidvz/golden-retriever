@@ -95,4 +95,7 @@ pub struct StateMsg {
     pub load: f64,
     pub food_out: bool,
     pub water_out: bool,
+    /// True while he is off on one of his own short trips to the park (D-067): draw nothing
+    /// on the desktop; the panel says he is at the park.
+    pub at_park: bool,
 }

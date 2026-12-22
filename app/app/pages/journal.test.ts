@@ -8,6 +8,7 @@ import App from "~/app.vue";
 // IPC bridge, so the test proves the page's rendering and wiring, not Tauri.
 const apiMock = vi.hoisted(() => ({
   journalList: vi.fn(),
+  journalDaily: vi.fn(),
   exportData: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
@@ -16,6 +17,7 @@ const apiMock = vi.hoisted(() => ({
 vi.mock("~/lib/api", () => ({
   api: {
     journalList: apiMock.journalList,
+    journalDaily: apiMock.journalDaily,
     exportData: apiMock.exportData,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
@@ -45,6 +47,27 @@ const ROWS = [
 
 const EXPORTED = { path: "/tmp/buddy/exports/buddy-2026-12-14.json" };
 
+/** Local midnights for today and yesterday, matching what the shell reports. */
+function localMidnight(daysAgo: number): number {
+  const now = new Date();
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() - daysAgo).getTime() / 1000;
+}
+
+const EMPTY_DAY = {
+  watched: false,
+  petted: 0,
+  praised: 0,
+  treated: 0,
+  fed: 0,
+  watered: 0,
+  played: 0,
+  self_fed: 0,
+  self_drank: 0,
+  napped: 0,
+  park: 0,
+  taught: [],
+};
+
 /** Sets the shared language through the Settings page, as a person would. */
 async function setLanguage(label: "English" | "فارسی"): Promise<void> {
   const settings = await mountSuspended(App, { route: "/settings" });
@@ -60,6 +83,7 @@ beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.journalList.mockResolvedValue(ROWS);
+  apiMock.journalDaily.mockResolvedValue([]);
   apiMock.exportData.mockResolvedValue(EXPORTED);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
@@ -228,4 +252,75 @@ describe("Journal", () => {
 
     await setLanguage("English");
   });
+  it("tells today in his own words from the day's counts and taught words", async () => {
+    const today = localMidnight(0);
+    const yesterday = localMidnight(1);
+    apiMock.journalDaily.mockResolvedValue([
+      {
+        ...EMPTY_DAY,
+        day: today,
+        watched: true,
+        petted: 2,
+        fed: 1,
+        played: 1,
+        napped: 2,
+        park: 1,
+        taught: [{ cue: "invoice", trick: "sit" }],
+      },
+      { ...EMPTY_DAY, day: yesterday },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/journal" });
+    await flushPromises();
+
+    expect(apiMock.journalDaily).toHaveBeenCalledWith(7);
+    const daily = wrapper.find(".card.daily");
+    expect(daily.text()).toContain("In his own words");
+    expect(daily.text()).toContain("No model was asked");
+    const lines = daily.findAll(".daily-line").map((line) => line.text());
+    expect(lines[0]).toBe(
+      "Today I guarded your desk, went to the park, took 2 naps, had a meal from you, played with you, got 2 pats from you, and learned that “invoice” means Sit.",
+    );
+    expect(lines[1]).toBe("That day I had a quiet day by your desk.");
+    // The date headings use the reader's calendar.
+    expect(daily.findAll("h3").map((heading) => heading.text())).toEqual([formatDate("en", today), formatDate("en", yesterday)]);
+    wrapper.unmount();
+  });
+
+  it("writes the daily line in Persian with Persian digits", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.journalDaily.mockResolvedValue([
+      {
+        ...EMPTY_DAY,
+        day: localMidnight(0),
+        watched: true,
+        petted: 2,
+        napped: 2,
+        taught: [{ cue: "invoice", trick: "sit" }],
+      },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/journal" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    const daily = wrapper.find(".card.daily");
+    expect(daily.text()).toContain("به زبان خودش");
+    const line = daily.find(".daily-line").text();
+    expect(line).toContain("امروز کنار میزت نگهبانی دادم، ۲ چرت زدم، از تو ۲ نوازش گرفتم و یاد گرفتم که «invoice» یعنی");
+    expect(line).toMatch(/[۰-۹]/);
+    expect(line).not.toContain("Today I");
+    wrapper.unmount();
+    await setLanguage("English");
+  });
+
+  it("says the daily lines failed without breaking the rest of the journal", async () => {
+    apiMock.journalDaily.mockRejectedValue({ code: "internal" });
+    const wrapper = await mountSuspended(App, { route: "/journal" });
+    await flushPromises();
+
+    expect(wrapper.find(".card.daily [role='alert']").text()).toBe("His days could not be read. Try again in a moment.");
+    expect(wrapper.text()).toContain("You fed him");
+    wrapper.unmount();
+  });
+
 });

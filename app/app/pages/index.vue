@@ -106,7 +106,7 @@ async function togglePrivacy(event: Event): Promise<void> {
   <template v-else-if="status">
     <header class="home-hero">
       <h1 class="home-name" dir="auto">{{ status.state.name }}</h1>
-      <p class="home-now">{{ fill(t.home.title, { activity }) }}</p>
+      <p class="home-now">{{ status.state.at_park ? t.home.atPark : fill(t.home.title, { activity }) }}</p>
       <p class="home-age muted">
         {{
           fill(t.home.age, {

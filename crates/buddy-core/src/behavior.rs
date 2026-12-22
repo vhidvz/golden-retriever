@@ -238,8 +238,14 @@ pub fn appeal(activity: Activity, c: &Context) -> (f64, &'static str) {
         {
             total(&[("wants company", 1.1 * excess(n.social) * t.attention_seeking * (1.0 - 0.6 * t.independence))])
         }
-        Activity::Eat if c.food_out && n.hunger > 0.2 => total(&[("hungry", 0.4 + 2.0 * n.hunger)]),
-        Activity::Drink if c.water_out && n.thirst > 0.2 => total(&[("thirsty", 0.3 + 2.0 * n.thirst)]),
+        // His own bowl is always there or he helps himself, so he never waits on the person for
+        // a meal or a drink; food left out by the person is simply more tempting.
+        Activity::Eat if (c.food_out && n.hunger > 0.2) || n.hunger > 0.7 => {
+            total(&[("hungry", 0.4 + 2.0 * n.hunger), ("his bowl is out", if c.food_out { 0.4 } else { 0.0 })])
+        }
+        Activity::Drink if (c.water_out && n.thirst > 0.2) || n.thirst > 0.68 => {
+            total(&[("thirsty", 0.3 + 2.0 * n.thirst), ("fresh water is out", if c.water_out { 0.4 } else { 0.0 })])
+        }
         _ => (0.0, ""),
     }
 }
@@ -426,5 +432,20 @@ mod tests {
             seen[v as usize] += 1;
         }
         assert!(seen.iter().all(|&n| n > 60), "all three ways of lying down get used: {seen:?}");
+    }
+    #[test]
+    fn he_can_feed_and_water_himself_when_no_one_left_anything_out() {
+        let (mood, traits) = (Mood::default(), Personality::default());
+        let hungry = Needs { hunger: 0.85, ..Needs::default() };
+        let (score, reason) = appeal(Activity::Eat, &context(&hungry, &mood, &traits));
+        assert!(score > 1.0 && reason == "hungry", "{score} {reason}");
+        let calm = Needs { hunger: 0.3, ..Needs::default() };
+        assert_eq!(appeal(Activity::Eat, &context(&calm, &mood, &traits)).0, 0.0, "not hungry, nothing out");
+        let thirsty = Needs { thirst: 0.85, ..Needs::default() };
+        let (score, reason) = appeal(Activity::Drink, &context(&thirsty, &mood, &traits));
+        assert!(score > 1.0 && reason == "thirsty", "{score} {reason}");
+        let mut with_bowl = context(&hungry, &mood, &traits);
+        with_bowl.food_out = true;
+        assert!(appeal(Activity::Eat, &with_bowl).0 > appeal(Activity::Eat, &context(&hungry, &mood, &traits)).0, "food from the person is tempting");
     }
 }

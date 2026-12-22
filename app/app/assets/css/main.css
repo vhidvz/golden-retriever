@@ -824,6 +824,12 @@ summary:focus-visible {
     gap: 16px;
   }
 
+  .days .daily-line {
+    margin: 2px 0 6px;
+    color: var(--ink);
+    line-height: 1.6;
+  }
+
   .days .day h3 {
     margin: 0 0 4px;
     font-size: 0.9rem;

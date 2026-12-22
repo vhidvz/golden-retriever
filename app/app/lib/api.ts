@@ -37,6 +37,8 @@ export interface StateMsg {
   user_here: boolean;
   food_out: boolean;
   water_out: boolean;
+  /** True while he is off on one of his own short trips to the park (D-067). */
+  at_park: boolean;
   /** How hard the machine is working, 0..1; the renderer eases off when it is high. */
   load: number;
 }
@@ -215,6 +217,30 @@ export interface ReflectionView {
   last_run_added: number | null;
   running: boolean;
   blocker: string | null;
+}
+
+/** One word he was taught on a day, for the daily line. */
+export interface DailyTaught {
+  cue: string;
+  trick: string;
+}
+
+/** One day as he would tell it, counted from the journal's kinds (D-067). */
+export interface DailyNote {
+  /** Local midnight of that day, Unix seconds. */
+  day: number;
+  watched: boolean;
+  petted: number;
+  praised: number;
+  treated: number;
+  fed: number;
+  watered: number;
+  played: number;
+  self_fed: number;
+  self_drank: number;
+  napped: number;
+  park: number;
+  taught: DailyTaught[];
 }
 
 export interface ExportResult {
@@ -817,6 +843,7 @@ export const api = {
   reflectionForgetNote: (id: number) => invoke<ReflectionView>("reflection_forget_note", { id }),
   reflectionEditNote: (id: number, text: string) => invoke<ReflectionView>("reflection_edit_note", { id, text }),
   journalList: (limit: number) => invoke<JournalRow[]>("journal_list", { limit }),
+  journalDaily: (days: number) => invoke<DailyNote[]>("journal_daily", { days }),
   exportData: () => invoke<ExportResult>("export_data"),
   /**
    * Says something to him and, when a model is chosen and the words ask for one, returns the

@@ -472,6 +472,7 @@ pub fn run() {
             reflection::reflection_forget_note,
             reflection::reflection_edit_note,
             mind::journal_list,
+            mind::journal_daily,
             mind::export_data,
             talk::talk,
             skills::commands::skills_state,

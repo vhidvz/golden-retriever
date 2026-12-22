@@ -33,6 +33,7 @@
     "allow-reflection-forget-note",
     "allow-reflection-edit-note",
     "allow-journal-list",
+    "allow-journal-daily",
     "allow-export-data",
     "allow-talk",
     "allow-skills-state",

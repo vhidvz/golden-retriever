@@ -86,6 +86,33 @@ pub struct ExportResult {
     pub path: String,
 }
 
+/// One word he was taught on a day, for the daily line in his own words (D-067).
+#[derive(Clone, Debug, Serialize)]
+pub struct DailyTaught {
+    pub cue: String,
+    pub trick: String,
+}
+
+/// One day as he would tell it, counted from the journal's event kinds (D-067). No words are
+/// included except the cues he was taught that day; no model is asked.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DailyNote {
+    /// Local midnight of that day, Unix seconds.
+    pub day: i64,
+    pub watched: bool,
+    pub petted: u32,
+    pub praised: u32,
+    pub treated: u32,
+    pub fed: u32,
+    pub watered: u32,
+    pub played: u32,
+    pub self_fed: u32,
+    pub self_drank: u32,
+    pub napped: u32,
+    pub park: u32,
+    pub taught: Vec<DailyTaught>,
+}
+
 /// A saved routine, as the About page lists it.
 #[derive(Clone, Debug, Serialize)]
 pub struct KnownRoutine {
@@ -397,6 +424,108 @@ fn about_you_in(state: &AppState) -> Result<AboutYou, CmdError> {
         })
         .collect();
     Ok(AboutYou { memories, taught, habits, routines, together: state.life.together() })
+}
+
+fn journal_daily_in(state: &AppState, days: usize) -> Result<Vec<DailyNote>, CmdError> {
+    use chrono::{Duration as ChronoDuration, Local, TimeZone};
+    let days = days.clamp(1, 14);
+    let rows = state.life.recent_journal(5_000).map_err(|error| {
+        warning!("could not read the journal: {error}");
+        CmdError::new("internal")
+    })?;
+    let today = Local::now().date_naive();
+    let local_midnight = |date: chrono::NaiveDate| -> Option<i64> {
+        let naive = date.and_hms_opt(0, 0, 0)?;
+        // Where local 00:00 does not exist (a DST spring-forward), pick the first valid
+        // local instant of that day instead of dropping the day.
+        for minutes in 0..=180 {
+            if let Some(at) = Local.from_local_datetime(&(naive + ChronoDuration::minutes(minutes))).earliest() {
+                return Some(at.timestamp());
+            }
+        }
+        None
+    };
+    let mut notes = Vec::new();
+    for offset in 0..days {
+        let date = today - ChronoDuration::days(offset as i64);
+        let (Some(start), Some(end)) = (local_midnight(date), local_midnight(date + ChronoDuration::days(1))) else { continue };
+        let mut note = DailyNote { day: start, ..Default::default() };
+        let mut opened = false;
+        let mut busy = false;
+        for row in &rows {
+            let ts = row.get("ts").and_then(Value::as_i64).unwrap_or(0);
+            if ts < start || ts >= end {
+                continue;
+            }
+            let kind = row.get("kind").and_then(Value::as_str).unwrap_or("");
+            match kind {
+                "session_start" | "user_back" => opened = true,
+                "petted" => {
+                    note.petted += 1;
+                    busy = true;
+                }
+                "praised" => {
+                    note.praised += 1;
+                    busy = true;
+                }
+                "treated" => {
+                    note.treated += 1;
+                    busy = true;
+                }
+                "fed" => {
+                    note.fed += 1;
+                    busy = true;
+                }
+                "watered" => {
+                    note.watered += 1;
+                    busy = true;
+                }
+                "played" => {
+                    note.played += 1;
+                    busy = true;
+                }
+                "self_fed" => {
+                    note.self_fed += 1;
+                    busy = true;
+                }
+                "self_drank" => {
+                    note.self_drank += 1;
+                    busy = true;
+                }
+                "napped" => {
+                    note.napped += 1;
+                    busy = true;
+                }
+                "park_visit" => {
+                    note.park += 1;
+                    busy = true;
+                }
+                "taught" => {
+                    if let Some(data) = row.get("data") {
+                        let cue = data.get("cue").and_then(Value::as_str).unwrap_or("").trim();
+                        let trick = data.get("trick").and_then(Value::as_str).unwrap_or("").trim();
+                        if !cue.is_empty() && !trick.is_empty() {
+                            note.taught.push(DailyTaught { cue: cue.to_string(), trick: trick.to_string() });
+                            busy = true;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // "Guarded your desk" only on a day with something else to tell; opening the app and
+        // doing nothing stays a quiet day.
+        note.watched = opened && busy;
+        if busy || offset == 0 {
+            notes.push(note);
+        }
+    }
+    Ok(notes)
+}
+
+#[tauri::command]
+pub fn journal_daily(state: State<'_, Arc<AppState>>, days: usize) -> Result<Vec<DailyNote>, CmdError> {
+    journal_daily_in(&state, days)
 }
 
 #[tauri::command]
@@ -767,5 +896,41 @@ mod tests {
         for forbidden in ["gateways", "connections", "usage", "purchases", "api_key", "token"] {
             assert!(!text.contains(forbidden), "the export never carries {forbidden}");
         }
+    }
+    #[test]
+    fn daily_notes_summarize_a_day_from_the_journals_kinds_and_taught_words() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        for _ in 0..2 {
+            state.life.journal("petted", &serde_json::json!({}));
+        }
+        state.life.journal("fed", &serde_json::json!({}));
+        state.life.journal("played", &serde_json::json!({}));
+        state.life.journal("napped", &serde_json::json!({ "secs": 900.0 }));
+        state.life.journal("self_fed", &serde_json::json!({}));
+        state.life.journal("park_visit", &serde_json::json!({ "secs": 600.0 }));
+        state.life.journal("taught", &serde_json::json!({ "cue": "invoice", "trick": "sit" }));
+        let notes = journal_daily_in(&state, 7).unwrap();
+        assert_eq!(notes.len(), 1, "today is reported; a quiet older day is left out");
+        let note = &notes[0];
+        assert!(note.day > 0);
+        assert!(note.watched, "the session_start event on opening counts as guarding the desk");
+        assert_eq!((note.petted, note.fed, note.played), (2, 1, 1));
+        assert_eq!((note.self_fed, note.napped, note.park), (1, 1, 1));
+        assert_eq!(note.taught.len(), 1);
+        assert_eq!((note.taught[0].cue.as_str(), note.taught[0].trick.as_str()), ("invoice", "sit"));
+        // Asking for fewer days still returns today; the bound clamps a zero or a huge number.
+        assert_eq!(journal_daily_in(&state, 0).unwrap().len(), 1);
+        assert!(journal_daily_in(&state, 99).unwrap().len() <= 14);
+    }
+
+    #[test]
+    fn a_day_with_nothing_yet_still_has_a_note_for_today() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+        let notes = journal_daily_in(&state, 3).unwrap();
+        assert_eq!(notes.len(), 1);
+        assert_eq!((notes[0].petted, notes[0].napped, notes[0].park), (0, 0, 0));
+        assert!(!notes[0].watched, "opening the app and doing nothing is a quiet day");
     }
 }

@@ -384,16 +384,37 @@ describe("DogCanvas", () => {
     listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "bark", intensity: 0.8 } } });
     expect(voice.say).not.toHaveBeenCalled();
 
-    // Hidden and ducked are silent too; a visible state lets him speak again.
+    // Hidden, ducked and away at the park are silent too; a visible state lets him speak again.
     listener("buddy-state")({ payload: state({ hidden: true }) });
     expect(voice.silence).toHaveBeenCalledTimes(2);
     listener("buddy-state")({ payload: state({ ducked: true }) });
     expect(voice.silence).toHaveBeenCalledTimes(3);
-    listener("buddy-state")({ payload: state({ hidden: false, ducked: false }) });
+    listener("buddy-state")({ payload: state({ at_park: true }) });
+    expect(voice.silence).toHaveBeenCalledTimes(4);
+    listener("buddy-state")({ payload: state({ hidden: false, ducked: false, at_park: false }) });
     expect(voice.resume).toHaveBeenCalledTimes(1);
     listener("buddy-event")({ payload: { name: "vocalize", args: { kind: "whine", intensity: 0.4 } } });
     expect(voice.say).toHaveBeenCalledWith("whine", 0.4, 0.9);
 
+    wrapper.unmount();
+  });
+
+  it("takes no click while he is away at the park", async () => {
+    tauri.invoke.mockImplementation((command: string) => {
+      if (command === "life_status") return Promise.resolve(JSON.parse(JSON.stringify(STATUS)));
+      if (command === "dog_assets_base") return Promise.resolve("/dog");
+      if (command === "overlay_pet" || command === "overlay_listen") return Promise.resolve();
+      return Promise.reject(new Error(`unknown command ${command}`));
+    });
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    listener("buddy-state")({ payload: state({ at_park: true }) });
+    const canvas = wrapper.find("canvas");
+    await canvas.trigger("pointerdown", { button: 0, clientX: 400, clientY: 400, pointerId: 1 });
+    await canvas.trigger("pointerup", { clientX: 400, clientY: 400, pointerId: 1 });
+    await flushPromises();
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_pet")).toHaveLength(0);
+    expect(tauri.invoke.mock.calls.filter(([command]) => command === "overlay_listen")).toHaveLength(0);
     wrapper.unmount();
   });
 

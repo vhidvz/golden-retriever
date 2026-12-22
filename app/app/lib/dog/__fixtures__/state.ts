@@ -34,6 +34,7 @@ export function state(overrides: Partial<StateMsg> = {}): StateMsg {
     user_here: true,
     food_out: false,
     water_out: false,
+    at_park: false,
     load: 0,
     ...overrides,
   };

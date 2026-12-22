@@ -3,7 +3,7 @@
 
 use crate::behavior::{self, Considered, Context, Decision, Memory, Record};
 use crate::language::{self, Heard, TRICKS};
-use crate::model::{self, Activity, Body, Identity, Life, Settings};
+use crate::model::{self, Activity, Body, Effort, Identity, Life, Settings};
 use crate::mood::Mood;
 use crate::needs::Needs;
 use crate::patterns::{LearnedHabit, Patterns};
@@ -121,6 +121,9 @@ fn journal(kind: &'static str, data: Value) -> Output {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct Habits {
     rest_spots: [f64; REST_SPOT_BINS],
+    /// The last rest-spot cycle that was shifted, so every third day he picks a new favourite.
+    #[serde(default)]
+    last_shift_day: Option<i64>,
 }
 
 impl Habits {
@@ -130,6 +133,29 @@ impl Habits {
         }
         let bin = ((x_frac * REST_SPOT_BINS as f64) as usize).min(REST_SPOT_BINS - 1);
         self.rest_spots[bin] += weight;
+    }
+
+    /// Every third day his favourite resting spot moves: the old preference fades and a new
+    /// spot, picked from the day, becomes the favourite (D-067). A brand-new dog with no
+    /// preference yet learns its first spot from where it rests instead.
+    fn shift_for_day(&mut self, day: i64) {
+        let cycle = day.div_euclid(3);
+        if self.last_shift_day == Some(cycle) {
+            return;
+        }
+        let first = self.last_shift_day.is_none();
+        self.last_shift_day = Some(cycle);
+        if first || self.favourite().is_none() {
+            return;
+        }
+        let current = self.rest_spots.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(index, _)| index);
+        let mut bin = cycle.rem_euclid(REST_SPOT_BINS as i64) as usize % REST_SPOT_BINS;
+        if current == Some(bin) {
+            // Never "move" the favourite to the spot it already is.
+            bin = (bin + 1) % REST_SPOT_BINS;
+        }
+        self.rest_spots = [0.0; REST_SPOT_BINS];
+        self.rest_spots[bin] = 5.5;
     }
 
     /// The centre of his preferred spot, once a preference has formed.
@@ -186,6 +212,22 @@ fn trick_for(activity: Activity) -> Option<&'static str> {
         Activity::Stretch => "stretch",
         _ => return None,
     })
+}
+
+/// The local calendar day index at a UTC instant and a local hour of day. The offset is
+/// recovered from the two clocks and kept within a real timezone's range (-12..=+14 h), so
+/// the favourite resting spot moves on local days rather than UTC ones.
+fn local_day(now: f64, hour: f64) -> i64 {
+    let local_secs = hour.rem_euclid(24.0) * 3_600.0;
+    let utc_secs = now.rem_euclid(86_400.0);
+    let mut offset = local_secs - utc_secs;
+    if offset < -12.0 * 3_600.0 {
+        offset += 86_400.0;
+    }
+    if offset > 14.0 * 3_600.0 {
+        offset -= 86_400.0;
+    }
+    ((now + offset) / 86_400.0).floor() as i64
 }
 
 /// 0 by day, 1 in the middle of the night, with a small after-lunch dip.
@@ -259,6 +301,11 @@ pub struct Sim {
     overview: bool,
     load: f64,
     last_startle: f64,
+    /// His own trip to the park (D-067): off-screen for a short while, then home again.
+    at_park: bool,
+    park_started: f64,
+    park_until: f64,
+    next_park_at: Option<f64>,
     glimpse: Option<(f64, String)>,
     /// The last debounced semantic typing report: when, a local kind, and word count.
     /// The text itself never reaches the simulation.
@@ -335,6 +382,10 @@ impl Sim {
             overview: false,
             load: 0.0,
             last_startle: f64::NEG_INFINITY,
+            at_park: false,
+            park_started: 0.0,
+            park_until: 0.0,
+            next_park_at: None,
             glimpse: None,
             typing: None,
             context_note: None,
@@ -584,11 +635,23 @@ impl Sim {
         if !(0.0..=MAX_STEP_SECS).contains(&dt) {
             self.v = 0.0;
             self.returned_after(dt.max(0.0));
+            // He just got back; another trip to the park waits for a fresh stretch of time.
+            self.next_park_at = None;
             self.out.push(journal("gap", json!({ "secs": dt })));
             return std::mem::take(&mut self.out);
         }
         self.life.awake_secs += dt;
         let stage = model::stage(self.maturity(now));
+        self.habits.shift_for_day(local_day(now, hour));
+        if self.at_park {
+            // Out at the park: needs still move, the boredom clears and he comes back on time.
+            self.needs.advance(dt, Effort::Standing, &self.personality, stage);
+            self.needs.boredom = (self.needs.boredom - dt / 300.0).max(0.0);
+            if now >= self.park_until {
+                self.come_back_from_park(now);
+            }
+            return std::mem::take(&mut self.out);
+        }
         self.needs.advance(dt, self.activity.effort(), &self.personality, stage);
         self.mood.advance(dt, &self.needs, self.activity.effort());
         self.greet_urge *= (-dt / 30.0).exp();
@@ -609,6 +672,15 @@ impl Sim {
             self.out.push(journal("shown", json!({ "reason": "timer" })));
         }
 
+        // Every few hours, when things are calm, he takes himself for a short trip to the park
+        // and comes back on his own (D-067). The person does not have to arrange it.
+        if self.next_park_at.is_none() {
+            self.next_park_at = Some(now + self.rng.range(2.0 * 3600.0, 6.0 * 3600.0));
+        }
+        if self.park_allowed() && self.next_park_at.is_some_and(|at| now >= at) {
+            self.go_to_park(now);
+            return std::mem::take(&mut self.out);
+        }
         self.maybe_check_on_you(now, dt);
         self.maybe_offer_help(now);
 
@@ -741,6 +813,45 @@ impl Sim {
         target.clamp(0.0, self.walk_px)
     }
 
+    fn park_allowed(&self) -> bool {
+        !self.at_park
+            && !self.settings.asleep_by_user
+            && !self.dragging
+            && !self.performing
+            && !matches!(self.activity, Activity::Sleep | Activity::Eat | Activity::Drink | Activity::Invite)
+    }
+
+    fn go_to_park(&mut self, now: f64) {
+        self.finish(now);
+        self.at_park = true;
+        self.park_started = now;
+        let secs = self.rng.range(8.0 * 60.0, 20.0 * 60.0);
+        self.park_until = now + secs;
+        self.v = 0.0;
+        self.target_px = None;
+        self.out.push(journal("park_visit", json!({ "secs": secs })));
+    }
+
+    fn come_back_from_park(&mut self, now: f64) {
+        if !self.at_park {
+            return;
+        }
+        self.at_park = false;
+        self.sit_on_arrival = false;
+        self.target_px = None;
+        let secs = (now - self.park_started).max(0.0);
+        self.needs.boredom = 0.0;
+        self.mood.lift(0.25, 0.2);
+        self.out.push(journal("park_back", json!({ "secs": secs })));
+        self.next_park_at = Some(now + self.rng.range(6.0 * 3600.0, 14.0 * 3600.0));
+        if !self.user_away && !self.settings.asleep_by_user {
+            self.begin(Activity::Greet, "back from the park", now);
+            self.look("you", 3.0, now);
+        } else {
+            self.begin(Activity::Stand, "back from the park", now);
+        }
+    }
+
     fn context(&self, now: f64) -> Context<'_> {
         let favourite = self.habits.favourite();
         Context {
@@ -862,6 +973,7 @@ impl Sim {
 
     /// Close the current activity: apply what it did for him and log it.
     fn finish(&mut self, now: f64) {
+        let was_performing = self.performing;
         self.performing = false;
         let secs = now - self.started;
         if self.started == 0.0 || secs < 0.3 {
@@ -884,14 +996,29 @@ impl Sim {
                 n.boredom = (n.boredom - 0.2 * done).max(0.0);
             }
             Activity::Greet => n.social = (n.social - 0.3 * done).max(0.0),
+            Activity::Sleep => {
+                // A natural nap, not the sleep the person asked for or a trick he was told.
+                if !was_performing && self.cause != "you sent him to sleep" {
+                    self.out.push(journal("napped", json!({ "secs": secs })));
+                }
+            }
             Activity::Eat if done > 0.8 => {
                 n.hunger = 0.05;
-                self.food_out = false;
+                if self.food_out {
+                    self.food_out = false;
+                } else {
+                    // He helped himself; nobody had to fill the bowl for him (D-067).
+                    self.out.push(journal("self_fed", Value::Null));
+                }
                 self.mood.lift(0.1, 0.0);
             }
             Activity::Drink if done > 0.8 => {
                 n.thirst = 0.05;
-                self.water_out = false;
+                if self.water_out {
+                    self.water_out = false;
+                } else {
+                    self.out.push(journal("self_drank", Value::Null));
+                }
             }
             _ => {}
         }
@@ -925,6 +1052,11 @@ impl Sim {
     }
 
     pub fn apply(&mut self, cmd: Command, now: f64) -> Vec<Output> {
+        if self.at_park
+            && matches!(&cmd, Command::Pet | Command::Praise | Command::Feed | Command::Water | Command::Play | Command::Sleep | Command::Wake)
+        {
+            self.come_back_from_park(now);
+        }
         match cmd {
             Command::Hide { minutes } => {
                 self.settings.hidden_until = Some(match minutes {
@@ -1083,6 +1215,15 @@ impl Sim {
 
     /// Something was said to him. What he makes of it depends on what he has learned.
     pub fn hear(&mut self, heard: Heard, now: f64) -> Vec<Output> {
+        if self.at_park {
+            // He is not at the desk to hear a cue: calling his name brings him home, and
+            // anything else waits until he is back.
+            if matches!(heard, Heard::Called) {
+                self.come_back_from_park(now);
+            } else {
+                return std::mem::take(&mut self.out);
+            }
+        }
         self.attended = 1.0;
         self.ask_patience = 1.0;
         self.mood.confusion = 0.0;
@@ -1723,6 +1864,7 @@ impl Sim {
             confusion: (self.mood.confusion * 10.0).round() / 10.0,
             food_out: self.food_out,
             water_out: self.water_out,
+            at_park: self.at_park,
         }
     }
 
@@ -1756,7 +1898,11 @@ mod tests {
     use std::collections::HashSet;
 
     fn sim(born_at: i64) -> Sim {
-        Sim::new(Identity { name: "Buddy".into(), born_at }, Life::default(), Settings::default(), Body::default(), Mind::default(), 42)
+        let mut s = Sim::new(Identity { name: "Buddy".into(), born_at }, Life::default(), Settings::default(), Body::default(), Mind::default(), 42);
+        // Most tests are about another part of his life; a park trip is scheduled only where
+        // a test sets it explicitly.
+        s.next_park_at = Some(f64::INFINITY);
+        s
     }
 
     /// Runs him for a while at four ticks a second, collecting what he produced.
@@ -2455,5 +2601,149 @@ mod tests {
         let outputs = s.learn_shape(steps, 36_000.0 + day * 2.0 + 20.0);
         assert!(!outputs.iter().any(|output| matches!(output, Output::WorkflowOffer { .. })));
         assert!(s.workflow_drafts().is_empty());
+    }
+    #[test]
+    fn he_feeds_and_waters_himself_and_a_bowl_from_the_person_is_a_gift() {
+        let mut s = sim(0);
+        s.needs.hunger = 0.85;
+        s.food_out = false;
+        s.begin(Activity::Eat, "hungry", 100.0);
+        s.started = 100.0;
+        s.planned = 10.0;
+        s.finish(109.0);
+        let out = std::mem::take(&mut s.out);
+        assert!(s.needs.hunger < 0.1, "hunger cleared without waiting for the person");
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "self_fed")));
+        assert!(!out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "fed")));
+
+        // With a bowl out from the person, he eats it as their gift and no self_fed is noted.
+        let mut s = sim(0);
+        s.needs.hunger = 0.85;
+        s.food_out = true;
+        s.begin(Activity::Eat, "his bowl is out", 100.0);
+        s.started = 100.0;
+        s.planned = 10.0;
+        s.finish(109.0);
+        let out = std::mem::take(&mut s.out);
+        assert!(!s.food_out, "the bowl is finished");
+        assert!(!out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "self_fed")));
+
+        let mut s = sim(0);
+        s.needs.thirst = 0.9;
+        s.water_out = false;
+        s.begin(Activity::Drink, "thirsty", 100.0);
+        s.started = 100.0;
+        s.planned = 8.0;
+        s.finish(107.5);
+        let out = std::mem::take(&mut s.out);
+        assert!(s.needs.thirst < 0.1);
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "self_drank")));
+    }
+
+    #[test]
+    fn he_takes_himself_to_the_park_and_comes_back_or_is_called_home() {
+        let mut s = sim(0);
+        s.user_away = false;
+        s.next_park_at = Some(10.0);
+        let out = s.tick(10.0, 12.0);
+        assert!(s.at_park, "he left for the park by himself");
+        assert!(s.snapshot(10.0).at_park);
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "park_visit")));
+
+        // Time passes off-screen; he comes back on his own.
+        s.park_until = 11.0;
+        let out = s.tick(10.5, 12.0);
+        assert!(s.at_park);
+        assert!(out.is_empty(), "nothing happens on screen while he is out");
+        let out = s.tick(11.0, 12.0);
+        assert!(!s.at_park, "he came back");
+        assert!(s.snapshot(11.0).activity == Activity::Greet, "he greets you on the way back");
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "park_back")));
+        assert!(s.next_park_at.is_some_and(|at| at > 11.0), "another trip is scheduled later");
+
+        // Calling him home brings him back early, and a cue sent while he is away waits.
+        let mut s = sim(0);
+        s.next_park_at = Some(10.0);
+        s.tick(10.0, 12.0);
+        assert!(s.at_park);
+        assert!(s.hear(Heard::Cue("sit".into()), 10.5).is_empty(), "a cue is ignored while he is at the park");
+        assert!(s.at_park && s.activity != Activity::Sit);
+        s.sit_on_arrival = true;
+        let out = s.hear(Heard::Called, 10.6);
+        assert!(!s.at_park, "his name calls him home");
+        assert!(!s.sit_on_arrival, "a stale arrival flag is cleared");
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "park_back")));
+        s.out.clear();
+
+        let mut s = sim(0);
+        s.next_park_at = Some(10.0);
+        s.tick(10.0, 12.0);
+        assert!(s.at_park);
+        let out = s.apply(Command::Pet, 12.0);
+        assert!(!s.at_park, "a pat called him home");
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "park_back")));
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "petted")));
+    }
+
+    #[test]
+    fn his_favourite_resting_spot_shifts_every_few_days() {
+        let mut s = sim(0);
+        s.habits.shift_for_day(0);
+        s.habits.note(0.2, 6.0);
+        let first = s.habits.favourite().expect("a spot");
+        assert!((first - (2.0 + 0.5) / 12.0).abs() < 0.01);
+        s.habits.shift_for_day(3);
+        let second = s.habits.favourite().expect("still a favourite");
+        assert!((second - first).abs() > 0.05, "the favourite moved: {first} -> {second}");
+        s.habits.shift_for_day(3);
+        assert_eq!(s.habits.favourite(), Some(second), "it moves once per cycle, not every tick");
+    }
+    #[test]
+    fn park_trips_wait_for_a_calm_moment_and_survive_a_gap() {
+        let mut s = sim(0);
+        s.next_park_at = Some(10.0);
+        s.settings.asleep_by_user = true;
+        s.tick(10.0, 12.0);
+        assert!(!s.at_park, "he does not leave while sent to sleep");
+        s.settings.asleep_by_user = false;
+        s.dragging = true;
+        s.tick(10.1, 12.0);
+        assert!(!s.at_park, "he does not leave while being dragged");
+        s.dragging = false;
+        s.performing = true;
+        s.tick(10.2, 12.0);
+        assert!(!s.at_park, "he does not leave mid-trick");
+        s.performing = false;
+        s.activity = Activity::Invite;
+        assert!(!s.park_allowed(), "he stays for an offer");
+        s.activity = Activity::Stand;
+        s.ends = 100.0;
+        s.tick(10.5, 12.0);
+        assert!(s.at_park, "a calm moment lets him go");
+        // The computer sleeps while he is out: he comes back on the next live tick.
+        let _ = s.tick(10.5 + 3_000.0, 12.0);
+        assert!(s.at_park, "a gap keeps him out until the next tick resolves it");
+        let out = s.tick(10.5 + 3_000.25, 12.0);
+        assert!(!s.at_park);
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "park_back")));
+    }
+
+    #[test]
+    fn sleep_sent_by_the_person_or_a_trick_is_not_a_nap() {
+        let mut s = sim(0);
+        s.tick(10.0, 12.0);
+        s.out.clear();
+        s.apply(Command::Sleep, 10.1);
+        let _ = std::mem::take(&mut s.out);
+        s.apply(Command::Wake, 10.2);
+        let out = std::mem::take(&mut s.out);
+        assert!(!out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "napped")), "user-sent sleep is not a nap");
+        // A natural sleep does count.
+        s.begin(Activity::Sleep, "tired", 20.0);
+        s.started = 20.0;
+        s.planned = 40.0;
+        s.finish(60.0);
+        let out = std::mem::take(&mut s.out);
+        assert!(out.iter().any(|output| matches!(output, Output::Journal(entry) if entry.kind == "napped")));
     }
 }

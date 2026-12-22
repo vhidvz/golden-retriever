@@ -36,6 +36,7 @@ const COMMANDS: &[&str] = &[
     "reflection_forget_note",
     "reflection_edit_note",
     "journal_list",
+    "journal_daily",
     "export_data",
     "talk",
     "skills_state",

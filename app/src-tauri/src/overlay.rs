@@ -31,7 +31,7 @@ const POINTER_POLL: Duration = Duration::from_millis(50);
 /// the dog is hidden or ducked. Shared by the Windows pointer test and the Linux input shape,
 /// so both interaction paths agree.
 pub fn hit_box(width_css: f64, height_css: f64, state: &StateMsg) -> Option<(f64, f64, f64, f64)> {
-    if state.hidden || state.ducked || width_css <= 0.0 || height_css <= 0.0 {
+    if state.hidden || state.ducked || state.at_park || width_css <= 0.0 || height_css <= 0.0 {
         return None;
     }
     let body = (state.size_px * state.scale).max(24.0);
@@ -328,6 +328,7 @@ mod tests {
             user_here: true,
             food_out: false,
             water_out: false,
+            at_park: false,
             load: 0.0,
         };
         s.x_frac = x_frac;
@@ -353,6 +354,9 @@ mod tests {
         let mut ducked = state(Activity::Stand, 0.5);
         ducked.ducked = true;
         assert!(!screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &ducked));
+        let mut at_park = state(Activity::Stand, 0.5);
+        at_park.at_park = true;
+        assert!(!screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &at_park), "a dog at the park takes no click");
         // A lying dog's transparent upper frame is not hit, but his body near the ground is.
         let lying = state(Activity::Lie, 0.5);
         assert!(!screen_hit(500.0, 150.0, 0.0, 0.0, 1.0, width, height, &lying));

@@ -105,7 +105,7 @@ function dragFraction(clientX: number): number {
 
 function onPointerDown(event: PointerEvent): void {
   const s = state;
-  if (event.button !== 0 || s === null || s.hidden || s.ducked || pointer !== null) return;
+  if (event.button !== 0 || s === null || s.hidden || s.ducked || s.at_park || pointer !== null) return;
   pointer = {
     id: event.pointerId,
     startX: event.clientX,
@@ -232,7 +232,7 @@ function wakeAudio(): void {
 function playVocalize(event: BuddyEvent): void {
   if (event.name !== "vocalize") return;
   const s = state;
-  if (s === null || s.quiet || s.hidden || s.ducked) return;
+  if (s === null || s.quiet || s.hidden || s.ducked || s.at_park) return;
   const kind = event.args.kind;
   if (typeof kind !== "string" || kind === "") return;
   const raw = event.args.intensity;
@@ -269,7 +269,7 @@ function stopLoop(): void {
 /** Keep the clock running. It never runs while the dog is hidden or ducked. */
 function schedule(): void {
   if (disposed || frame !== 0) return;
-  if (!state || state.hidden || state.ducked) return;
+  if (!state || state.hidden || state.ducked || state.at_park) return;
   frame = requestAnimationFrame(draw);
 }
 
@@ -427,7 +427,7 @@ function draw(now: number): void {
     clear();
     return;
   }
-  if (s.hidden || s.ducked) {
+  if (s.hidden || s.ducked || s.at_park) {
     clear();
     stopLoop();
     return;
@@ -531,12 +531,12 @@ async function initialize(): Promise<void> {
       state = event.payload;
       // Quiet is sound only; hidden and ducked stop the drawing too. Both silence what is
       // already sounding, and a sounding event arriving in this state is dropped above.
-      if (state.quiet || state.hidden || state.ducked) {
+      if (state.quiet || state.hidden || state.ducked || state.at_park) {
         voice?.silence();
       } else {
         voice?.resume();
       }
-      if (state.hidden || state.ducked) {
+      if (state.hidden || state.ducked || state.at_park) {
         // Nothing queued while the loop is stopped may fire on wake: a look from before the
         // hide is stale, and the engine would replay it as if it had just happened.
         events = [];
@@ -569,7 +569,7 @@ async function initialize(): Promise<void> {
       }
       // A look that arrives while he is hidden or ducked would only replay on wake; it is
       // stale by then, so it is dropped rather than queued.
-      if (payload.name === "look" && state !== null && (state.hidden || state.ducked)) return;
+      if (payload.name === "look" && state !== null && (state.hidden || state.ducked || state.at_park)) return;
       events.push(payload);
       // The engine ignores `vocalize`; its recording is consumed here, without waiting.
       playVocalize(payload);

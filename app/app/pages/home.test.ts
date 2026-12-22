@@ -51,6 +51,7 @@ const STATUS = {
     user_here: true,
     food_out: false,
     water_out: false,
+    at_park: false,
     load: 0,
   },
   needs: { fatigue: 0.1, hunger: 0.2, thirst: 0.3, boredom: 0.4, social: 0.5, itch: 0.6, stiffness: 0.7 },
@@ -121,6 +122,27 @@ describe("Home", () => {
     ]);
     expect(wrapper.find("meter").attributes("aria-label")).toBe("Hunger: full");
     expect(wrapper.find(".needs-ledger").text()).not.toMatch(/[0-9]+%/);
+    wrapper.unmount();
+  });
+
+  it("says he is at the park while he is out on his own", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "",
+      settings_file_exists: false,
+      model_gateway: { state: "not_configured" },
+      payment_gateway: { state: "not_configured" },
+      identity: { state: "not_configured" },
+      language: "en",
+    });
+    apiMock.lifeStatus.mockResolvedValue({ ...STATUS, state: { ...STATUS.state, at_park: true } });
+
+    const wrapper = await mountSuspended(App, { route: "/" });
+    await flushPromises();
+    expect(wrapper.find(".home-now").text()).toBe("He's at the park");
+    // The care buttons still call him home.
+    await wrapper.findAll(".care-actions button").find((button) => button.text() === "Pet")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.lifeAction).toHaveBeenCalledWith("pet");
     wrapper.unmount();
   });
 

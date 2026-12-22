@@ -698,8 +698,12 @@ impl Life {
             refresh_notices(&mut inner, at);
             events
         };
+        let status = self.status();
+        // State first, then the events it explains (a park return or a recall is not dropped
+        // by an overlay that still thinks he is away).
+        let _ = app.emit("buddy-state", &status.state);
         emit_all(app, events);
-        self.status()
+        status
     }
 
     pub fn set_walk_width(&self, walk_px: f64) {
@@ -939,10 +943,12 @@ impl Life {
             .spawn(move || {
                 while !life.stop.load(Ordering::Relaxed) {
                     let (state, events, moving) = life.tick();
-                    emit_all(&app, events);
+                    // The state goes out before the one-off events: an overlay deciding
+                    // whether to accept a look or a sound reads the newest state (D-067).
                     if let Some(state) = state {
                         let _ = app.emit("buddy-state", state);
                     }
+                    emit_all(&app, events);
                     std::thread::sleep(if moving { TICK_MOVING } else { TICK_RESTING });
                 }
             })
@@ -960,7 +966,8 @@ impl Life {
         }
         let moving = inner.sim.is_moving();
         let state = inner.sim.snapshot(at);
-        let push = inner.last_state.as_ref() != Some(&state) && (moving || inner.last_push.elapsed() >= TICK_RESTING);
+        let park_changed = inner.last_state.as_ref().is_some_and(|last| last.at_park != state.at_park);
+        let push = inner.last_state.as_ref() != Some(&state) && (moving || park_changed || inner.last_push.elapsed() >= TICK_RESTING);
         let pushed = if push {
             inner.last_state = Some(state.clone());
             inner.last_push = Instant::now();
