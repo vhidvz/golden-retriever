@@ -149,6 +149,51 @@ export interface JournalRow {
   kind: string;
 }
 
+/** A routine he noticed from the order of applications, with how the person answered offers. */
+export interface LearnedHabit {
+  key: string;
+  apps: string[];
+  times: number;
+  days: number;
+  accepted: number;
+  declined: number;
+  standing_yes: boolean;
+  never: boolean;
+  last_seen: number;
+}
+
+/** A saved routine, as the About page lists it. */
+export interface KnownRoutine {
+  id: number;
+  name: string;
+  apps: string[];
+  steps: number;
+  created_at: number;
+  last_run: number | null;
+  runs: number;
+  successes: number;
+  failures: number;
+  standing_yes: boolean;
+  never: boolean;
+}
+
+/** The shared counts the About page shows: his age in days, visits, pets and name calls. */
+export interface Together {
+  days: number;
+  sessions: number;
+  pets: number;
+  name_calls: number;
+}
+
+/** What he has learned about the person: only what they told him and what he noticed. */
+export interface AboutYou {
+  memories: MemoryView[];
+  taught: KnownWord[];
+  habits: LearnedHabit[];
+  routines: KnownRoutine[];
+  together: Together;
+}
+
 export interface ExportResult {
   path: string;
 }
@@ -727,6 +772,7 @@ export const api = {
   trainingFeedback: (kind: FeedbackKind) => invoke<HearOutcome>("training_feedback", { kind }),
   memoriesList: () => invoke<MemoryView[]>("memories_list"),
   memoryForget: (id: number) => invoke<boolean>("memory_forget", { id }),
+  aboutYou: () => invoke<AboutYou>("about_you"),
   journalList: (limit: number) => invoke<JournalRow[]>("journal_list", { limit }),
   exportData: () => invoke<ExportResult>("export_data"),
   /**

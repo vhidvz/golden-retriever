@@ -27,6 +27,7 @@ const COMMANDS: &[&str] = &[
     "training_feedback",
     "memories_list",
     "memory_forget",
+    "about_you",
     "journal_list",
     "export_data",
     "talk",

@@ -8,8 +8,10 @@
 
 use crate::AppState;
 use crate::error::CmdError;
+use crate::life::Together;
 use crate::log::warning;
 use buddy_core::language::{self, Heard, TRICKS};
+use buddy_core::patterns::LearnedHabit;
 use buddy_core::training::{Source, Training};
 use buddy_core::{Activity, Output};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,33 @@ pub struct JournalRow {
 #[derive(Clone, Debug, Serialize)]
 pub struct ExportResult {
     pub path: String,
+}
+
+/// A saved routine, as the About page lists it.
+#[derive(Clone, Debug, Serialize)]
+pub struct KnownRoutine {
+    pub id: u64,
+    pub name: String,
+    pub apps: Vec<String>,
+    pub steps: usize,
+    pub created_at: f64,
+    pub last_run: Option<f64>,
+    pub runs: u32,
+    pub successes: u32,
+    pub failures: u32,
+    pub standing_yes: bool,
+    pub never: bool,
+}
+
+/// What he has learned about the person, for the About page: only what they told him to keep
+/// and what he noticed, built on this computer with no model and no network.
+#[derive(Clone, Debug, Serialize)]
+pub struct AboutYou {
+    pub memories: Vec<MemoryView>,
+    pub taught: Vec<KnownWord>,
+    pub habits: Vec<LearnedHabit>,
+    pub routines: Vec<KnownRoutine>,
+    pub together: Together,
 }
 
 /// The sixteen tricks with a plain name and the cue the lexicon answers to (FR-TRAIN-1). The
@@ -343,6 +372,38 @@ fn export_data_in(state: &AppState) -> Result<ExportResult, CmdError> {
     Ok(ExportResult { path: path.display().to_string() })
 }
 
+/// What he has learned about the person: memories they asked him to keep, words they taught
+/// him, routines he noticed (with their answers), routines they saved, and the time together.
+fn about_you_in(state: &AppState) -> Result<AboutYou, CmdError> {
+    let memories = memories_list_in(state)?;
+    let taught = training_view(&state.life.training()).known.into_iter().filter(|word| word.source != Source::Instinct).collect();
+    let habits = state.life.learned_habits();
+    let routines = state
+        .life
+        .workflows()
+        .into_iter()
+        .map(|workflow| KnownRoutine {
+            id: workflow.id,
+            name: workflow.name,
+            apps: workflow.apps,
+            steps: workflow.steps.len(),
+            created_at: workflow.created_at,
+            last_run: workflow.last_run,
+            runs: workflow.runs,
+            successes: workflow.successes,
+            failures: workflow.failures,
+            standing_yes: workflow.standing_yes,
+            never: workflow.never,
+        })
+        .collect();
+    Ok(AboutYou { memories, taught, habits, routines, together: state.life.together() })
+}
+
+#[tauri::command]
+pub fn about_you(state: State<'_, Arc<AppState>>) -> Result<AboutYou, CmdError> {
+    about_you_in(&state)
+}
+
 #[tauri::command]
 pub fn training_state(state: State<'_, Arc<AppState>>) -> TrainingState {
     training_state_in(&state)
@@ -392,6 +453,7 @@ pub fn export_data(state: State<'_, Arc<AppState>>) -> Result<ExportResult, CmdE
 mod tests {
     use super::*;
     use crate::paths::Paths;
+    use buddy_core::workflow::WorkflowStep;
     use std::path::{Path, PathBuf};
 
     struct TempDir(PathBuf);
@@ -608,6 +670,52 @@ mod tests {
         assert!(memory_forget_in(&state, memory.id).unwrap());
         assert!(!memory_forget_in(&state, memory.id).unwrap(), "nothing left to forget");
         assert!(memories_list_in(&state).unwrap().is_empty());
+    }
+
+    #[test]
+    fn about_you_reports_memories_taught_words_routines_and_time_together() {
+        let dir = TempDir::new();
+        let state = state(&dir);
+
+        // A fresh dog: nothing learned about the person yet, and the instinct rows are not
+        // "words you taught him".
+        let empty = about_you_in(&state).unwrap();
+        assert!(empty.memories.is_empty());
+        assert!(empty.taught.is_empty(), "the sixteen instinct rows are not taught words");
+        assert!(empty.habits.is_empty());
+        assert!(empty.routines.is_empty());
+        assert_eq!((empty.together.pets, empty.together.name_calls), (0, 0));
+        assert_eq!(empty.together.sessions, 1, "this first session");
+
+        // A memory, a taught word, a pet and a saved routine show up.
+        state.life.remember("I work late").unwrap();
+        state.life.teach("bang", "roll_over");
+        state.life.apply_for_test(buddy_core::Command::Pet);
+        state
+            .life
+            .record_workflow_steps("Morning", vec![WorkflowStep::OpenApp { app: "terminal".into() }, WorkflowStep::OpenApp { app: "editor".into() }])
+            .unwrap();
+
+        let about = about_you_in(&state).unwrap();
+        assert_eq!(about.memories.len(), 1);
+        assert_eq!(about.memories[0].text, "I work late");
+        assert_eq!(about.taught.len(), 1, "only the cue the person taught, not the instinct rows");
+        assert_eq!((about.taught[0].cue.as_str(), about.taught[0].trick.as_str()), ("bang", "roll_over"));
+        assert_eq!(about.taught[0].source, Source::Taught);
+        assert_eq!(about.routines.len(), 1);
+        assert_eq!(about.routines[0].name, "Morning");
+        assert_eq!(about.routines[0].apps, ["terminal", "editor"]);
+        assert_eq!(about.routines[0].steps, 2);
+        assert_eq!((about.routines[0].runs, about.routines[0].successes, about.routines[0].failures), (0, 0, 0));
+        assert!(about.together.pets >= 1);
+        assert_eq!(about.together.name_calls, 0);
+
+        // Forgetting the memory removes it from this view too; the routine stays.
+        let id = about.memories[0].id;
+        assert!(memory_forget_in(&state, id).unwrap());
+        let after = about_you_in(&state).unwrap();
+        assert!(after.memories.is_empty());
+        assert_eq!(after.routines.len(), 1);
     }
 
     #[test]

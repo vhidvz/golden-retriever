@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- About you: see and forget what he has learned about you — memories, routines and taught words. @vhidvz
 - Remote MCP servers connect over Streamable HTTP; Connect signs you in through your browser. @vhidvz
 - Accessibility and typing context: a focused control, a memory-only note, and Linux and Windows readers. @vhidvz
 - Workflows can activate a control or type into a field, and confirm each action on replay. @vhidvz

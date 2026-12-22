@@ -10,7 +10,7 @@ use crate::log::{info, warning};
 use crate::skills::Permissions;
 use anyhow::Result;
 use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, OfferInput, Proposal};
-use buddy_core::patterns::HabitAnswer;
+use buddy_core::patterns::{HabitAnswer, LearnedHabit};
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
 use buddy_core::workflow::{Workflow, WorkflowStep};
@@ -81,6 +81,16 @@ pub struct Life {
     inner: Mutex<Inner>,
     stop: AtomicBool,
     pub data_dir: String,
+}
+
+/// The time the person and he have spent together, for the About page. Counts only: his age
+/// in days, sessions, pets and the times he was called by name.
+#[derive(Clone, Debug, Serialize)]
+pub struct Together {
+    pub days: f64,
+    pub sessions: u64,
+    pub pets: u64,
+    pub name_calls: u64,
 }
 
 #[derive(Serialize)]
@@ -368,6 +378,23 @@ impl Life {
     /// Every habit with a standing "always" or "never".
     pub fn habit_answers(&self) -> Vec<HabitAnswer> {
         self.lock().sim.habit_answers()
+    }
+
+    /// Every habit he has noticed, with the person's answers, for the About page.
+    pub fn learned_habits(&self) -> Vec<LearnedHabit> {
+        self.lock().sim.learned_habits()
+    }
+
+    /// His age in whole days and the shared counts the About page shows.
+    pub fn together(&self) -> Together {
+        let inner = self.lock();
+        let born = inner.sim.identity.born_at as f64;
+        Together {
+            days: ((now() - born) / 86_400.0).max(0.0).floor(),
+            sessions: inner.sim.life.sessions,
+            pets: inner.sim.life.pets,
+            name_calls: inner.sim.life.name_calls,
+        }
     }
 
     /// Takes a standing answer back and saves the mind.

@@ -67,6 +67,21 @@ pub struct HabitAnswer {
     pub never: bool,
 }
 
+/// One habit he has noticed, with how the person answered offers about it. Shown on the
+/// About page: only what he has observed, and the person's own answers.
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct LearnedHabit {
+    pub key: String,
+    pub apps: Vec<String>,
+    pub times: u32,
+    pub days: u32,
+    pub accepted: u32,
+    pub declined: u32,
+    pub standing_yes: bool,
+    pub never: bool,
+    pub last_seen: f64,
+}
+
 impl Patterns {
     /// An application came to the front at `now`. Returns a sequence that has
     /// just recurred often enough to count as a habit, the moment it does.
@@ -192,6 +207,29 @@ impl Patterns {
 
     pub fn tracked(&self) -> usize {
         self.sequences.len()
+    }
+
+    /// Every habit he has noticed, most frequent first, with the person's answers. Only the
+    /// application order and the answers: nothing from inside an application.
+    pub fn learned(&self) -> Vec<LearnedHabit> {
+        let mut found: Vec<LearnedHabit> = self
+            .sequences
+            .iter()
+            .filter(|(_, seen)| seen.is_habit())
+            .map(|(key, seen)| LearnedHabit {
+                key: key.clone(),
+                apps: key.split(" > ").map(str::to_string).collect(),
+                times: seen.times,
+                days: seen.days,
+                accepted: seen.accepted,
+                declined: seen.declined,
+                standing_yes: seen.standing_yes,
+                never: seen.never,
+                last_seen: seen.last_seen,
+            })
+            .collect();
+        found.sort_by_key(|habit| (std::cmp::Reverse(habit.times), std::cmp::Reverse(habit.days)));
+        found
     }
 
     /// Every habit with a standing answer, in key order.
@@ -338,6 +376,32 @@ mod tests {
         }
         let restored: Patterns = serde_json::from_str(&serde_json::to_string(&p).unwrap()).unwrap();
         assert_eq!(restored.habits(), p.habits());
+    }
+
+    #[test]
+    fn learned_lists_only_habits_and_carries_the_persons_answers() {
+        let mut p = Patterns::default();
+        // A one-off burst is tracked but is not a habit, so it is not reported.
+        work(&mut p, 500.0, &["one", "two", "three"]);
+        for d in 0..4 {
+            work(&mut p, 1000.0 + 86_400.0 * f64::from(d), &["terminal", "editor", "browser", "terminal", "editor", "browser", "files"]);
+        }
+        let key = "terminal > editor > browser";
+        {
+            let seen = p.habit_mut(key).unwrap();
+            seen.accepted = 2;
+            seen.declined = 1;
+            seen.standing_yes = true;
+        }
+        let learned = p.learned();
+        let habit = learned.iter().find(|h| h.key == key).expect("the habit is reported");
+        assert_eq!(habit.apps, ["terminal", "editor", "browser"]);
+        assert!(habit.times >= HABIT_TIMES && habit.days >= HABIT_DAYS);
+        assert_eq!((habit.accepted, habit.declined), (2, 1));
+        assert!(habit.standing_yes && !habit.never);
+        assert!(habit.last_seen > 0.0);
+        assert!(learned.iter().all(|h| h.key != "one > two > three"), "a burst is not a habit");
+        assert!(learned.iter().all(|h| h.times >= HABIT_TIMES && h.days >= HABIT_DAYS));
     }
 
     #[test]

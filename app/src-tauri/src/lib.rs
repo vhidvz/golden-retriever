@@ -448,6 +448,7 @@ pub fn run() {
             mind::training_feedback,
             mind::memories_list,
             mind::memory_forget,
+            mind::about_you,
             mind::journal_list,
             mind::export_data,
             talk::talk,

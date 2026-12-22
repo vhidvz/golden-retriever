@@ -115,7 +115,7 @@ beforeEach(() => {
 });
 
 describe("The sidebar", () => {
-  it("lists the twelve pages in order, each pointing at its route", async () => {
+  it("lists the thirteen pages in order, each pointing at its route", async () => {
     const wrapper = await mountSuspended(App, { route: "/" });
     await flushPromises();
 
@@ -126,6 +126,7 @@ describe("The sidebar", () => {
       "Talk",
       "Train",
       "Journal",
+      "About you",
       "Senses",
       "Skills",
       "Workflows",
@@ -134,8 +135,8 @@ describe("The sidebar", () => {
       "Account",
       "Settings",
     ]);
-    expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/senses", "/skills", "/workflows", "/apps", "/models", "/account", "/settings"]);
-    // The twelve links are read in three groups without changing their order.
+    expect(links.map(href)).toEqual(["/", "/notices", "/talk", "/train", "/journal", "/about", "/senses", "/skills", "/workflows", "/apps", "/models", "/account", "/settings"]);
+    // The thirteen links are read in three groups without changing their order.
     expect(wrapper.findAll("nav.sidebar .nav-group").map((group) => group.text())).toEqual([
       "With him",
       "On your desktop",
@@ -172,6 +173,7 @@ describe("The sidebar", () => {
       "گفتگو",
       "آموزش",
       "دفترچه",
+      "دربارهٔ تو",
       "حس‌ها",
       "مهارت‌ها",
       "روال‌ها",

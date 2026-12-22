@@ -37,6 +37,7 @@ const nav = computed<NavGroup[]>(() => [
       { to: "/talk", label: t.value.nav.talk },
       { to: "/train", label: t.value.nav.train },
       { to: "/journal", label: t.value.nav.journal },
+      { to: "/about", label: t.value.nav.about },
     ],
   },
   {
@@ -67,6 +68,7 @@ const ICONS: Record<string, string> = {
   "/talk": "M4 5.5h16v10.5H9.5L4 19.5V5.5Z M8 9h8 M8 12.5h5",
   "/train": "M5 5.5h10.5a3.5 3.5 0 0 1 3.5 3.5v9.5H8.5A3.5 3.5 0 0 1 5 15V5.5Z M9 9.5h6 M9 13h4",
   "/journal": "M6.5 4h11v16h-11z M9.5 8h5 M9.5 12h5 M9.5 16h3",
+  "/about": "M12 20s-7-4.2-7-9.5A4 4 0 0 1 12 7a4 4 0 0 1 7 3.5C19 15.8 12 20 12 20Z M12 7V4.5",
   "/senses": "M2.5 12s3.7-6 9.5-6 9.5 6 9.5 6-3.7 6-9.5 6-9.5-6-9.5-6Z M12 9.2a2.8 2.8 0 1 0 0 5.6 2.8 2.8 0 0 0 0-5.6Z",
   "/skills": "M12 3.5 14.3 9l5.7 2.5-5.7 2.5L12 19.5 9.7 14 4 11.5 9.7 9 12 3.5Z",
   "/workflows": "M5 5.5h5.5v4.5H5z M13.5 14h5.5v4.5h-5.5z M7.8 10v4h5.7",

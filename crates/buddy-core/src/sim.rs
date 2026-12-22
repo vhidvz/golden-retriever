@@ -6,7 +6,7 @@ use crate::language::{self, Heard, TRICKS};
 use crate::model::{self, Activity, Body, Identity, Life, Settings};
 use crate::mood::Mood;
 use crate::needs::Needs;
-use crate::patterns::Patterns;
+use crate::patterns::{LearnedHabit, Patterns};
 use crate::perception::{CONTEXT_TTL_SECS, ContextReport, Stimulus};
 use crate::personality::{Personality, drift};
 use crate::proto::StateMsg;
@@ -492,6 +492,11 @@ impl Sim {
     /// Every habit the person gave a standing answer about, for the Skills page.
     pub fn habit_answers(&self) -> Vec<crate::patterns::HabitAnswer> {
         self.patterns.answers()
+    }
+
+    /// Every habit he has noticed, with the person's answers, for the About page.
+    pub fn learned_habits(&self) -> Vec<LearnedHabit> {
+        self.patterns.learned()
     }
 
     /// Takes a standing answer back. True when one was there.
