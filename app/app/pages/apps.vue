@@ -225,13 +225,11 @@ function removeServer(server: McpServerView): void {
             <h2 dir="auto">{{ server.name }}</h2>
             <p class="muted small">{{ transportWords(server) }} · {{ stateWords(server) }}</p>
           </div>
-          <template v-if="server.transport === 'local'">
-            <button v-if="server.enabled && server.state !== 'connected'" :disabled="busy" @click="turnOff(server)">{{ t.apps.turnOff }}</button>
-            <button :disabled="busy" @click="toggle(server)">{{ toggleLabel(server) }}</button>
-          </template>
+          <button v-if="server.enabled && server.state !== 'connected'" :disabled="busy" @click="turnOff(server)">{{ t.apps.turnOff }}</button>
+          <button :disabled="busy" @click="toggle(server)">{{ toggleLabel(server) }}</button>
           <button :disabled="busy" @click="removeServer(server)">{{ removing === server.name ? t.apps.confirmRemove : t.apps.remove }}</button>
         </div>
-        <p v-if="server.transport === 'remote'" class="muted small">{{ t.apps.remoteNotBuilt }}</p>
+        <p v-if="server.transport === 'remote' && server.state !== 'connected'" class="muted small">{{ t.apps.remoteSignInHint }}</p>
         <p v-if="server.error" role="alert" class="warn small">{{ serverError(server.error) }}</p>
 
         <h3>{{ t.apps.tools }}</h3>

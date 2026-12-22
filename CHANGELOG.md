@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Remote MCP servers connect over Streamable HTTP; Connect signs you in through your browser. @vhidvz
 - Accessibility and typing context: a focused control, a memory-only note, and Linux and Windows readers. @vhidvz
 - Workflows can activate a control or type into a field, and confirm each action on replay. @vhidvz
 - Home is a portrait of him: his name large, needs in plain words, three sidebar groups and his face as the mark. @vhidvz
@@ -37,7 +38,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Settings tell the other applications' server file as set up or invalid, never connected. @vhidvz
 - A Connected apps page shows each server's tools; one you allow joins the model in chat and Talk. @vhidvz
 - A connected app's calls are logged by server, tool, time and outcome; disconnecting stops a call at once. @vhidvz
-- A remote server in the server file reads not available in this version, never as a passing outage. @vhidvz
 - A server can be added from the page, saved off until you connect it, and removed with a second press. @vhidvz
 - A server's own error output goes to the log with its name, so a failure can be read afterward. @vhidvz
 - The server file is limited to 20 servers and 200 tools each; a bigger list is refused, never cut. @vhidvz

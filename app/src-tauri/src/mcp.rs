@@ -1,9 +1,11 @@
 //! The other applications' servers in the app: connect the enabled ones, keep their state, and
 //! hand their allowed tools to the model's registry (T9.3/T9.4).
 //!
-//! The host is a cache of live stdio clients. It never writes `mcp.json` here; the Connected
-//! apps page's own commands read and write the file, and the host follows a refresh. A failure
-//! is a state and a code, never an error that reaches the panel raw.
+//! The host is a cache of live clients, local over stdio or remote over Streamable HTTP. It
+//! never writes `mcp.json` here; the Connected apps page's own commands read and write the
+//! file, and the host follows a refresh. Remote OAuth tokens live only in the OS credential
+//! store through [`buddy_mcp::CredentialBackend`]; a failure is a state and a code, never an
+//! error that reaches the panel raw and never a token.
 //!
 //! A refresh reconciles: a server whose saved definition changed is restarted, and a client that
 //! stopped answering is dropped and started again, so a hand-edited permission (or a crashed
@@ -12,11 +14,16 @@
 use crate::AppState;
 use crate::log::{info, warning};
 use buddy_ai::ToolHandler;
-use buddy_mcp::{McpClient, McpFailure, Permission, ServerConfig, ToolInfo, Transport};
+use buddy_mcp::oauth::{self, CredentialBackend, KeyringStore};
+use buddy_mcp::{HttpAuth, McpClient, McpFailure, Permission, ServerConfig, ToolInfo, Transport};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::{oneshot, watch};
+
+/// How long the person has to finish signing in to a remote server in the browser.
+pub const MCP_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(120);
 
 struct Connected {
     server: ServerConfig,
@@ -62,7 +69,6 @@ impl Drop for PendingGuard {
 }
 
 /// The live clients, by server name.
-#[derive(Default)]
 pub struct McpHost {
     connected: Arc<Mutex<BTreeMap<String, Connected>>>,
     last_error: Arc<Mutex<BTreeMap<String, String>>>,
@@ -71,6 +77,15 @@ pub struct McpHost {
     /// One connect at a time: the launch refresh and a page action can otherwise both spawn
     /// the same server and one child would be left running with no owner.
     connecting: tokio::sync::Mutex<()>,
+    /// Where remote servers' OAuth credentials live. The app passes the OS credential store;
+    /// a test substitutes an in-memory one so no real store is touched.
+    credentials: Arc<dyn CredentialBackend>,
+}
+
+impl Default for McpHost {
+    fn default() -> McpHost {
+        McpHost::new()
+    }
 }
 
 /// One line of the call log.
@@ -98,8 +113,7 @@ pub struct ServerView {
     pub enabled: bool,
     /// "local" or "remote", in plain words for the page.
     pub transport: &'static str,
-    /// "not set up", "unreachable", "connected", or "not available" for a transport this
-    /// version does not carry.
+    /// "not set up", "unreachable" or "connected".
     pub state: &'static str,
     pub error: Option<String>,
     pub tools: Vec<ToolView>,
@@ -118,7 +132,18 @@ pub struct McpView {
 
 impl McpHost {
     pub fn new() -> McpHost {
-        McpHost::default()
+        McpHost::with_store(Arc::new(KeyringStore))
+    }
+
+    pub fn with_store(credentials: Arc<dyn CredentialBackend>) -> McpHost {
+        McpHost {
+            connected: Arc::default(),
+            last_error: Arc::default(),
+            calls: Arc::default(),
+            pending: Arc::default(),
+            connecting: tokio::sync::Mutex::new(()),
+            credentials,
+        }
     }
 
     /// The allowed tools of every connected server, for the model's registry. A call is
@@ -196,19 +221,26 @@ impl McpHost {
             .collect()
     }
 
+    /// Connects one enabled server without opening a browser: a remote server uses only the
+    /// credentials already stored for it (`unauthorized` when it needs the person's sign-in).
+    pub async fn connect(&self, server: &ServerConfig) -> Result<(), McpFailure> {
+        self.connect_with(server, None).await
+    }
+
+    /// Connects one enabled server and, for a remote server that asks for authorization,
+    /// opens the browser sign-in once. The page's Connect button uses this path.
+    pub async fn connect_interactive(&self, server: &ServerConfig, auth: HttpAuth<'_>) -> Result<(), McpFailure> {
+        self.connect_with(server, Some(auth)).await
+    }
+
     /// Connects one enabled server. A live client whose saved definition still matches is
     /// asked for its tool list again — a client that no longer answers is restarted once; a
     /// changed definition restarts it too, so a hand-edited permission is never kept stale.
-    pub async fn connect(&self, server: &ServerConfig) -> Result<(), McpFailure> {
+    async fn connect_with(&self, server: &ServerConfig, auth: Option<HttpAuth<'_>>) -> Result<(), McpFailure> {
         let _connecting = self.connecting.lock().await;
         if !server.enabled {
             self.disconnect(&server.name);
             return Ok(());
-        }
-        if matches!(server.transport, Transport::Http { .. }) {
-            self.disconnect(&server.name);
-            // The remote transport is T9.5: a saved one is a state, not an outage.
-            return Err(McpFailure::new("not_available", "the remote transport is not built"));
         }
         let same = {
             let connected = self.connected.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -232,7 +264,10 @@ impl McpHost {
         }
         let mut client = match &server.transport {
             Transport::Stdio { command, args, env } => McpClient::connect_stdio(&server.name, command, args, env).await,
-            Transport::Http { .. } => unreachable!("a remote server was refused above"),
+            Transport::Http { url } => match auth {
+                Some(auth) => McpClient::connect_http_interactive(&server.name, url, Arc::clone(&self.credentials), auth).await,
+                None => McpClient::connect_http(&server.name, url, Arc::clone(&self.credentials)).await,
+            },
         }?;
         let tools = match client.list_tools().await {
             Ok(tools) => tools,
@@ -271,6 +306,12 @@ impl McpHost {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert(server.name.clone(), Connected { server: server.clone(), client: Arc::new(client), tools, cancel });
         Ok(())
+    }
+
+    /// Removes a server's stored remote credentials; called when the server is removed from
+    /// the file, so a later server with the same name never inherits them.
+    pub fn forget_credentials(&self, name: &str) {
+        oauth::forget(name, self.credentials.as_ref());
     }
 
     /// Drops a server's client and stops its in-flight calls; a later call reconnects on the
@@ -332,9 +373,7 @@ impl McpHost {
             .map(|server| {
                 let live = connected.get(&server.name);
                 let remote = matches!(server.transport, Transport::Http { .. });
-                let state = if remote {
-                    "not available"
-                } else if live.is_some() {
+                let state = if live.is_some() {
                     "connected"
                 } else if server.enabled && errors.contains_key(&server.name) {
                     "unreachable"
@@ -363,7 +402,7 @@ impl McpHost {
                     enabled: server.enabled,
                     transport: if remote { "remote" } else { "local" },
                     state,
-                    error: if server.enabled && !remote { errors.get(&server.name).cloned() } else { None },
+                    error: if server.enabled { errors.get(&server.name).cloned() } else { None },
                     tools,
                 }
             })
@@ -390,7 +429,7 @@ impl McpHost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use buddy_mcp::{Permission, Transport};
+    use buddy_mcp::{MemoryStore, Permission, Transport};
     use serde_json::{Map, Value};
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -509,17 +548,122 @@ mod tests {
         host.disconnect("crash");
     }
 
+    struct HttpFixture {
+        _child: tokio::process::Child,
+        url: String,
+    }
+
+    async fn http_fixture(args: &[&str]) -> HttpFixture {
+        use tokio::io::AsyncBufReadExt;
+        let script = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("crates")
+            .join("buddy-mcp")
+            .join("tests")
+            .join("fixtures")
+            .join("mcp-http-server.mjs");
+        let mut child = tokio::process::Command::new("node")
+            .arg(&script)
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("node starts the HTTP fixture");
+        let stdout = child.stdout.take().expect("the fixture prints its port");
+        let mut lines = tokio::io::BufReader::new(stdout).lines();
+        let line = tokio::time::timeout(std::time::Duration::from_secs(10), lines.next_line())
+            .await
+            .expect("the fixture reports its port")
+            .expect("the banner is readable")
+            .expect("a banner line");
+        let port: u16 = line.strip_prefix("listening ").expect("the fixture banner").trim().parse().expect("a port");
+        HttpFixture { url: format!("http://127.0.0.1:{port}/mcp"), _child: child }
+    }
+
+    /// A browser stand-in for the app test: it follows the authorization page as the system
+    /// browser would, through the fixture's redirect to the loopback callback.
+    #[derive(Default)]
+    struct Browser {
+        opened: Mutex<Vec<url::Url>>,
+    }
+
+    impl buddy_mcp::Opener for Browser {
+        fn open_url(&self, page: &url::Url) -> Result<(), String> {
+            self.opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(page.clone());
+            let page = page.clone();
+            tokio::spawn(async move {
+                let client =
+                    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::limited(8)).build().expect("the test browser builds");
+                let _ = client.get(page).send().await;
+            });
+            Ok(())
+        }
+    }
+
+    fn tokens_in(stored: &str) -> (String, String) {
+        let parsed: serde_json::Value = serde_json::from_str(stored).expect("stored credentials are JSON");
+        let mut found = Vec::new();
+        fn collect(value: &serde_json::Value, found: &mut Vec<String>) {
+            match value {
+                serde_json::Value::String(text) if text.starts_with("access-") || text.starts_with("refresh-") => found.push(text.clone()),
+                serde_json::Value::Object(map) => map.values().for_each(|value| collect(value, found)),
+                serde_json::Value::Array(items) => items.iter().for_each(|value| collect(value, found)),
+                _ => {}
+            }
+        }
+        collect(&parsed, &mut found);
+        let access = found.iter().find(|value| value.starts_with("access-")).cloned().expect("an access token is stored");
+        let refresh = found.iter().find(|value| value.starts_with("refresh-")).cloned().expect("a refresh token is stored");
+        (access, refresh)
+    }
+
     #[tokio::test]
-    async fn a_remote_server_is_not_available_rather_than_unreachable() {
-        let host = McpHost::new();
+    async fn a_remote_server_without_sign_in_reads_unauthorized_not_unreachable() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let host = McpHost::with_store(Arc::new(MemoryStore::new()));
         let mut remote = server("remote", true, Permission::Allow);
-        remote.transport = Transport::Http { url: "https://mcp.acme.dev/mcp".into() };
-        assert_eq!(host.connect(&remote).await.unwrap_err().code, "not_available");
+        remote.transport = Transport::Http { url: fixture.url.clone() };
         host.refresh(&[remote.clone()]).await;
         let shown = view(&host, &[remote]);
-        assert_eq!(shown.servers[0].state, "not available");
-        assert_eq!(shown.servers[0].error, None, "an unbuilt transport is not an outage");
+        assert_eq!(shown.servers[0].state, "unreachable", "an authorization refusal is not connected");
+        assert_eq!(shown.servers[0].error.as_deref(), Some("unauthorized"));
         assert_eq!(shown.servers[0].transport, "remote");
+        assert!(host.handlers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_remote_server_connects_with_a_browser_sign_in_and_the_view_never_carries_a_token() {
+        let fixture = http_fixture(&["--auth"]).await;
+        let memory = Arc::new(MemoryStore::new());
+        let host = McpHost::with_store(memory.clone());
+        let mut saved = server("remote", true, Permission::Allow);
+        saved.transport = Transport::Http { url: fixture.url.clone() };
+        let browser = Browser::default();
+        host.connect_interactive(&saved, HttpAuth { opener: &browser, language: Some("en"), timeout: std::time::Duration::from_secs(10) })
+            .await
+            .expect("the sign-in flow connects the remote server");
+        assert_eq!(browser.opened.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).len(), 1, "one sign-in page opened");
+        let handlers = host.handlers();
+        assert_eq!(handlers.len(), 1);
+        let mut args = Map::new();
+        args.insert("text".into(), Value::String("hi".into()));
+        assert_eq!(handlers[0].call(&args).await.expect("the remote tool runs"), "echo: hi");
+        let shown = view(&host, std::slice::from_ref(&saved));
+        assert_eq!(shown.servers[0].state, "connected");
+        let shown_json = serde_json::to_string(&shown).expect("the view is JSON");
+        let stored = memory.stored("remote").expect("the OAuth credentials are in the credential store");
+        let (access, refresh) = tokens_in(&stored);
+        assert!(!shown_json.contains(&access), "the view carries no access token");
+        assert!(!shown_json.contains(&refresh), "the view carries no refresh token");
+        let file = buddy_mcp::McpFile { servers: vec![saved.clone()] }.to_json().expect("the settings model is JSON");
+        assert!(!file.contains(&access), "mcp.json carries no token");
+        assert!(!file.contains(&refresh));
+        host.disconnect("remote");
+        host.forget_credentials("remote");
+        assert!(!memory.has("remote"), "removing the server forgets its credentials");
     }
 
     #[test]
@@ -750,25 +894,42 @@ pub async fn mcp_refresh(state: State<'_, Arc<AppState>>) -> Result<McpView, Cmd
     Ok(shown)
 }
 
+/// Opens a link through the app's opener port, for the remote-server sign-in browser seam.
+struct ShellOpener<'a>(&'a dyn crate::ports::Opener);
+
+impl buddy_mcp::Opener for ShellOpener<'_> {
+    fn open_url(&self, url: &url::Url) -> Result<(), String> {
+        self.0.open_url(url)
+    }
+}
+
 /// Enables or disables one server. Saved and connected stay different states: a failed
-/// connection leaves the server saved, enabled and unreachable. A remote server cannot be
-/// enabled: this version does not carry its transport.
+/// connection leaves the server saved, enabled and unreachable. Enabling a remote server may
+/// open the system browser for its sign-in; disabling one keeps its stored credentials so it
+/// can be turned on again without another sign-in.
 #[tauri::command]
-pub async fn mcp_set_enabled(state: State<'_, Arc<AppState>>, name: String, enabled: bool) -> Result<McpView, CmdError> {
+pub async fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, Arc<AppState>>, name: String, enabled: bool) -> Result<McpView, CmdError> {
     let path = state.paths.mcp_file();
     let mut file = load(&path)?;
     let Some(server) = file.servers.iter_mut().find(|server| server.name == name) else {
         return Err(CmdError::new("unknown_server"));
     };
-    if enabled && matches!(server.transport, Transport::Http { .. }) {
-        return Err(CmdError::new("not_available"));
-    }
     server.enabled = enabled;
     let updated = server.clone();
     save(&path, &file)?;
     if enabled {
         state.mcp.clear_error(&updated.name);
-        if let Err(error) = state.mcp.connect(&updated).await {
+        let failure = match &updated.transport {
+            Transport::Http { .. } => {
+                let opener = crate::ports::AppOpener::new(app);
+                let shell = ShellOpener(&opener);
+                let language = state.life.language().filter(|language| language == "en" || language == "fa");
+                let auth = HttpAuth { opener: &shell, language: language.as_deref(), timeout: MCP_SIGN_IN_TIMEOUT };
+                state.mcp.connect_interactive(&updated, auth).await.err()
+            }
+            Transport::Stdio { .. } => state.mcp.connect(&updated).await.err(),
+        };
+        if let Some(error) = failure {
             warning!("MCP server '{}' cannot connect: {}: {}", updated.name, error.code, error.detail);
             state.mcp.note_error(&updated.name, error.code);
         }
@@ -874,6 +1035,7 @@ pub fn mcp_remove_server(state: State<'_, Arc<AppState>>, name: String) -> Resul
     save(&path, &file)?;
     state.mcp.disconnect(&name);
     state.mcp.clear_error(&name);
+    state.mcp.forget_credentials(&name);
     Ok(state.mcp.view(&file.servers, true, &path))
 }
 

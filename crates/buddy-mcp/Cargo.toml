@@ -1,12 +1,15 @@
 [package]
 name = "buddy-mcp"
-description = "MCP client for other applications' servers: the registry and the stdio connection."
+description = "MCP client for other applications' servers: the registry, the stdio connection, remote Streamable HTTP and its sign-in."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+async-trait = "0.1.89"
+keyring.workspace = true
+reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

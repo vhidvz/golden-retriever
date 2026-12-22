@@ -5,9 +5,11 @@
 //! result takes before the tool loop sees it (T9.1 and T9.2).
 
 pub mod client;
+pub mod oauth;
 pub mod registry;
 pub mod tools;
 
-pub use client::{McpClient, McpFailure};
+pub use client::{HttpAuth, McpClient, McpFailure};
+pub use oauth::{CredentialBackend, KeyringStore, MemoryStore, Opener};
 pub use registry::{McpError, McpFile, Permission, ServerConfig, Transport};
 pub use tools::{ToolCall, ToolInfo};

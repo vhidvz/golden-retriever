@@ -446,8 +446,7 @@ export interface McpServerView {
   name: string;
   enabled: boolean;
   transport: "local" | "remote";
-  /** "not available" is a transport this version does not carry, not an outage. */
-  state: "not set up" | "unreachable" | "connected" | "not available";
+  state: "not set up" | "unreachable" | "connected";
   error: string | null;
   tools: McpToolView[];
 }

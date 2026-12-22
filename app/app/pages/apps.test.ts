@@ -62,9 +62,9 @@ const VIEW = {
     },
     {
       name: "remote-one",
-      enabled: true,
+      enabled: false,
       transport: "remote",
-      state: "not available",
+      state: "not set up",
       error: null,
       tools: [],
     },
@@ -115,9 +115,9 @@ describe("Connected apps", () => {
     expect((calendar.find("select").element as HTMLSelectElement).value).toBe("allow");
 
     const remote = serverCard(wrapper, "remote-one");
-    expect(remote.text()).toContain("Remote · Not available");
-    expect(remote.text()).toContain("Remote servers are not available in this version.");
-    expect(remote.findAll("button").map((button) => button.text())).toEqual(["Remove"]);
+    expect(remote.text()).toContain("Remote · Not set up");
+    expect(remote.text()).toContain("Connecting opens your browser to sign in.");
+    expect(remote.findAll("button").map((button) => button.text())).toEqual(["Connect", "Remove"]);
 
     expect(wrapper.text()).toContain("calendar · list_events");
     expect(wrapper.text()).toContain("done");
@@ -131,6 +131,32 @@ describe("Connected apps", () => {
     await serverCard(wrapper, "calendar").find("button").trigger("click");
     await flushPromises();
     expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("calendar", false);
+
+    const remote = serverCard(wrapper, "remote-one");
+    await remote.findAll("button").find((button) => button.text() === "Connect")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("remote-one", true);
+    wrapper.unmount();
+  });
+
+  it("shows a remote server that needs sign-in with Retry and Turn off", async () => {
+    const refused = {
+      ...VIEW,
+      servers: [{ name: "remote-one", enabled: true, transport: "remote", state: "unreachable", error: "unauthorized", tools: [] }],
+    };
+    apiMock.mcpState.mockResolvedValue(refused);
+    const wrapper = await mountSuspended(App, { route: "/apps" });
+    await flushPromises();
+
+    const card = serverCard(wrapper, "remote-one");
+    expect(card.text()).toContain("Remote · Unreachable");
+    expect(card.text()).toContain("Signing in to that server did not finish. Try connecting again.");
+    expect(card.text()).toContain("Connecting opens your browser to sign in.");
+    expect(card.findAll("button").map((button) => button.text())).toEqual(["Turn off", "Try again", "Remove"]);
+
+    await card.findAll("button").find((button) => button.text() === "Try again")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.mcpSetEnabled).toHaveBeenCalledWith("remote-one", true);
     wrapper.unmount();
   });
 
