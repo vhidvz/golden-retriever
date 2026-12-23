@@ -108,10 +108,12 @@ pub fn frame_matches(wanted: &str, found: &str) -> bool {
     wanted == found || wanted.contains(&found) || found.contains(&wanted)
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn name_matches(wanted: &str, found: &str) -> bool {
     wanted.trim().eq_ignore_ascii_case(found.trim())
 }
 
+#[cfg(any(target_os = "linux", test))]
 pub fn target_matches(control: &AccessibleControl, target: &ControlTarget) -> bool {
     app_matches(&target.app, &control.app)
         && frame_matches(&target.frame, &control.frame)

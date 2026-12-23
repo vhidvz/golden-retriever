@@ -615,7 +615,7 @@ impl ProcessorBook {
             if faults.reorder {
                 self.pending.push(delivery);
                 if self.pending.len() >= 2 {
-                    let mut flush: Vec<Delivery> = self.pending.drain(..).collect();
+                    let mut flush = std::mem::take(&mut self.pending);
                     flush.reverse();
                     ready.extend(flush);
                 }
@@ -628,7 +628,7 @@ impl ProcessorBook {
 
     /// The deliveries the reorder fault held back, newest generation first.
     pub(crate) fn flush_pending(&mut self) -> Vec<Delivery> {
-        let mut flush: Vec<Delivery> = self.pending.drain(..).collect();
+        let mut flush = std::mem::take(&mut self.pending);
         flush.reverse();
         flush
     }

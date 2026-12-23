@@ -303,7 +303,7 @@ pub fn set_text(target: &ControlTarget, text: &str, check: super::Check<'_>) -> 
     check()?;
     unsafe { pattern.SetValue(&BSTR::from(text)) }.map_err(|_| "action_failed")?;
     let stored = unsafe { pattern.CurrentValue() }.map_err(|_| "action_failed")?;
-    if stored.to_string() != text {
+    if stored != *text {
         return Err("action_failed");
     }
     Ok(ControlOutcome { event: "text_set" })

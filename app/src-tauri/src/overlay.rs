@@ -70,6 +70,7 @@ pub fn screen_hit(cursor_x: f64, cursor_y: f64, window_x: f64, window_y: f64, sc
 /// The input region rectangle for the Linux GTK window, in widget-local pixels. While a drag
 /// is active the whole strip accepts moves so a fast pointer cannot leave the shaped region;
 /// otherwise only the body box does, and a hidden or ducked dog leaves a 1×1 empty region.
+#[cfg(any(target_os = "linux", test))]
 fn input_region(rect: Option<(f64, f64, f64, f64)>, width_css: f64, height_css: f64, dragging: bool) -> (i32, i32, i32, i32) {
     if dragging {
         return (0, 0, width_css.ceil().max(1.0) as i32, height_css.ceil().max(1.0) as i32);

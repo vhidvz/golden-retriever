@@ -400,7 +400,7 @@ unsafe fn process_app_name(pid: u32) -> Option<String> {
         return None;
     }
     let path = String::from_utf16_lossy(&buffer[..size as usize]);
-    let file = path.rsplit(|c| c == '\\' || c == '/').next().unwrap_or(&path);
+    let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
     let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
     Some(stem.to_string())
 }

@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(u16::from_le_bytes([wav[34], wav[35]]), 16, "16-bit");
         assert_eq!(&wav[36..40], b"data");
         assert_eq!(u32::from_le_bytes([wav[40], wav[41], wav[42], wav[43]]), 8);
-        let samples: Vec<i16> = wav[44..].chunks_exact(2).map(|b| i16::from_le_bytes([b[0], b[1]])).collect();
+        let samples: Vec<i16> = wav[44..].as_chunks::<2>().0.iter().map(|b| i16::from_le_bytes(*b)).collect();
         assert_eq!(samples[0], 0);
         assert_eq!(samples[1], 32_767);
         assert_eq!(samples[2], -32_767);

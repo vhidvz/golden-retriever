@@ -65,7 +65,12 @@ impl FakeClock {
     pub fn advance(&self, seconds: f64) {
         use std::sync::atomic::Ordering;
         self.unix.fetch_add(seconds as i64, Ordering::SeqCst);
-        let _ = self.mono.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |bits| Some((f64::from_bits(bits) + seconds).to_bits()));
+        // A plain exchange loop: `fetch_update` is deprecated on newer toolchains and its new name
+        // is not available on the workspace's minimum one.
+        let mut bits = self.mono.load(Ordering::SeqCst);
+        while let Err(seen) = self.mono.compare_exchange(bits, (f64::from_bits(bits) + seconds).to_bits(), Ordering::SeqCst, Ordering::SeqCst) {
+            bits = seen;
+        }
     }
 }
 
