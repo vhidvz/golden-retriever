@@ -1831,7 +1831,8 @@ fn activity_page(ledger: &Ledger, models: &ModelBook, payments: &PaymentsBook, a
                     let id = if route.is_empty() { format!("usage-day-{day}") } else { format!("usage-day-{route}-{day}") };
                     let slot = usage_days.entry((route, day)).or_insert((0, entry.at, id));
                     slot.0 = slot.0.saturating_add(entry.amount_micro);
-                    slot.1 = slot.1.max(entry.at);
+                    // The day stands at its first usage: its last would move between two pages.
+                    slot.1 = slot.1.min(entry.at);
                 }
                 EntryKind::TopUp => rows.push(ActivityRow {
                     id: entry.id.clone(),
