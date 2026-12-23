@@ -31,11 +31,14 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Linux system libraries for the webview and tray
+      # The same list as docs/development.md: the webview and tray, then sound, screen capture and
+      # the camera (libclang generates the bindings of the last three).
+      - name: Linux system libraries
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
+            libasound2-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libegl-dev libdbus-1-dev libxcb1-dev libxcb-randr0-dev libclang-dev
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:
