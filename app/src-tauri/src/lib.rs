@@ -25,6 +25,7 @@ mod reconcile;
 mod reflection;
 mod roles;
 mod senses;
+mod session_end;
 mod settings;
 pub mod skills;
 mod spending;
@@ -397,6 +398,8 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         }
     });
     tauri::async_runtime::spawn(overlay::interaction_loop(handle.clone()));
+    tauri::async_runtime::spawn(overlay::follow_displays(handle.clone()));
+    session_end::watch(&handle);
     tauri::async_runtime::spawn(async move {
         let mut every_minute = tokio::time::interval(std::time::Duration::from_secs(60));
         every_minute.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

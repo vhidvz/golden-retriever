@@ -30,7 +30,7 @@ serde_json = "1.0.157"
 url = { version = "2.5.9", features = ["serde"] }
 uuid = { version = "1.29.3", features = ["v4", "serde"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "time", "sync"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "process", "signal", "time", "sync"] }
 # native-tls: SChannel and the OS trust store on Windows, OpenSSL on Linux (already a Tauri
 # prerequisite). It avoids the C/NASM toolchain the default rustls+aws-lc-rs provider needs
 # on Windows.

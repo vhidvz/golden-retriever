@@ -104,6 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- His last minutes are kept when you sign out, restart or shut down without choosing Quit. @vhidvz
+- He finds the bottom of the main screen again when a monitor comes, goes or changes its scale. @vhidvz
 - Account opens with what this computer knows when the server is away, and Models and Account offer to try again. @vhidvz
 - Latin names, paths and typed amounts read correctly on the Persian pages. @vhidvz
 - A failed model-list read keeps the known models and marks the gateway unreachable instead of empty. @vhidvz

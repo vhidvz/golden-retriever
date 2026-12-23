@@ -17,12 +17,17 @@ use crate::error::CmdError;
 use crate::log::info;
 use anyhow::{Context, Result};
 use buddy_core::{Activity, Command, Settings, StateMsg};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WebviewWindowBuilder};
 
 /// Room above his standing height, in logical pixels, for ears, jumps and a raised tail.
 const HEADROOM: f64 = 80.0;
+/// How often the displays are looked at: a monitor may come, go or change its scale, and a taskbar
+/// may move, and none of the three platforms' windowing layers reports all of it.
+const DISPLAY_POLL: Duration = Duration::from_secs(2);
+/// Where the strip was last put, so that it moves only when the displays did.
+static PLACED: Mutex<Option<Strip>> = Mutex::new(None);
 /// How often the Windows interaction loop checks whether the pointer is over him.
 #[cfg(not(target_os = "linux"))]
 const POINTER_POLL: Duration = Duration::from_millis(50);
@@ -254,9 +259,46 @@ pub fn remove(app: &AppHandle) {
     }
 }
 
-pub fn place(app: &AppHandle) -> Result<()> {
-    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
-    let window = app.get_webview_window("overlay").context("the overlay window is missing")?;
+/// The strip in physical screen pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Strip {
+    x: i32,
+    y: i32,
+    width: u32,
+    height: u32,
+    scale: f64,
+}
+
+impl Strip {
+    /// Along the bottom of a work area, high enough for him and never higher than the screen.
+    fn along(position: PhysicalPosition<i32>, size: PhysicalSize<u32>, scale: f64, size_px: f64) -> Self {
+        let height = (((size_px + HEADROOM) * scale).round() as u32).min(size.height);
+        let y = position.y + i32::try_from(size.height - height).unwrap_or(0);
+        Self { x: position.x, y, width: size.width, height, scale }
+    }
+}
+
+/// Follows the displays for as long as the app runs: he stays at the bottom of the primary screen
+/// when a monitor is plugged in or out, turned, rescaled, or its taskbar moves.
+pub async fn follow_displays(app: AppHandle) {
+    loop {
+        tokio::time::sleep(DISPLAY_POLL).await;
+        let Some(window) = app.get_webview_window("overlay") else {
+            continue;
+        };
+        // For a moment while the displays change there may be none; the next look finds them.
+        let Ok(strip) = wanted_strip(&app, &window) else { continue };
+        if *PLACED.lock().unwrap_or_else(PoisonError::into_inner) == Some(strip) {
+            continue;
+        }
+        info!("the displays changed; placing the overlay again");
+        if let Err(e) = place(&app) {
+            crate::log::warning!("the overlay could not be placed again: {e:#}");
+        }
+    }
+}
+
+fn wanted_strip(app: &AppHandle, window: &WebviewWindow) -> Result<Strip> {
     // Wayland names no primary monitor, and a hidden window has no current one.
     let monitor = match window.primary_monitor()? {
         Some(m) => m,
@@ -266,25 +308,28 @@ pub fn place(app: &AppHandle) -> Result<()> {
         },
     };
     let area = *monitor.work_area();
-    let scale = monitor.scale_factor();
-    let size_px = state.life.status().state.size_px;
-    let height = (((size_px + HEADROOM) * scale).round() as u32).min(area.size.height);
+    let size_px = app.state::<Arc<AppState>>().life.status().state.size_px;
+    Ok(Strip::along(area.position, area.size, monitor.scale_factor(), size_px))
+}
+
+pub fn place(app: &AppHandle) -> Result<()> {
+    let state = Arc::clone(app.state::<Arc<AppState>>().inner());
+    let window = app.get_webview_window("overlay").context("the overlay window is missing")?;
+    let strip = wanted_strip(app, &window)?;
+    // Remembered before the attempt: one that fails is logged once, not every two seconds.
+    *PLACED.lock().unwrap_or_else(PoisonError::into_inner) = Some(strip);
     // On Wayland a non-resizable toplevel carries fixed min/max hints, so the compositor
     // ignores set_size; lift them for the placement, then restore the fixed strip size.
     let _ = window.set_resizable(true);
-    window.set_size(PhysicalSize::new(area.size.width, height))?;
-    let top = area.position.y + i32::try_from(area.size.height - height).unwrap_or(0);
-    window.set_position(PhysicalPosition::new(area.position.x, top))?;
+    window.set_size(PhysicalSize::new(strip.width, strip.height))?;
+    window.set_position(PhysicalPosition::new(strip.x, strip.y))?;
     let _ = window.set_resizable(false);
     // Shown first: on Linux a window that was never shown has no surface to make
     // click-through, and the windowing layer panics (found by the smoke run).
     window.show()?;
     window.set_ignore_cursor_events(true)?;
-    info!(
-        "overlay placed at ({}, {}) {}x{} on monitor {}x{} scale {}",
-        area.position.x, top, area.size.width, height, area.size.width, area.size.height, scale
-    );
-    state.life.set_walk_width(f64::from(area.size.width) / scale);
+    info!("overlay placed at ({}, {}) {}x{} scale {}", strip.x, strip.y, strip.width, strip.height, strip.scale);
+    state.life.set_walk_width(f64::from(strip.width) / strip.scale);
     Ok(())
 }
 
@@ -298,6 +343,19 @@ mod tests {
     fn the_overlay_is_wanted_only_when_the_setting_is_on() {
         assert!(wanted(&Settings::default()), "shown by default (D-046)");
         assert!(!wanted(&Settings { show_desktop_dog: false, ..Settings::default() }), "the setting hides him");
+    }
+
+    #[test]
+    fn the_strip_lies_along_the_bottom_of_whichever_screen_is_primary() {
+        let at = |x, y, w, h, scale| Strip::along(PhysicalPosition::new(x, y), PhysicalSize::new(w, h), scale, 200.0);
+        assert_eq!(at(0, 0, 1920, 1040, 1.0), Strip { x: 0, y: 760, width: 1920, height: 280, scale: 1.0 });
+        // A second screen to the left and higher, at another scale.
+        assert_eq!(at(-2560, -200, 2560, 1400, 1.5), Strip { x: -2560, y: 780, width: 2560, height: 420, scale: 1.5 });
+        // A screen lower than he is tall holds what it can.
+        assert_eq!(at(0, 0, 800, 200, 1.0), Strip { x: 0, y: 0, width: 800, height: 200, scale: 1.0 });
+        // The taskbar growing is a change; the same screen is none.
+        assert_ne!(at(0, 0, 1920, 1040, 1.0), at(0, 0, 1920, 1000, 1.0));
+        assert_eq!(at(0, 0, 1920, 1040, 1.0), at(0, 0, 1920, 1040, 1.0));
     }
 
     fn state(activity: Activity, x_frac: f64) -> StateMsg {
