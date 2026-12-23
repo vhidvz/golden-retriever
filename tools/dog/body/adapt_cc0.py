@@ -27,6 +27,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--model", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--bone-map", required=True)
+ap.add_argument("--growth", type=float, default=1.0, help="0 newborn .. 1 adult")
 a = ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:])
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -57,6 +58,17 @@ body.select_set(True)
 bpy.ops.object.parent_clear(type="CLEAR_KEEP_TRANSFORM")
 bpy.ops.object.transform_apply(location=True, rotation=True, scale=True)
 
+# The GLB splits the surface along its texture seams. Joined again, the skin moves as one sheet:
+# left split, every smoothing pass and every bend would open dark slits in the coat. The texture
+# coordinates and the shading normals live on the face corners and are kept.
+import bmesh  # noqa: E402
+
+mesh = bmesh.new()
+mesh.from_mesh(body.data)
+bmesh.ops.remove_doubles(mesh, verts=mesh.verts, dist=1e-6)
+mesh.to_mesh(body.data)
+mesh.free()
+
 # Face +Y with the left at -X: the source faces -Y.
 turn = Matrix.Rotation(math.radians(180.0), 4, "Z")
 body.data.transform(turn)
@@ -81,6 +93,20 @@ for edit_bone in armature.data.edit_bones:
     edit_bone.tail = ground @ edit_bone.tail
 bpy.ops.object.mode_set(mode="OBJECT")
 
+import os  # noqa: E402
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import age_body  # noqa: E402
+import eyelids  # noqa: E402
+import mouth  # noqa: E402
+
+adult_height = max_z - min_z
+eyes = eyelids.add(body, armature)
+jaw_axis = mouth.add(body, armature)
+height = age_body.shape(body, armature, a.growth, adult_height, eyes)
+age_body.colour(body, a.growth)
+paws = [armature.data.bones[n].head_local for n in ("frontFoot.L", "frontFoot.R")]
+
 body.parent = armature
 body.matrix_parent_inverse = armature.matrix_world.inverted()
 armature.name = "dog_rig"
@@ -88,9 +114,9 @@ body.name = "dog_body"
 
 bone_map = {
     "armature": "dog_rig",
-    "height": round(max_z - min_z, 4),
+    "height": round(height, 4),
     "ground_z": 0.0,
-    "ground_point": [-0.06, 0.30, 0.0],
+    "ground_point": [round(paws[0].x, 4), round((paws[0].y + paws[1].y) / 2, 4), 0.0],
     "bones": {
         "root": "root",
         "chest": "chest",
@@ -110,9 +136,29 @@ bone_map = {
         "hindRPaw": ["rearFoot.R", "rearToe.R"],
         "neck": "neck1",
         "head": "head",
-        "jaw": "jaw_01",
+        "jaw": "jaw",
+        "jawAxis": jaw_axis,
         "ears": ["ear.L_01", "ear.R_01"],
         "tail": "tail2",
+        # The chains the motion solver (tools/dog/rig_motion.py) works on: each leg from the hip
+        # to the paw, and the shares of the spine, neck and tail angles along their bones.
+        "legs": {
+            "FL": ["frontUpr.L", "frontLwr.L", "frontHorselink.L", "frontFoot.L"],
+            "FR": ["frontUpr.R", "frontLwr.R", "frontHorselink.R", "frontFoot.R"],
+            "HL": ["rearLeg.L_01", "rearLwr.L", "rearHorselink.L", "rearFoot.L"],
+            "HR": ["rearLeg.R_01", "rearLwr.R", "rearHorselink.R", "rearFoot.R"],
+        },
+        "spine": [["spine1", 0.35], ["spine2", 0.35], ["chest", 0.3]],
+        "neckChain": [["chest", 0.16], ["spine_04", 0.24], ["neck1", 0.42], ["head", 0.18]],
+        "neckRoot": "spine_04",
+        "shoulders": ["clavicle.L", "clavicle.R"],
+        "neckSlide": [["spine_04", 0.34], ["neck1", 0.36], ["head", 0.3]],
+        "neckSink": [["spine_04", 0.72], ["neck1", 0.16], ["head", 0.12]],
+        "tailChain": [["tail2", 0.42], ["tail3", 0.26], ["tail4", 0.2], ["tail_04", 0.12]],
+        "earChains": {"L": ["ear.L_01", "ear.L"], "R": ["ear.R_01", "ear.R"]},
+        "ribs": ["spine1", "spine2", "chest"],
+        "trunk": ["root", "spine_07", "spine_08", "hips", "spine1", "spine2", "spine_04", "chest",
+                  "rearLeg.L_01", "rearLeg.R_01"],
     },
 }
 

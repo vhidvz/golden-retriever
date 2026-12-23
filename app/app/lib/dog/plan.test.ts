@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import type { Manifest, Shot } from "./types";
 import { SET_G00, SET_G09 } from "./__fixtures__/manifest";
 import { state } from "./__fixtures__/state";
-import { planDraw, setFor } from "./plan";
+import { CLIPS } from "./catalog";
+import { framesAhead, planDraw, setFor } from "./plan";
 
 const SHOT: Shot = {
   clip: "stand_idle",
@@ -112,5 +113,29 @@ describe("setFor", () => {
 
   it("chooses the nearest set when there is no previous set", () => {
     expect(setFor(manifest, 0.9, null).id).toBe("g09");
+  });
+});
+
+describe("framesAhead", () => {
+  const set = SET_G09;
+  const names = (urls: string[]) => urls.map((url) => url.split("/").pop());
+
+  it("names the next frames of a loop, round its end", () => {
+    const clip = set.clips.find((item) => item.name === "stand_idle")!;
+    const last = (clip.frames - 1 + 0.5) / clip.fps;
+    const ahead = framesAhead(set, { ...SHOT, clip: "stand_idle", clipElapsed: last }, 3);
+    expect(names(ahead)).toEqual(["000.webp", "001.webp", "002.webp"]);
+  });
+
+  it("names both ways on at the end of a hold: round again, and out", () => {
+    const [from, until] = CLIPS.lie_chin!.hold!;
+    const held = { ...set, clips: [{ ...set.clips[0]!, name: "lie_chin", fps: 15, frames: 200, loop: true }] };
+    const ahead = framesAhead(held, { ...SHOT, clip: "lie_chin", clipElapsed: until - 0.5 / 15 }, 1);
+    const frame = (secs: number) => `${String(Math.floor(secs * 15)).padStart(3, "0")}.webp`;
+    expect(names(ahead)).toEqual([frame(until + 0.5 / 15), frame(from + 0.5 / 15)]);
+  });
+
+  it("asks for nothing when the set lacks the clip", () => {
+    expect(framesAhead(set, { ...SHOT, clip: "no_such_clip" })).toEqual([]);
   });
 });

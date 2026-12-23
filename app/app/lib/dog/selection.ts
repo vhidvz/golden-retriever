@@ -80,6 +80,9 @@ export function paceClip(activity: string, variant: number): string {
 /** The activities that settle into a resting posture (dog-motion.md 7.1). */
 const RESTING_ACTIVITIES: ReadonlySet<string> = new Set(["stand", "sit", "lie", "sleep"]);
 
+/** The activities whose clip may end before they do, and then give way to the posture's idle. */
+const SETTLING_ACTIVITIES: ReadonlySet<string> = new Set(["greet", "play_bow", "yawn"]);
+
 /** Only the awake resting activities have look clips; an asleep dog does not look (5.3). */
 const LOOK_ACTIVITIES: ReadonlySet<string> = new Set(["stand", "sit", "lie"]);
 
@@ -180,13 +183,15 @@ export function nextClip(input: NextClipInput): ClipChoice {
   if (previous === target.clip && !targetSpec.loop && previousElapsed < targetSpec.seconds) {
     return target;
   }
-
-  // A drawn transition already under way is held for its authored length.
-  if (previous !== null && TRANSITIONS.has(previous)) {
-    const inFlight = spec(previous);
-    if (previousElapsed < inFlight.seconds && inFlight.posture === target.posture) {
-      return { clip: previous, posture: inFlight.posture };
-    }
+  if (previous !== null && previousElapsed < spec(previous).seconds) {
+    // So is one that began late because he had to stand up for it: the activity's clock has
+    // passed the clip's length, but he has not finished yawning.
+    const own = SETTLING_ACTIVITIES.has(state.activity)
+      && baseClip(state.activity, state.variant, previousPosture) === previous
+      && !spec(previous).loop;
+    // A drawn transition is always finished. Cut off half way, he would jump back to a posture
+    // he has already left.
+    if (own || TRANSITIONS.has(previous)) return { clip: previous, posture: previousPosture };
   }
 
   // A look wins only once he is settled in the target resting posture: stand, sit and lie
@@ -202,11 +207,20 @@ export function nextClip(input: NextClipInput): ClipChoice {
     return { clip: lookClip(lookGaze, target.posture), posture: target.posture };
   }
 
-  // A posture change plays its drawn transition first, then the target (7.4).
+  // A posture change plays its drawn transition first, then the target (7.4). Where none is
+  // drawn the way leads through the lie, as it does for a dog.
   if (previousPosture !== target.posture) {
-    const transition = transitionClip(previousPosture, target.posture);
+    const from = lyingBase(previousPosture);
+    const to = lyingBase(target.posture);
+    const transition = transitionClip(from, to) ?? transitionClip(from, "lie");
     if (transition !== null) return { clip: transition, posture: spec(transition).posture };
   }
 
   return target;
+}
+
+/** The curl and the chin-down sleep ease in from the lie and back out to it within their own
+ * clips, so to a transition they are the lie. */
+function lyingBase(posture: Posture): Posture {
+  return posture === "sleep_curl" || posture === "sleep_chin" ? "lie" : posture;
 }

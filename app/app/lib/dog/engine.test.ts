@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { CLIPS } from "./catalog";
 import { DogEngine } from "./engine";
 import { state } from "./__fixtures__/state";
 
@@ -137,5 +138,64 @@ describe("DogEngine", () => {
     const first = engine.advance(0.1, s, []);
     const second = engine.advance(0.1, s, []);
     expect(second.clipElapsed - first.clipElapsed).toBeCloseTo(0.1, 1);
+  });
+
+  it("repeats only the held part of a clip, and lifts his head before he moves on", () => {
+    const engine = new DogEngine({ seed: 1 });
+    const eating = state({ activity: "eat" });
+    engine.advance(1 / 30, state({ activity: "stand" }), []);
+    const [from, until] = CLIPS.eat!.hold!;
+    let shot = engine.advance(1 / 30, eating, []);
+    expect(shot.clip).toBe("eat");
+    expect(shot.clipElapsed).toBeLessThan(0.1);
+    for (let i = 0; i < 300; i += 1) {
+      shot = engine.advance(1 / 30, eating, []);
+      if (i > 60) {
+        expect(shot.clipElapsed).toBeGreaterThanOrEqual(from - 0.05);
+        expect(shot.clipElapsed).toBeLessThan(until);
+      }
+    }
+    // The bowl is empty: the head comes up first, then he stands.
+    let ticks = 0;
+    do {
+      shot = engine.advance(1 / 30, state({ activity: "stand" }), []);
+      ticks += 1;
+      if (shot.clip === "eat") expect(shot.clipElapsed).toBeGreaterThanOrEqual(until);
+    } while (shot.clip === "eat" && ticks < 100);
+    expect(shot.clip).toBe("stand_idle");
+    expect(ticks / 30).toBeCloseTo(CLIPS.eat!.seconds - until, 0);
+  });
+
+  it("turns back from where he is when he is called back while leaving", () => {
+    const engine = new DogEngine({ seed: 1 });
+    const eating = state({ activity: "eat" });
+    engine.advance(1 / 30, eating, []);
+    for (let i = 0; i < 60; i += 1) engine.advance(1 / 30, eating, []);
+    engine.advance(1 / 30, state({ activity: "stand" }), []);
+    engine.advance(0.2, state({ activity: "stand" }), []);
+    const shot = engine.advance(1 / 30, eating, []);
+    expect(shot.clip).toBe("eat");
+    expect(shot.clipElapsed).toBeLessThan(CLIPS.eat!.hold![0]);
+  });
+
+  it("does not jump when the same resting activity begins again", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    let before = 0;
+    for (let i = 0; i < 90; i += 1) {
+      before = engine.advance(1 / 30, state({ activity: "stand", started: 999 }), []).clipElapsed;
+    }
+    const shot = engine.advance(1 / 30, state({ activity: "stand", started: 1_003 }), []);
+    expect(shot.clipElapsed - before).toBeCloseTo(1 / 30, 3);
+  });
+
+  it("plays a stretch from its beginning when he first had to stand up", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    for (let i = 0; i < 5; i += 1) engine.advance(1 / 30, state({ activity: "sit", started: 990 }), []);
+    const s = state({ activity: "stretch", started: 1_000.2, planned_secs: 6 });
+    let shot = engine.advance(1 / 30, s, []);
+    expect(shot.clip).toBe("sit_to_stand");
+    for (let i = 0; i < 90 && shot.clip !== "stretch"; i += 1) shot = engine.advance(1 / 30, s, []);
+    expect(shot.clip).toBe("stretch");
+    expect(shot.clipElapsed).toBeLessThan(0.1);
   });
 });

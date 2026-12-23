@@ -27,7 +27,7 @@ describe("recorder", () => {
     const walk = spec("walk");
     const clip = first(recordClip("walk", 1));
     expect(clip.frames.length).toBe(Math.round(walk.seconds * walk.fps));
-    expect(clip.frames.length).toBe(41);
+    expect(clip.frames.length).toBe(66);
   });
 
   it("copies the clip's catalog metadata", () => {
@@ -90,11 +90,10 @@ describe("recorder", () => {
     expect(frame.hindLFoot).toBeCloseTo(130);
   });
 
-  it("records the sampler's own frame rate for a 60 fps clip", () => {
-    const shake = spec("shake");
-    const clip = first(recordClip("shake", 1));
+  it("records the sampler's own frame rate for a fast clip", () => {
+    const scratch = spec("scratch_l");
+    const clip = first(recordClip("scratch_l", 1));
     expect(clip.fps).toBe(60);
-    expect(clip.frames.length).toBe(Math.round(shake.seconds * 60));
-    expect(clip.frames.length).toBe(120);
+    expect(clip.frames.length).toBe(Math.round(scratch.seconds * 60));
   });
 });

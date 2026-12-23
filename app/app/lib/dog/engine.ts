@@ -7,7 +7,7 @@
 // Plain TypeScript with relative imports only: the Node bake tools import this module too.
 
 import type { StateMsg } from "../api";
-import { CLIPS } from "./catalog";
+import { CLIPS, type ClipSpec } from "./catalog";
 import {
   PLAYBACK_MAX,
   PLAYBACK_MIN,
@@ -29,6 +29,10 @@ const FADE_SECS = 0.25;
 
 /** The most animation time one frame may advance: a sleep or a clock jump skips no clip. */
 const MAX_ANIMATION_DT = 0.25;
+
+/** With less of its activity left than this, a clip plays at its authored rate instead of being
+ * squeezed into it. */
+const MIN_SPREAD_SECS = 0.5;
 
 export interface DogEngineOptions {
   /**
@@ -73,8 +77,11 @@ export class DogEngine {
   private fadeFrom: string | null = null;
   private fadeFromElapsed = 0;
   private fade = 0;
-  /** The activity instance whose first frame was seen; a new instance is resumed (R13). */
-  private lastActivity: { activity: string; started: number } | null = null;
+  /** The clip on screen is playing its way out: the head comes up from the bowl, the chin from
+   * the ground, before the next clip begins. */
+  private leaving = false;
+  /** Where in the activity a progress clip took over, so it plays from its own beginning. */
+  private progressFrom = 0;
 
   constructor(options: DogEngineOptions = {}) {
     this.clock = options.clock ?? (() => Date.now() / 1000);
@@ -97,7 +104,8 @@ export class DogEngine {
       const at = lookTarget(args.at);
       const secs = args.secs;
       if (at === null || typeof secs !== "number" || !Number.isFinite(secs) || secs < 0) continue;
-      this.lookUntil = this.now + secs + LOOK_LINGER_SECS;
+      // A look that first has to lift the head off his paws lasts as long as any other.
+      this.lookUntil = this.now + secs + LOOK_LINGER_SECS + this.timeToLeave();
       // The core's per-instance seed picks the side when the event names no direction
       // (selection.ts's lookForEvent contract); the constructor seed stays renderer-local.
       this.lookGaze = lookForEvent(at, state.seed);
@@ -109,14 +117,14 @@ export class DogEngine {
     // while an active look still applies because he is settled in it.
     let previous = this.clip;
     let previousElapsed = this.elapsed;
-    let resumed: number | null = null;
     if (previous === null) {
       const target = targetClip(state, "stand", this.now);
       const targetSpec = CLIPS[target.clip];
       if (!targetSpec) throw new Error(`no clip "${target.clip}" in the catalog`);
-      resumed = this.takeResume(state, targetSpec.seconds, targetSpec.loop);
+      const resumed = this.resumeAt(state, targetSpec);
       previous = target.clip;
-      previousElapsed = targetSpec.loop ? (resumed ?? 0) : 0;
+      previousElapsed = targetSpec.loop ? resumed : 0;
+      this.elapsed = resumed;
     }
 
     const choice = nextClip({
@@ -127,37 +135,41 @@ export class DogEngine {
       lookUntil: this.lookUntil,
       lookGaze: this.lookGaze,
     });
-    const spec = CLIPS[choice.clip];
-    if (!spec) throw new Error(`no clip "${choice.clip}" in the catalog`);
+    const activitySeconds = activityElapsed(state, this.now);
 
-    // A new activity instance seen while a shot is already showing is resumed onto the clip
-    // the selector chose for it.
-    if (this.clip !== null) resumed = this.takeResume(state, spec.seconds, spec.loop);
-
-    if (choice.clip !== this.clip) {
-      if (this.clip !== null) {
-        this.fadeFrom = this.clip;
-        this.fadeFromElapsed = this.elapsed;
-        this.fade = 1;
-      }
+    if (this.clip === null) {
+      this.clip = choice.clip;
+      this.progressFrom = 0;
+    } else if (this.leave(choice.clip, step)) {
+      this.fadeFrom = this.clip;
+      this.fadeFromElapsed = this.elapsed;
+      this.fade = 1;
       this.clip = choice.clip;
       this.elapsed = 0;
+      this.leaving = false;
+      this.progressFrom = activitySeconds ?? 0;
     }
-    if (resumed !== null) this.elapsed = resumed;
+    const clip = this.clip;
+    const spec = CLIPS[clip];
+    if (!spec) throw new Error(`no clip "${clip}" in the catalog`);
+
     // A short one-shot restarts across its activity, and a long one spreads across it: the
     // activity's own clock, not the clip's, sets the frame (dog-motion.md 7.2).
-    const activitySeconds = activityElapsed(state, this.now);
-    if (PROGRESS_CLIPS.has(this.clip) && activitySeconds !== null && state.planned_secs > 0) {
-      // `progress` 0..1 maps onto the clip's authored seconds, so a 5 s stretch uses its
-      // whole 5 s instead of freezing at its 3 s end; the frame index follows progress.
-      const progress = Math.min(1, activitySeconds / state.planned_secs);
+    const left = state.planned_secs - this.progressFrom;
+    if (this.leaving) {
+      // `leave` has moved it already.
+    } else if (PROGRESS_CLIPS.has(clip) && activitySeconds !== null && left > MIN_SPREAD_SECS) {
+      // What is left of the activity maps onto the clip's authored seconds, so a 5 s stretch uses
+      // its whole 5 s instead of freezing at its 3 s end.
+      const progress = Math.min(1, Math.max(0, (activitySeconds - this.progressFrom) / left));
       this.elapsed = progress * spec.seconds;
-    } else if (REPEAT_CLIPS.has(this.clip) && activitySeconds !== null) {
+    } else if (REPEAT_CLIPS.has(clip) && activitySeconds !== null) {
       // The scratch's 0.175 s and the tail chase's 1.0 s turn wrap while the activity runs,
       // so each repeats instead of freezing on its last frame.
       this.elapsed = activitySeconds % spec.seconds;
     } else {
       this.elapsed += Math.min(step, MAX_ANIMATION_DT) * playbackRate(state, spec.ground_speed);
+      this.elapsed = withinHold(spec, this.elapsed);
     }
 
     if (this.fadeFrom !== null) {
@@ -169,7 +181,7 @@ export class DogEngine {
     }
 
     return {
-      clip: this.clip,
+      clip,
       posture: spec.posture,
       clipElapsed: this.elapsed,
       fadeFrom: this.fadeFrom,
@@ -189,26 +201,67 @@ export class DogEngine {
     this.fadeFrom = null;
     this.fadeFromElapsed = 0;
     this.fade = 0;
-    this.lastActivity = null;
+    this.leaving = false;
+    this.progressFrom = 0;
+  }
+
+  /** How long the clip on screen needs to come back to its resting posture, in seconds. */
+  private timeToLeave(): number {
+    const spec = this.clip === null ? undefined : CLIPS[this.clip];
+    if (!spec?.hold) return 0;
+    const out = spec.seconds - spec.hold[1];
+    return this.leaving ? Math.max(0, spec.seconds - this.elapsed) : out;
   }
 
   /**
-   * The elapsed time to start a newly seen activity at, or null when this is not the first
-   * frame of an activity in progress. A looping clip wraps its frame index, so it keeps the
-   * activity's full progress; a one-shot cannot run past its authored end. `started <= 0` and
-   * a start in the future mean "just started" (R13).
+   * Whether the clip on screen may give way to `next` now. A clip with a hold plays its way out
+   * first; this moves it there, by the full step, for a machine that slept has long finished it.
    */
-  private takeResume(state: StateMsg, seconds: number, loop: boolean): number | null {
-    const same =
-      this.lastActivity !== null &&
-      this.lastActivity.activity === state.activity &&
-      this.lastActivity.started === state.started;
-    if (same) return null;
-    this.lastActivity = { activity: state.activity, started: state.started };
-    if (!Number.isFinite(state.started) || state.started <= 0 || state.started > this.now) {
-      return null;
+  private leave(next: string, step: number): boolean {
+    const spec = this.clip === null ? undefined : CLIPS[this.clip];
+    if (!spec?.hold) return next !== this.clip;
+    const [from, until] = spec.hold;
+    const out = spec.seconds - until;
+    if (next === this.clip) {
+      // Called back while leaving: he turns round where he is.
+      if (this.leaving) this.elapsed = (from * Math.max(0, spec.seconds - this.elapsed)) / out;
+      this.leaving = false;
+      return false;
     }
-    const elapsed = Math.max(0, this.now - state.started);
-    return loop ? elapsed : Math.min(elapsed, seconds);
+    if (!this.leaving) {
+      this.leaving = true;
+      if (this.elapsed < from) {
+        // Not all the way in yet: out from the same depth.
+        this.elapsed = spec.seconds - (out * this.elapsed) / from;
+      } else {
+        this.fadeFrom = this.clip;
+        this.fadeFromElapsed = this.elapsed;
+        this.fade = 1;
+        this.elapsed = until;
+      }
+    }
+    this.elapsed += step;
+    if (this.elapsed < spec.seconds) return false;
+    this.elapsed = spec.seconds - 1 / spec.fps;
+    return true;
   }
+
+  /**
+   * How far into its clip an activity already under way is when the engine first sees it: an
+   * overlay that mounted mid-walk joins the walk. A loop wraps, a one-shot cannot run past its
+   * end. `started <= 0` and a start in the future mean "just started" (R13). Later activities are
+   * seen from their start, and their clips begin at their beginning.
+   */
+  private resumeAt(state: StateMsg, spec: ClipSpec): number {
+    const elapsed = activityElapsed(state, this.now);
+    if (elapsed === null) return 0;
+    return spec.loop ? withinHold(spec, elapsed) : Math.min(elapsed, spec.seconds);
+  }
+}
+
+/** A clip with a hold repeats the hold and nothing else until he leaves it. */
+function withinHold(spec: ClipSpec, elapsed: number): number {
+  if (!spec.hold) return elapsed;
+  const [from, until] = spec.hold;
+  return elapsed < until ? elapsed : from + ((elapsed - from) % (until - from));
 }

@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- He grows up: a small puppy, a lanky youngster and the grown dog each have their own shape. @vhidvz
+- He moves with weight: planted paws, a real walk, soft flesh, limp legs asleep, eyes that close and a mouth that opens. @vhidvz
 - The card that asks before a connected app acts now says in plain words what will be sent, and refusing looks different. @vhidvz
 - Every field keeps a label after you start typing, and fields, switches and buttons no longer touch. @vhidvz
 - The desktop interface is Nuxt 4 + Tailwind, statically generated; React and Vite are gone. @vhidvz

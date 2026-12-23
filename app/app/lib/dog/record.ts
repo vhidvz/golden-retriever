@@ -6,6 +6,8 @@
 import { createHash } from "node:crypto";
 import { CLIPS } from "./catalog";
 import { applyActivity, posturePose, seedForClip, type Channels } from "./channels";
+import { applySecondary } from "./secondary";
+import { REPEAT_CLIPS } from "./selection";
 import type { Gaze, Posture } from "./types";
 
 /** One recorded clip: the catalog metadata, the sampled frames, and the hash the manifest keeps. */
@@ -23,10 +25,9 @@ export interface PoseClip {
 }
 
 /** The file `tools/dog/record.ts` writes and `bake.py` consumes. Each frame carries the pose
- * channels plus `spin` (body yaw in degrees); the bake applies `spin` to the rig root's Y axis,
- * which is how the tail chase and the turn clips draw a whole turn. The ten lower-joint channels
- * are optional: the standing clips leave them absent (an absent channel is neutral 0), and the
- * posture dictionaries carry them, so the baked standing set and its pose hashes stay valid. */
+ * channels plus `spin` (body yaw in degrees), which the bake applies to the whole dog: that is how
+ * the tail chase and the turn clips draw a whole turn. The ten lower-joint channels are optional;
+ * an absent one is neutral 0. */
 export interface PosesFile {
   version: 1;
   growth: number;
@@ -43,17 +44,21 @@ export function poseHash(frames: Channels[]): string {
   return createHash("sha256").update(JSON.stringify(frames)).digest("hex");
 }
 
-function recordOne(name: string): PoseClip {
+function recordOne(name: string, growth: number): PoseClip {
   const spec = CLIPS[name];
   if (!spec) throw new Error(`unknown clip "${name}": not in the catalog`);
   const base = posturePose(spec.posture);
   const seed = seedForClip(name);
   // The manifest's frame-count rule: round(seconds x the clip's fps).
   const count = Math.round(spec.seconds * spec.fps);
-  const frames: Channels[] = [];
+  const poses: Channels[] = [];
   for (let index = 0; index < count; index += 1) {
-    frames.push(applyActivity(base, name, index / spec.fps, 1, seed));
+    poses.push(applyActivity(base, name, index / spec.fps, 1, seed, growth));
   }
+  // A clip with a hold starts and ends at its resting posture, like a one-shot. The scratch and
+  // the tail chase are one-shots the engine repeats, so their springs must close like a loop's.
+  const repeats = (spec.loop && !spec.hold) || REPEAT_CLIPS.has(name);
+  const frames = applySecondary(poses, spec.fps, repeats);
   return {
     name,
     posture: spec.posture,
@@ -70,7 +75,7 @@ function recordOne(name: string): PoseClip {
 export function recordClip(clip: string, growth: number): PosesFile {
   const spec = CLIPS[clip];
   if (!spec) throw new Error(`unknown clip "${clip}": not in the catalog`);
-  return { version: 1, growth, fps: spec.fps, clips: [recordOne(clip)] };
+  return { version: 1, growth, fps: spec.fps, clips: [recordOne(clip, growth)] };
 }
 
 /** Record every catalog clip, in catalog order, into one file for the full bake. */
@@ -79,6 +84,6 @@ export function recordAll(growth: number): PosesFile {
     version: 1,
     growth,
     fps: BASELINE_FPS,
-    clips: Object.keys(CLIPS).map((name) => recordOne(name)),
+    clips: Object.keys(CLIPS).map((name) => recordOne(name, growth)),
   };
 }

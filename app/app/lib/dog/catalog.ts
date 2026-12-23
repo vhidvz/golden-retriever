@@ -15,6 +15,9 @@ export interface ClipSpec {
   loop: boolean;
   /** Standing heights per second for a locomotion clip; null for an in-place clip. */
   ground_speed: number | null;
+  /** The part of the clip that repeats, in seconds. The clip eases in before it and out after
+   * it, so a head goes down to a bowl and comes up again instead of appearing there. */
+  hold?: readonly [number, number];
 }
 
 /** The core's 20 activities, `snake_case`. */
@@ -146,67 +149,83 @@ function clip(
   return { name, posture, gaze: "front", fps, seconds, loop, ground_speed: groundSpeed };
 }
 
+/** A clip that eases in for `ease[0]` seconds, repeats for `hold` and eases out for `ease[1]`. */
+function held(
+  name: string,
+  posture: Posture,
+  hold: number,
+  ease: readonly [number, number],
+  fps = 20,
+): ClipSpec {
+  const until = ease[0] + hold;
+  return { ...clip(name, posture, until + ease[1], fps, true), hold: [ease[0], until] };
+}
+
 /** The 36 base clips, one per row of the clip specification table (7.2). */
 const BASE_CLIPS: readonly ClipSpec[] = [
-  clip("stand_idle", "stand", 4.0, 30, true),
-  clip("sit_idle", "sit", 4.0, 30, true),
-  clip("lie_chin", "lie", 4.0, 30, true),
-  clip("lie_side", "lie", 4.0, 30, true),
-  clip("sleep_side", "sleep_side", 5.0, 30, true),
-  clip("sleep_curl", "sleep_curl", 5.0, 30, true),
-  clip("sleep_chin", "sleep_chin", 5.0, 30, true),
-  clip("walk", "stand", 1.36, 30, true, 0.55),
-  clip("trot", "stand", 0.71, 30, true, 1.05),
-  clip("walk_sniff", "stand", 2.68, 30, true, 0.28),
-  clip("gallop", "stand", 0.88, 60, true, 1.87),
-  clip("eat", "stand", 4.0, 30, true),
-  clip("drink", "stand", 4.0, 30, true),
-  clip("sniff_ground", "stand", 4.0, 30, true),
-  clip("sniff_air", "stand", 3.0, 30, true),
-  clip("play_bow", "stand", 3.7, 30, false),
-  clip("stretch", "stand", 3.0, 30, false),
-  clip("stretch_back", "stand", 3.0, 30, false),
-  clip("yawn_stand", "stand", 2.5, 30, false),
-  clip("yawn_sit", "sit", 2.5, 30, false),
-  clip("yawn_lie", "lie", 2.5, 30, false),
-  clip("shake", "stand", 2.0, 60, false),
-  clip("roll", "lie", 4.0, 30, false),
+  clip("stand_idle", "stand", 8.0, 15, true),
+  clip("sit_idle", "sit", 8.0, 15, true),
+  held("lie_chin", "lie", 7.0, [1.2, 0.8], 15),
+  held("lie_side", "lie", 7.0, [1.8, 1.6], 15),
+  clip("sleep_side", "sleep_side", 5.0, 15, true),
+  held("sleep_curl", "sleep_curl", 5.0, [1.8, 1.4], 15),
+  held("sleep_chin", "sleep_chin", 5.0, [1.6, 1.2], 15),
+  clip("walk", "stand", 2.2, 30, true, 0.55),
+  clip("trot", "stand", 1.2, 30, true, 1.05),
+  clip("walk_sniff", "stand", 3.2, 30, true, 0.28),
+  clip("gallop", "stand", 1.0, 30, true, 1.87),
+  held("eat", "stand", 3.0, [0.8, 0.7]),
+  held("drink", "stand", 2.6, [0.8, 0.7]),
+  held("sniff_ground", "stand", 3.2, [0.8, 0.7]),
+  held("sniff_air", "stand", 2.4, [0.6, 0.6]),
+  clip("play_bow", "stand", 3.7, 25, false),
+  clip("stretch", "stand", 3.0, 20, false),
+  clip("stretch_back", "stand", 3.0, 20, false),
+  clip("yawn_stand", "stand", 2.5, 20, false),
+  clip("yawn_sit", "sit", 2.5, 20, false),
+  clip("yawn_lie", "lie", 2.5, 20, false),
+  clip("shake", "stand", 2.0, 30, false),
+  clip("roll", "lie", 6.0, 25, false),
   clip("scratch_l", "sit", 0.175, 60, false),
   clip("scratch_r", "sit", 0.175, 60, false),
-  clip("groom_paw", "lie", 0.97, 30, true),
-  clip("groom_flank", "sit", 0.97, 30, true),
-  clip("tail_chase", "stand", 1.0, 60, false),
-  clip("tail_chase_back", "stand", 1.0, 60, false),
-  clip("greet", "stand", 3.0, 30, false),
-  clip("greet_turn", "stand", 4.0, 30, false),
-  clip("invite", "stand", 3.0, 30, true),
-  clip("invite_bow", "stand", 2.6, 30, true),
-  clip("invite_turn", "stand", 2.4, 30, false),
-  clip("seek_attention", "sit", 3.4, 30, true),
-  clip("seek_paw", "sit", 3.4, 30, true),
+  held("groom_paw", "lie", 2.5, [0.6, 0.6]),
+  held("groom_flank", "sit", 2.5, [0.7, 0.7]),
+  clip("tail_chase", "stand", 1.0, 30, false),
+  clip("tail_chase_back", "stand", 1.0, 30, false),
+  clip("greet", "stand", 3.0, 25, false),
+  clip("greet_turn", "stand", 4.0, 25, false),
+  held("invite", "stand", 2.0, [0.5, 0.5]),
+  clip("invite_bow", "stand", 2.6, 25, true),
+  clip("invite_turn", "stand", 2.4, 25, false),
+  held("seek_attention", "sit", 3.4, [0.5, 0.5]),
+  held("seek_paw", "sit", 2.6, [0.6, 0.6]),
 ];
 
 const GAZES: readonly Gaze[] = ["front", "left", "right", "up", "down"];
 const RESTING_POSTURES: readonly Posture[] = ["stand", "sit", "lie"];
 
-/** The 15 look clips: 2.0 s, 30 fps, looping, gaze is the direction (7.3). */
+/** The 15 look clips: the head turns there, holds and comes back; gaze is the direction (7.3). */
 const LOOK_CLIPS: readonly ClipSpec[] = RESTING_POSTURES.flatMap((posture) =>
   GAZES.map(
-    (gaze): ClipSpec => ({
-      name: lookClip(gaze, posture),
-      posture,
-      gaze,
-      fps: 30,
-      seconds: 2.0,
-      loop: true,
-      ground_speed: null,
-    }),
+    (gaze): ClipSpec => ({ ...held(lookClip(gaze, posture), posture, 2.0, [0.5, 0.5]), gaze }),
   ),
 );
 
-/** The 8 drawn transitions: 1.5 s, 30 fps, one-shot, recorded in the posture settled into (7.4). */
+/** The 8 drawn transitions: 30 fps, one-shot, recorded in the posture settled into (7.4). Going
+ * down takes as long as the weight needs to fall and settle; getting up is a push. */
+const TRANSITION_SECONDS: Record<string, number> = {
+  stand_to_sit: 1.4,
+  sit_to_stand: 1.2,
+  stand_to_lie: 2.3,
+  lie_to_stand: 1.8,
+  sit_to_lie: 1.6,
+  lie_to_sit: 1.4,
+  lie_to_sleep_side: 1.9,
+  sleep_side_to_lie: 1.6,
+};
+
 const TRANSITION_CLIPS: readonly ClipSpec[] = TRANSITIONS.map(([from, to]) =>
-  clip(transitionName(from, to), to, 1.5, 30, false),
+  clip(transitionName(from, to), to, TRANSITION_SECONDS[transitionName(from, to)]!, 30, false),
 );
 
 function byName(specs: readonly ClipSpec[]): Record<string, ClipSpec> {

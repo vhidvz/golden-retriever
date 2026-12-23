@@ -10,6 +10,7 @@
 
 import type { StateMsg } from "../api";
 import { groundY } from "../frame";
+import { CLIPS } from "./catalog";
 import { GROWTH_TOLERANCE, chooseSet, clipByName } from "./manifest";
 import type { AssetSet, ClipInfo, Manifest, Shot } from "./types";
 
@@ -50,6 +51,30 @@ function frameIndex(clip: ClipInfo, elapsed: number): number {
   if (clip.frames <= 0) return -1;
   const raw = Math.max(0, Math.floor(elapsed * clip.fps));
   return clip.loop ? raw % clip.frames : Math.min(raw, clip.frames - 1);
+}
+
+/** How many frames are asked for before they are due: about a tenth of a second and more. */
+export const FRAMES_AHEAD = 4;
+
+/**
+ * The pictures due after this one. A picture takes a moment to read and decode, and a clip is
+ * larger than the cache, so one that is only asked for when it is due comes too late and the
+ * motion stutters. At the end of a hold both ways on are named: round again, and out.
+ */
+export function framesAhead(set: AssetSet, shot: Shot, count = FRAMES_AHEAD): string[] {
+  const clip = clipByName(set, shot.clip);
+  if (clip === undefined || clip.frames <= 0) return [];
+  const until = CLIPS[shot.clip]?.hold?.[1];
+  const urls = new Set<string>();
+  for (let step = 1; step <= count; step += 1) {
+    const next = shot.clipElapsed + step / clip.fps;
+    urls.add(frameUrl(set.id, clip.name, frameIndex(clip, next)));
+    if (until === undefined || shot.clipElapsed >= until || next < until) continue;
+    const again = CLIPS[shot.clip]!.hold![0] + (next - until);
+    urls.add(frameUrl(set.id, clip.name, frameIndex(clip, again)));
+  }
+  urls.delete(frameUrl(set.id, clip.name, frameIndex(clip, shot.clipElapsed)));
+  return [...urls];
 }
 
 /**

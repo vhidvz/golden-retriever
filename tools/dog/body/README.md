@@ -32,21 +32,41 @@ pivot (0 at rest). The defaults give the three-quarter still above.
 - Still open for the next pass: the muzzle is a little narrow, the chest coat is heavy, and the
   ears could be shaped closer to a Golden's; the blind gate is not run.
 
-## The CC0 production body (2026-12-16)
+## The CC0 production body (D-046, D-071)
 
-`fetch_cc0.sh` downloads the free CC0 Grab3D rigged Golden Retriever into `assets/dog/cc0/`
-(SHA-256 checked). `adapt_cc0.py` removes the GLB's helper mesh, restores the rest pose, turns
-it to face +Y with its left toward -X, puts the paws on z=0, and writes the canonical
-30-channel bone map (including lower joints, ears, jaw and tail). `bake_cc0.sh` records the
-poses, bakes the adult picture set with EEVEE at 420 px (672x609) and merges the rate groups
-into one complete set; `tools/dog/install.mjs` writes the install manifest into
-`app/src-tauri/resources/dog/`. The body carries its fur in painted textures, so no curve coat
-is grown; the overlay draws a soft contact shadow because EEVEE has no Cycles shadow catcher.
+`bake_cc0.sh` runs the whole chain and installs the result into `app/src-tauri/resources/dog/`:
+
+```sh
+tools/dog/body/bake_cc0.sh                 # bake what is missing or changed, check, install
+tools/dog/body/bake_cc0.sh --stop          # ask a running bake to stop after its current frame
+tools/dog/body/bake_cc0.sh --install-only  # check and install the sets already baked
+```
+
+It takes about two hours on the development machine and resumes where it stopped. **Do not kill it,
+and do not raise `JOBS` on a small graphics card:** on 2026-12-23 three renders at once and a kill
+left the graphics driver hung until a restart.
+
+- `fetch_cc0.sh` downloads the free CC0 Grab3D rigged Golden Retriever into `assets/dog/cc0/`
+  (SHA-256 checked).
+- `adapt_cc0.py` removes the helper mesh, restores the rest pose, turns him to face +Y with his left
+  toward -X and his paws on z=0, joins the surface along its texture seams, and writes the bone map
+  with its leg chains.
+- `age_body.py` reshapes the body and the rig together for `--growth`; the proportions are in
+  `dog-motion.md` section 9.
+- `eyelids.py` paints lids that the `eyes` channel closes.
+- `mouth.py` opens the mouth: the source only paints one, and its `jaw_01` carries the whole muzzle.
+  It cuts along the painted lips, gives the lower jaw its own hinge, and adds a roof, a floor and a
+  tongue. The outline of the lips is measured on this source; another body needs its own.
+- `../rig_motion.py` turns one recorded frame into bone poses: planted legs, resting weight, limp
+  legs, the head laid down, flesh.
+
+The body carries its fur in painted textures, so no curve coat is grown; the overlay draws the soft
+contact shadow.
 
 ## The free CC BY base (D-034)
 
-The production body is now the free EllX6 sculpt in `assets/dog/source/` (licence:
-`assets/dog/MODEL-LICENSE.md`), not the in-house model above. It is rigged and groomed by:
+An earlier body, replaced by the CC0 one above and kept for the record: the free EllX6 sculpt in
+`assets/dog/source/` (licence: `assets/dog/MODEL-LICENSE.md`). It is rigged and groomed by:
 
 - `rig_base.py` — join the sculpt, turn it to face +X with the paws on z=0, build the canonical
   25 bones, skin by a distance falloff, and (with `--render`) draw a pose test.
@@ -65,7 +85,7 @@ blender -b --factory-startup --python tools/dog/body/prep_bake.py -- \
   --blend /tmp/base_rigged.blend --out /tmp/base_bake.blend --bone-map /tmp/base_bone_map.json
 ```
 
-The in-house tools above stay for the record and the earlier gate stills; new work uses the base.
+The in-house tools above stay for the record too; new work uses the CC0 body.
 
 ## Provenance
 

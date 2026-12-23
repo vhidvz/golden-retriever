@@ -13,10 +13,12 @@
 # the integration check also validates the produced set with `check.mjs`.
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import re
+import signal
 import sys
 
 import bmesh
@@ -28,6 +30,7 @@ from mathutils import Quaternion, Vector
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "body"))
 import fixture_model  # noqa: E402  (after the sys.path insertion)
+import rig_motion  # noqa: E402
 
 WORLD_X = (1.0, 0.0, 0.0)
 WORLD_Y = (0.0, 1.0, 0.0)
@@ -40,7 +43,7 @@ ELEVATION_DEG = 10.0
 # `face_viewer` turns the body up to 80% of the way from the baked three-quarter view toward the
 # person (dog-motion.md section 1); the rest of the angle keeps the view readable.
 FACE_VIEWER_FRACTION = 0.8
-FRAME_WIDTH_FACTOR = 1.6    # frame width = 1.6 x adult standing height
+FRAME_WIDTH_FACTOR = 1.9    # frame width = 1.9 x standing height: he stretches out on his side
 FRAME_HEIGHT_FACTOR = 1.45  # frame height = 1.45 x adult standing height
 GROUND_FROM_TOP = 0.92      # the paw line, measured through the camera
 
@@ -52,6 +55,23 @@ FRAME_FILE = re.compile(r"^\d{3}\.webp$")
 # Beside a clip's frames: the pose_hash and render settings they came from, so --resume never
 # mixes frames of two recordings or two looks. check.mjs looks only at numbered frames, so it ignores this file.
 POSE_HASH_FILE = ".pose_hash"
+
+# A render is never cut off in the middle: on 2026-12-23 a killed one was left hanging inside the
+# graphics driver until the computer was restarted. A signal or the stop file ends the bake after
+# the frame it is on, with this exit code; --resume carries on from there.
+STOPPED = 3
+_stop_asked = False
+
+
+def _ask_to_stop(_signal, _frame):
+    global _stop_asked
+    _stop_asked = True
+
+
+def _stop_if_asked(args):
+    if _stop_asked or (args.stop_file and os.path.exists(args.stop_file)):
+        print("bake: stopped between two frames; run it again with --resume to go on", file=sys.stderr)
+        raise SystemExit(STOPPED)
 
 
 def _read_text(path):
@@ -109,6 +129,8 @@ def parse_args(argv):
                         help="grow a curve coat of N strands on each posed frame (model mode)")
     parser.add_argument("--resume", action="store_true",
                         help="keep finished frames whose poses and render settings are unchanged")
+    parser.add_argument("--stop-file", default=None,
+                        help="stop after the current frame once this file exists")
     parser.add_argument("--denoise", action="store_true",
                         help="denoise each frame (OpenImageDenoise); lets a low sample count stand")
     args = parser.parse_args(argv)
@@ -236,6 +258,9 @@ def _reset_pose(armature):
 
 def apply_frame(model, frame, growth):
     """Apply one recorded frame's channels to the model's bones at `growth`."""
+    if model.get("motion") is not None:
+        model["motion"].apply(frame)
+        return
     armature = model["armature"]
     channel_map = model["bone_map"]
     unit = model["adult_height"] * growth  # the standing height in world units at this stage
@@ -330,7 +355,7 @@ def _setup_render(scene, res_x, res_y, samples, denoise=False, engine="cycles"):
     scene.render.use_file_extension = False
     scene.render.image_settings.file_format = "WEBP"
     scene.render.image_settings.color_mode = "RGBA"
-    scene.render.image_settings.quality = 90
+    scene.render.image_settings.quality = 84
     if engine == "eevee":
         scene.render.engine = "BLENDER_EEVEE"
         # EEVEE's TAA samples replace path-tracing samples; 8 is clean at the 672 px frame and
@@ -419,7 +444,8 @@ def _build_scene(args, growth, channel_map, meta):
             die("model mode: no armature found (name one with bone-map \"armature\")")
         # The sourced model is scaled by growth as a placeholder until Task 15 drives the morph
         # or the shape keys; the camera uses the map's adult world height.
-        if abs(growth - 1.0) > 1e-6:
+        # A body with leg chains comes already shaped and sized for its age (body/age_body.py).
+        if abs(growth - 1.0) > 1e-6 and "legs" not in channel_map:
             armature.scale = (growth, growth, growth)
             for ob in bpy.data.objects:
                 if ob.type == "MESH" and ob.parent is None:
@@ -436,6 +462,11 @@ def _build_scene(args, growth, channel_map, meta):
             "adult_height": meta["height"],
             "ground_z": meta["ground_z"],
         }
+        if "legs" in channel_map:
+            motion_map = dict(channel_map)
+            motion_map["height"] = meta["height"]
+            motion_map["face_degrees"] = FACE_VIEWER_FRACTION * AZIMUTH_DEG
+            model["motion"] = rig_motion.RigMotion(armature, body, motion_map, motion_map["height"])
     else:
         bpy.ops.wm.read_factory_settings(use_empty=True)
         scene = bpy.context.scene
@@ -560,7 +591,8 @@ def bake(args):
                                1.4 * adult_world_height),
                70.0 * adult_world_height ** 2, 2.5 * adult_world_height)
 
-    stage_height = adult_world_height * growth
+    # An aged body's own height is already in its bone map; the fixture's is scaled here.
+    stage_height = adult_world_height * (1.0 if model.get("motion") else growth)
     ground_reference = (
         Vector(meta["ground_point"]) if meta.get("ground_point") is not None
         else Vector((0.0, 0.0, model["ground_z"]))
@@ -597,6 +629,8 @@ def bake(args):
     # than the frames that are about to be written, and turns complete only at the end.
     _write_manifest(args.out, manifest)
 
+    body_key = _body_key(args)
+    cut = []
     for clip, entry in zip(clips, manifest_clips):
         clip_dir = os.path.join(args.out, clip["name"])
         os.makedirs(clip_dir, exist_ok=True)
@@ -608,7 +642,7 @@ def bake(args):
         # render settings. A frame on disk is reused only under the same key.
         render_key = (f"{entry['pose_hash']} fps={fps:g} growth={growth:g} "
                       f"height={adult_height} coat={args.coat} samples={samples} "
-                      f"engine={args.engine} denoise={int(args.denoise)}")
+                      f"engine={args.engine} denoise={int(args.denoise)} {body_key}")
         keep = args.resume and _read_text(hash_path) == render_key
         for name in os.listdir(clip_dir):
             stale = FRAME_FILE.match(name) and (
@@ -622,6 +656,7 @@ def bake(args):
             frame_path = os.path.join(clip_dir, f"{index:03d}.webp")
             if keep and os.path.isfile(frame_path) and os.path.getsize(frame_path) > 0:
                 continue
+            _stop_if_asked(args)
             apply_frame(model, _source_frame(clip, index, fps), growth)
             bpy.context.view_layer.update()
             hair = None
@@ -632,6 +667,15 @@ def bake(args):
             # never taken for a finished one on resume.
             scene.render.filepath = f"{frame_path}.tmp"
             bpy.ops.render.render(write_still=True)
+            blank, touches = _look_at_frame(scene.render.filepath)
+            if blank:
+                # A graphics card that ran out of memory returns an empty picture, not an error.
+                bpy.ops.render.render(write_still=True)
+                blank, touches = _look_at_frame(scene.render.filepath)
+                if blank:
+                    raise SystemExit(f"bake: {clip['name']}/{index:03d} rendered empty twice")
+            if touches:
+                cut.append(f"{clip['name']}/{index:03d}")
             os.replace(f"{frame_path}.tmp", frame_path)
             if hair is not None:
                 # Removing the object alone leaves its zero-user curve datablock behind, so a
@@ -650,6 +694,32 @@ def bake(args):
     )
     for name, frames, fps in timings:
         print(f"bake: {name}: {frames} frame(s) @ {fps:g} fps")
+    if cut:
+        print(f"bake: {len(cut)} frame(s) cut by the edge of the picture: {', '.join(cut[:12])}")
+
+
+def _body_key(args):
+    """What else a frame depends on: the body, its bone map and the code that poses it."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    digest = hashlib.sha256()
+    for path in (args.model, args.bone_map, os.path.abspath(__file__),
+                 os.path.join(here, "rig_motion.py")):
+        if path and os.path.isfile(path):
+            with open(path, "rb") as source:
+                digest.update(source.read())
+    return f"body={digest.hexdigest()[:16]}"
+
+
+def _look_at_frame(path):
+    """(blank, touches the frame's edge) of a rendered picture."""
+    image = bpy.data.images.load(path)
+    width, height = image.size
+    pixels = np.empty(width * height * 4, dtype=np.float32)
+    image.pixels.foreach_get(pixels)
+    bpy.data.images.remove(image)
+    alpha = pixels.reshape(height, width, 4)[:, :, 3]
+    edge = max(alpha[0].max(), alpha[-1].max(), alpha[:, 0].max(), alpha[:, -1].max())
+    return bool(alpha.max() < 0.5), bool(edge > 0.3)
 
 
 def _evaluated_arrays(body):
@@ -669,6 +739,8 @@ def _evaluated_arrays(body):
 def main():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     args = parse_args(argv)
+    signal.signal(signal.SIGTERM, _ask_to_stop)
+    signal.signal(signal.SIGINT, _ask_to_stop)
     bake(args)
 
 

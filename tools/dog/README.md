@@ -186,7 +186,7 @@ The file is a `PosesFile`:
   for the fast clips). The per-clip `fps` is authoritative; the top-level `fps` is nominal (the
   clip's rate for `--clip`, the 30 baseline for `--all`).
 - `pose_hash` is the SHA-256 of exactly the frames JSON, so a repeat run gives the same hash.
-- Each frame carries the 20 pose channels (degrees, or the documented fractions) **plus `spin`**:
+- Each frame carries every channel of `dog-motion.md` section 2 **plus `spin`**:
   the body yaw in degrees that the bake applies to the rig root's Y axis. It is cumulative, not
   a rate. `tail_chase` and `tail_chase_back` accumulate one whole turn (+/-360 degrees) over the
   clip; `greet_turn` completes its turn in the first 35% and holds it, and `invite_turn` in the
@@ -226,10 +226,12 @@ blender -b --factory-startup --python tools/dog/bake.py -- --poses <file> --out 
 | `--samples N` | Cycles samples; default 4 for the fixture, 32 for a model. |
 | `--denoise` | Denoise each frame (OpenImageDenoise), so a low sample count can stand. |
 | `--resume` | Keep a clip's finished frames when its poses and render settings are unchanged (recorded in the clip's `.pose_hash`), and render only the rest. Each frame is written under a `.tmp` name and renamed when whole, so a frame cut off by a shutdown is never kept. |
+| `--stop-file <path>` | Stop after the current frame once this file exists, with exit code 3. `SIGTERM` and `SIGINT` do the same. |
 | `--bone-map <json>` | The channel-to-bone map for `--model`. |
 | `--coat N` | For `--model`: grow a curve coat of N strands on every posed frame (`body/coat.py`). The sculpt's painted fur is the skin; the coat is what makes the silhouette fluffy. Each frame rebuilds it from the armature-deformed mesh, because hair curves cannot carry a deform modifier. |
 
-The frame is 1.6 × the adult height wide and 1.45 × tall (672 → 1075 × 974), orthographic, from a
+The frame is 1.9 × the adult height wide, because he stretches out on his side, and 1.45 × tall
+(420 → 798 × 609), orthographic, from a
 front-left three-quarter view with a slight downward tilt. `ground` is measured through the camera
 (0.92 for this camera) and `bake_height_px` is the camera's measure of the standing height at the
 baked growth point (the adult is 672, a puppy is proportionally smaller). The background is
@@ -312,13 +314,15 @@ Requirements on the model and its map:
 - `eye_objects` are scaled on Z by the `eyes` channel (0..1) until the rig's own eyelid bones or
   shape keys are wired in Task 15.
 
-Until the morph is wired, `--model` scales the rig uniformly by `growth` as a placeholder; the
-sourced model's growth morph and the final look are Task 15's. The bake sets `Standard` color
+**A map with `legs` chains uses the motion solver** (`rig_motion.py`): planted paws, resting weight and
+flesh, on a body that comes shaped for its age. Without them each channel turns its bone as in the
+table above, and `growth` scales the rig uniformly. The bake sets `Standard` color
 management so a frame's colors are the material's, not a filmic transform's.
 
 ### The free CC BY base (D-034)
 
-The current body is the free EllX6 sculpt (licence in `assets/dog/MODEL-LICENSE.md`). The
+An earlier body, kept for the record; the current one is in [body/README.md](body/README.md). This is
+the free EllX6 sculpt (licence in `assets/dog/MODEL-LICENSE.md`). The
 driver runs the whole chain, resumably, with every intermediate in the git-ignored
 `assets/dog/build/`:
 

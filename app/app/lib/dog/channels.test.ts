@@ -31,21 +31,24 @@ describe("channels", () => {
   });
 
   it("closes the eyes on a blink and opens them after", () => {
-    const blink = applyActivity(NEUTRAL, "stand_idle", 1.0, 0.5, 3);
-    const open = applyActivity(NEUTRAL, "stand_idle", 3.0, 0.5, 3);
-    expect(open.eyes).toBeGreaterThan(blink.eyes);
+    const { seconds } = spec("stand_idle");
+    const eyes = Array.from({ length: seconds * 60 }, (_, i) =>
+      applyActivity(NEUTRAL, "stand_idle", i / 60, 0.5, 3).eyes);
+    expect(Math.min(...eyes)).toBeLessThan(0.1);
+    // A blink is short: he is wide-eyed nearly all of the time.
+    expect(eyes.filter((open) => open > 0.95).length).toBeGreaterThan(eyes.length * 0.85);
   });
 
-  it("moves the legs through a walk cycle, and the same seed twice is identical", () => {
+  it("moves the paws through a walk cycle, and the same seed twice is identical", () => {
     const a = applyActivity(NEUTRAL, "walk", 0.25, 0.5, 9);
     const b = applyActivity(NEUTRAL, "walk", 0.75, 0.5, 9);
-    expect(a.frontL).not.toBeCloseTo(b.frontL);
+    expect(Math.abs(a.pawFLX - b.pawFLX)).toBeGreaterThan(0.02);
     expect(applyActivity(NEUTRAL, "walk", 0.25, 0.5, 9)).toEqual(a);
   });
 
   it("lies the sphinx flat with the legs forward", () => {
     const lie = posturePose("lie");
-    expect(lie.hip).toBeCloseTo(0.28);
+    expect(lie.weight).toBe(1);
     expect(lie.frontL).toBeCloseTo(80);
     expect(lie.hindL).toBeCloseTo(75);
     expect(lie.roll).toBeCloseTo(0);
@@ -54,7 +57,6 @@ describe("channels", () => {
   it("carries the lower-joint angles in the sit and lie dictionaries", () => {
     const sit = posturePose("sit");
     const lie = posturePose("lie");
-    const side = posturePose("sleep_side");
     expect(sit.hindLLower).toBeCloseTo(-85);
     expect(sit.hindLFoot).toBeCloseTo(130);
     expect(lie.frontLLower).toBeCloseTo(-18);
@@ -62,12 +64,6 @@ describe("channels", () => {
     expect(lie.frontLPaw).toBeCloseTo(-76);
     expect(lie.frontRPaw).toBeCloseTo(-80);
     expect(lie.hindLLower).toBeCloseTo(-115);
-    expect(side.frontLLower).toBeCloseTo(-70);
-    expect(side.hindLLower).toBeCloseTo(-90);
-    // The side lie's lower legs are more bent than the upper ones (section 3).
-    expect(Math.abs(posturePose("sleep_side").hindRLower ?? 0)).toBeGreaterThan(
-      Math.abs(posturePose("sleep_side").hindR),
-    );
   });
 
   it("leaves every lower-joint channel out of the static standing clips", () => {
@@ -105,19 +101,14 @@ describe("channels", () => {
     }
   });
 
-  it("articulates the lower joints through a walk and a scratch, and stages the laid-down transition", () => {
-    const walkA = applyActivity(posturePose("stand"), "walk", 0.18, 1, 9);
-    const walkB = applyActivity(posturePose("stand"), "walk", 0.52, 1, 9);
-    expect(Math.abs((walkA.frontLLower ?? 0) - (walkB.frontLLower ?? 0))).toBeGreaterThan(1);
-    expect(Math.abs((walkA.hindLFoot ?? 0) - (walkB.hindLFoot ?? 0))).toBeGreaterThan(1);
-
+  it("articulates the lower joints through a scratch, and stages the laid-down transition", () => {
     const scratchA = applyActivity(posturePose("sit"), "scratch_l", 0.04, 1, 3);
     const scratchB = applyActivity(posturePose("sit"), "scratch_l", 0.12, 1, 3);
     expect(Math.abs((scratchA.hindLLower ?? 0) - (scratchB.hindLLower ?? 0))).toBeGreaterThan(1);
     expect(scratchA.hindL!).toBeLessThan(135);
 
     const lie = spec("stand_to_lie");
-    const half = applyActivity(NEUTRAL, "stand_to_lie", lie.seconds * 0.52, 1, 1);
+    const half = applyActivity(NEUTRAL, "stand_to_lie", lie.seconds * 0.4, 1, 1);
     const end = applyActivity(NEUTRAL, "stand_to_lie", lie.seconds, 1, 1);
     expect(half.hip).toBeCloseTo(posturePose("sit").hip, 1);
     expect(end.frontL).toBeCloseTo(posturePose("lie").frontL);
@@ -150,13 +141,17 @@ describe("channels", () => {
     }
   });
 
-  it("rolls onto the side and closes the eyes to sleep", () => {
+  it("lies on the side with slack legs, the head level on its chin and the eyes closed", () => {
     const side = posturePose("sleep_side");
-    expect(side.hip).toBeCloseTo(0.27);
-    expect(side.roll).toBeCloseTo(-80);
-    expect(side.eyes).toBe(0);
-    expect(posturePose("sleep_curl").eyes).toBe(0);
-    expect(posturePose("sleep_chin").eyes).toBe(0);
+    expect(Math.abs(side.roll)).toBeGreaterThan(70);
+    // The hips lie flat, the chest is only half way over, and the head stays upright.
+    expect(Math.sign(side.spineRoll)).toBe(-Math.sign(side.roll));
+    expect(side).toMatchObject({ headLevel: 1, headRest: 1, limp: 1, plantFL: 0, plantHR: 0, eyes: 0 });
+    // Never two parallel legs: a pair at the same angles reads as a toy that fell over.
+    expect(Math.abs(side.frontL - side.frontR)).toBeGreaterThan(20);
+    expect(Math.abs(side.hindL - side.hindR)).toBeGreaterThan(20);
+    expect(posturePose("sleep_curl")).toMatchObject({ eyes: 0, headRest: 1 });
+    expect(posturePose("sleep_chin")).toMatchObject({ eyes: 0, headRest: 1 });
   });
 
   it("turns the head toward a look and blends the drawn transitions", () => {
@@ -216,21 +211,59 @@ describe("channels", () => {
   });
 
   it("stays finite and in range for every clip and frame", () => {
-    const inRange = (value: number, lo: number, hi: number) =>
-      Number.isFinite(value) && value >= lo && value <= hi;
+    const wrong: string[] = [];
+    const ranges = { eyes: [0, 1], jaw: [0, 1], ears: [-1, 1], faceViewer: [0, 1] } as const;
     for (const [name, spec] of Object.entries(CLIPS)) {
       const base = posturePose(spec.posture);
       const frames = Math.max(1, Math.round(spec.seconds * spec.fps));
       for (let i = 0; i < frames; i += 1) {
         const pose = applyActivity(base, name, i / spec.fps, 1, 1);
         for (const [channel, value] of Object.entries(pose)) {
-          expect(Number.isFinite(value), `${name}/${i} ${channel}`).toBe(true);
+          if (!Number.isFinite(value)) wrong.push(`${name}/${i} ${channel} ${value}`);
         }
-        expect(inRange(pose.eyes, 0, 1), `${name}/${i} eyes`).toBe(true);
-        expect(inRange(pose.jaw, 0, 1), `${name}/${i} jaw`).toBe(true);
-        expect(inRange(pose.ears, -1, 1), `${name}/${i} ears`).toBe(true);
-        expect(inRange(pose.faceViewer, 0, 1), `${name}/${i} faceViewer`).toBe(true);
+        for (const [channel, [low, high]] of Object.entries(ranges)) {
+          const value = pose[channel as keyof typeof ranges];
+          if (value < low || value > high) wrong.push(`${name}/${i} ${channel} ${value}`);
+        }
       }
     }
+    expect(wrong).toEqual([]);
+  });
+
+  it("begins and ends every clip that is not a loop or a gait on its posture", () => {
+    // The clips are joined end to end, so a clip that starts anywhere else is a visible jump.
+    const body = ["hip", "pitch", "roll", "neck", "head", "weight", "neckDown", "headRest", "pawFLX", "pawHLX"] as const;
+    const far: string[] = [];
+    for (const [name, clip] of Object.entries(CLIPS)) {
+      if (!clip.hold && name !== "roll" && !name.startsWith("yawn")) continue;
+      const lying = clip.posture === "sleep_curl" || clip.posture === "sleep_chin";
+      const rest = posturePose(lying ? "lie" : clip.posture);
+      for (const at of [0, clip.seconds]) {
+        const pose = applyActivity(posturePose(clip.posture), name, at, 1, 1);
+        for (const channel of body) {
+          const slack = Math.abs(rest[channel]) > 1 || channel === "neck" || channel === "head" || channel === "roll" || channel === "pitch" ? 2.5 : 0.03;
+          if (Math.abs(pose[channel] - rest[channel]) > slack) far.push(`${name}@${at} ${channel} ${pose[channel]} not ${rest[channel]}`);
+        }
+      }
+    }
+    expect(far).toEqual([]);
+  });
+
+  it("closes every loop: the pose after the last frame is the first one", () => {
+    const open: string[] = [];
+    for (const [name, clip] of Object.entries(CLIPS)) {
+      if (!clip.loop) continue;
+      const [from, until] = clip.hold ?? [0, clip.seconds];
+      const base = posturePose(clip.posture);
+      const a = applyActivity(base, name, from, 1, 1);
+      // Just short of the seam, for a gait is not defined past its last stride.
+      const b = applyActivity(base, name, until - 1e-6, 1, 1);
+      for (const channel of Object.keys(a) as (keyof typeof a)[]) {
+        // A quarter of a degree, or the same part of a height, cannot be seen.
+        const most = /yaw|roll|pitch|neck$|head$|tilt|hind|front|tail|swing/i.test(channel) ? 0.25 : 0.01;
+        if (Math.abs((a[channel] ?? 0) - (b[channel] ?? 0)) > most) open.push(`${name} ${channel}`);
+      }
+    }
+    expect(open).toEqual([]);
   });
 });

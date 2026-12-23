@@ -4,15 +4,17 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { BuddyEvent, LifeStatus, StateMsg } from "~/lib/api";
 import { createFrameCache } from "~/lib/dog/assets";
+import { CLIPS } from "~/lib/dog/catalog";
 import type { FrameCache } from "~/lib/dog/assets";
 import { DogEngine } from "~/lib/dog/engine";
 import { parseManifest } from "~/lib/dog/manifest";
-import { planDraw, setFor } from "~/lib/dog/plan";
+import { framesAhead, planDraw, setFor } from "~/lib/dog/plan";
 import type { DrawFrame } from "~/lib/dog/plan";
-import type { AssetSet, DogEvent, Manifest, Shot } from "~/lib/dog/types";
+import type { AssetSet, DogEvent, Manifest, Posture, Shot } from "~/lib/dog/types";
 import { drawVectorDog } from "~/lib/dog/vector";
 import { createSoundLoader, DogVoice } from "~/lib/dog/voice";
-import { easeX, groundY, targetX } from "~/lib/frame";
+import { Stride } from "~/lib/dog/stride";
+import { groundY, targetX } from "~/lib/frame";
 
 /**
  * `devFixture` lets a development build fall back to `app/public/dog-fixture` while the
@@ -35,6 +37,16 @@ const SLEEP_FPS = 15;
 const BUSY_FPS = 30;
 /** Above this `state.load`, the loop draws at BUSY_FPS. */
 const BUSY_LOAD = 0.7;
+
+/** How far his shadow reaches to each side in each posture, in standing heights. */
+const SHADOW_LENGTH: Record<Posture, number> = {
+  stand: 0.42,
+  sit: 0.4,
+  lie: 0.5,
+  sleep_side: 0.68,
+  sleep_curl: 0.42,
+  sleep_chin: 0.5,
+};
 
 const stage = ref<HTMLCanvasElement | null>(null);
 
@@ -65,6 +77,12 @@ const failed = new Set<string>();
 let requestKey = "";
 
 let shownX = -1;
+/** He is drawn on his own feet: the core names the place, this walks him there. */
+const stride = new Stride();
+/** Whether the clip last drawn was a walking one. */
+let walking = false;
+/** The shadow's half length in standing heights, eased from posture to posture. */
+let shadowLength = 0.42;
 let lastTick = 0;
 let lastDraw = 0;
 let frame = 0;
@@ -252,6 +270,7 @@ function resize(): void {
   canvas.width = Math.round(window.innerWidth * ratio);
   canvas.height = Math.round(window.innerHeight * ratio);
   ctx?.setTransform(ratio, 0, 0, ratio, 0, 0);
+  stride.reset();
 }
 
 function clear(): void {
@@ -294,7 +313,7 @@ function drawShadow(context: CanvasRenderingContext2D, s: StateMsg, x: number, h
     const t = i / 4;
     context.globalAlpha = 0.05 + 0.05 * t;
     context.beginPath();
-    context.ellipse(x, ground + 1, bodyHeight * 0.42 * (1 - t * 0.18), bodyHeight * 0.055 * (1 - t * 0.2), 0, 0, Math.PI * 2);
+    context.ellipse(x, ground + 1, bodyHeight * shadowLength * (1 - t * 0.18), bodyHeight * 0.055 * (1 - t * 0.2), 0, 0, Math.PI * 2);
     context.fill();
   }
   context.restore();
@@ -343,19 +362,27 @@ function drawSprite(image: ImageBitmap, drawFrame: DrawFrame): void {
 /**
  * Ask the cache for a frame. A URL that failed is not requested again until the clip or set
  * changes, so a permanently missing picture never becomes a fetch per frame. A success
- * redraws; a failure warns once per URL.
+ * redraws; a failure warns once per URL, when the picture is due and not when it is asked for
+ * ahead.
  */
-function request(url: string): void {
-  if (failed.has(url)) return;
+function request(url: string, due = true): void {
+  if (failed.has(url)) {
+    if (due) warnMissing(url);
+    return;
+  }
   void cache.get(url).then(
     () => schedule(),
     (error: unknown) => {
       failed.add(url);
-      if (warned.has(url)) return;
-      warned.add(url);
-      console.warn(`dog: cannot load ${url}; keeping the last frame`, error);
+      if (due) warnMissing(url, error);
     },
   );
+}
+
+function warnMissing(url: string, error?: unknown): void {
+  if (warned.has(url)) return;
+  warned.add(url);
+  console.warn(`dog: cannot load ${url}; keeping the last frame`, error);
 }
 
 /**
@@ -399,6 +426,7 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
   if (primary === undefined) {
     request(urls[0]!);
     if (urls.length > 1) request(urls[1]!);
+    requestAhead(shot);
     if (lastDrawn !== null) drawSprite(lastDrawn.image, lastDrawn.frame);
     else drawVectorDog(ctx, s, now, shownX, width, height);
     return;
@@ -413,6 +441,16 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
     }
     drawSprite(image, drawFrame);
     if (index === 0) lastDrawn = { image, frame: drawFrame };
+  }
+  requestAhead(shot);
+}
+
+/** Ask for the pictures that are due next, after the ones on screen. */
+function requestAhead(shot: Shot): void {
+  if (set === null) return;
+  for (const next of framesAhead(set, shot)) {
+    const url = `${base}/${next}`;
+    if (!cache.has(url)) request(url, false);
   }
 }
 
@@ -441,7 +479,8 @@ function draw(now: number): void {
   const width = window.innerWidth;
   const height = window.innerHeight;
   const target = targetX(s, width);
-  shownX = shownX < 0 ? target : easeX(shownX, target, dt);
+  const drawn = stride.advance(dt, target, s, walking);
+  shownX = drawn.x;
 
   const oldSet = set;
   let setChanged = false;
@@ -455,7 +494,8 @@ function draw(now: number): void {
     }
   }
 
-  const shot = engine.advance(dt, s, events);
+  const shot = engine.advance(dt, drawn.state, events);
+  walking = CLIPS[shot.clip]?.ground_speed != null;
   events = [];
   // The engine names the clip fading out and how far it got; draw that picture at the fade
   // weight. A change of set fades the old set's picture; a change of clip inside one set
@@ -468,8 +508,10 @@ function draw(now: number): void {
     previousShot = null;
   }
   clear();
+  const length = SHADOW_LENGTH[shot.clip === "roll" || shot.clip === "lie_side" ? "sleep_side" : shot.posture];
+  shadowLength += (length - shadowLength) * Math.min(1, dt * 3);
   drawShadow(ctx, s, shownX, height);
-  drawShot(s, shot, now);
+  drawShot(drawn.state, shot, now);
   drawListening(s, now);
 }
 

@@ -58,8 +58,34 @@ describe("nextClip", () => {
       previous: "lie_chin", previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip)
       .toBe("lie_side");
     expect(nextClip({ state: state({ activity: "sleep", variant: 1 }), now: 5,
-      previous: "sleep_side", previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip)
+      previous: "lie_chin", previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip)
       .toBe("sleep_curl");
+  });
+
+  it("goes by way of the lie where no transition is drawn", () => {
+    const from = (previous: string, activity: string, variant = 0) =>
+      nextClip({ state: state({ activity, variant }), now: 5, previous, previousElapsed: 60,
+        lookUntil: 0, lookGaze: "front" }).clip;
+    expect(from("stand_idle", "sleep", 1)).toBe("stand_to_lie");
+    expect(from("sit_idle", "sleep", 2)).toBe("sit_to_lie");
+    expect(from("sleep_side", "stand")).toBe("sleep_side_to_lie");
+    expect(from("sleep_side", "sleep", 1)).toBe("sleep_side_to_lie");
+    expect(from("sleep_curl", "stand")).toBe("lie_to_stand");
+    expect(from("sleep_chin", "lie")).toBe("lie_chin");
+  });
+
+  it("finishes a transition even when he changes his mind half way", () => {
+    expect(nextClip({ state: state({ activity: "stand" }), now: 5, previous: "stand_to_lie",
+      previousElapsed: 1, lookUntil: 0, lookGaze: "front" }).clip).toBe("stand_to_lie");
+  });
+
+  it("finishes a yawn that began late", () => {
+    // He stood up first, so the activity's clock is past the clip's 2.5 s and he is mid-yawn.
+    const s = state({ activity: "yawn", started: 990, planned_secs: 4 });
+    const at = (previousElapsed: number) => nextClip({ state: s, now: 993, previous: "yawn_stand",
+      previousElapsed, lookUntil: 0, lookGaze: "front" }).clip;
+    expect(at(1)).toBe("yawn_stand");
+    expect(at(2.6)).toBe("stand_idle");
   });
 
   it("does not replace a moving clip with a look", () => {

@@ -209,13 +209,15 @@ describe("DogCanvas", () => {
     // The first frame finds the manifest but not the picture: it falls back to the vector
     // body while the load is in flight. The installed folder is reached only through the
     // asset protocol, so the command's path was wrapped by convertFileSrc.
-    nextFrame()(performance.now());
+    // One reading of the clock: on a busy machine a second one could be a frame later.
+    const start = performance.now();
+    nextFrame()(start);
     await flushPromises();
     expect(tauri.convertFileSrc).toHaveBeenCalledWith("/dog");
     expect(fetchMock).toHaveBeenCalledWith("/dog/g09/stand_idle/000.webp");
 
-    // The decoded picture is drawn on the next frame, at the bake's scale.
-    nextFrame()(performance.now() + 16);
+    // Two pictures later the one that is due is there already: it was asked for ahead of time.
+    nextFrame()(start + 70);
     expect(context.drawImage).toHaveBeenCalled();
     const call = context.drawImage.mock.calls[0]!;
     expect(call[0]).toBe(BITMAP);
