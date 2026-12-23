@@ -568,4 +568,20 @@ describe("Models", () => {
     // Leave the language as the rest of this file expects it.
     await setLanguage("English");
   });
+
+  it("says that the first read failed, and reads again when asked", async () => {
+    apiMock.aiOverview.mockRejectedValue(new Error("no answer"));
+    apiMock.aiRefresh.mockRejectedValue(new Error("no answer"));
+    const wrapper = await mountSuspended(App, { route: "/models" });
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toContain("not answering");
+    expect(wrapper.text()).not.toContain("Loading…");
+
+    apiMock.aiRefresh.mockResolvedValue(OVERVIEW);
+    await wrapper.findAll("button").find((button) => button.text() === "Try again")!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("h1").exists()).toBe(true);
+    expect(wrapper.find("[role='alert']").exists()).toBe(false);
+    wrapper.unmount();
+  });
 });

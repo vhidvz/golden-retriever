@@ -225,11 +225,14 @@ function forgetMemory(memory: MemoryView): void {
 
   <section class="card">
     <h2>{{ t.train.name }}</h2>
-    <p v-if="currentName" class="current-name" dir="auto">
+    <p v-if="currentName" class="current-name">
       {{ fill(t.train.currentName, { name: currentName ?? "" }) }}
     </p>
-    <form class="inline name-form" @submit.prevent="rename">
-      <input v-model="name" maxlength="40" :placeholder="t.home.renamePlaceholder" dir="auto" />
+    <form class="field-row name-form" @submit.prevent="rename">
+      <label class="field">
+        <span>{{ t.home.renameLabel }}</span>
+        <input v-model="name" maxlength="40" dir="auto" />
+      </label>
       <button type="submit" :disabled="!name.trim()">{{ t.home.rename }}</button>
     </form>
     <p v-if="nameError" role="alert" class="warn">{{ t.errors[nameError] ?? t.errors.internal }}</p>
@@ -264,7 +267,10 @@ function forgetMemory(memory: MemoryView): void {
         <option value="">{{ t.train.pickTrick }}</option>
         <option v-for="choice in tricks" :key="choice.id" :value="choice.id">{{ trickName(choice.id) }}</option>
       </select>
-      <input v-model="cue" :placeholder="t.train.cuePlaceholder" dir="auto" />
+      <label class="field">
+        <span>{{ t.train.cueLabel }}</span>
+        <input v-model="cue" dir="auto" />
+      </label>
       <button type="submit" :disabled="busy || !trick || !cue.trim()">{{ t.train.teachAction }}</button>
     </form>
     <p v-if="chosenTrick" class="muted small builtin">

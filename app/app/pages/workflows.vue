@@ -319,7 +319,7 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <div v-else class="inline">
+      <div v-else class="field-row">
         <label for="workflow-record-name">{{ t.workflows.record.nameLabel }}</label>
         <input
           id="workflow-record-name"
@@ -506,7 +506,7 @@ onUnmounted(() => {
       <p v-else-if="workflows.length === 0" class="muted">{{ t.workflows.list.empty }}</p>
       <ul v-else class="workflows">
         <li v-for="workflow in workflows" :key="workflow.id" class="routine">
-          <div class="inline">
+          <div class="field-row">
             <strong class="grow"
               >{{ workflow.name }}
               <span class="muted small">#{{ formatNumber(lang, workflow.id) }}</span></strong

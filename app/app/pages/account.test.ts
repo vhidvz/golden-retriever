@@ -358,7 +358,7 @@ describe("Account", () => {
     expect((buy[0]!.element as HTMLButtonElement).disabled).toBe(true);
     expect(buy[0]!.text()).toBe("Buy");
 
-    const topUp = wrapper.find("form.inline button[type='submit']");
+    const topUp = wrapper.find("form.field-row button[type='submit']");
     expect(topUp.exists()).toBe(true);
     expect((topUp.element as HTMLButtonElement).disabled).toBe(true);
     expect(topUp.text()).toBe("Add credit");
@@ -791,7 +791,7 @@ describe("Account", () => {
     expect(text).toContain("Preparing the payment page…");
     expect(text).toContain("Reference att-2");
 
-    const topUp = wrapper.find("form.inline button[type='submit']");
+    const topUp = wrapper.find("form.field-row button[type='submit']");
     expect((topUp.element as HTMLButtonElement).disabled).toBe(true);
     expect(topUp.text()).toBe("Not offered yet");
 
@@ -1462,5 +1462,42 @@ describe("Account", () => {
     await en!.trigger("click");
     await flushPromises();
     restore.unmount();
+  });
+
+  it("says that the first read failed, and reads again when asked", async () => {
+    apiMock.accountOverview.mockRejectedValueOnce(new Error("no answer"));
+    apiMock.accountRefresh.mockRejectedValue(new Error("no answer"));
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    expect(wrapper.find("[role='alert']").text()).toContain("not answering");
+
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_OUT));
+    await wrapper.findAll("button").find((button) => button.text() === "Try again")!.trigger("click");
+    await flushPromises();
+    expect(wrapper.find("h1").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("opens with what this computer knows when the server does not answer", async () => {
+    apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
+    apiMock.accountRefresh.mockRejectedValue(new Error("offline"));
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    await flushPromises();
+    expect(wrapper.find("h1").exists()).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("shows the ceiling in the reader's digits", async () => {
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.spendingState.mockResolvedValue({
+      period: "weekly", limit_micro: 12_500_000, spent_micro: 0, spend_known: true, unknown_count: 0, resets_at: 1_798_000_000,
+    });
+    const wrapper = await mountSuspended(App, { route: "/account" });
+    useState<string>("lang").value = "fa";
+    await flushPromises();
+    expect((wrapper.find(".spending-card input").element as HTMLInputElement).value).toBe("۱۲٫۵۰");
+    useState<string>("lang").value = "en";
+    await flushPromises();
+    wrapper.unmount();
   });
 });

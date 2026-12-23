@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import { api, errorCode, type LifeAction, type LifeStatus, type Needs } from "~/lib/api";
-import { fill, formatNumber } from "~/lib/i18n";
+import { fill, isolate, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const NEED_KEYS: Array<keyof Needs> = ["hunger", "thirst", "fatigue", "boredom", "social", "itch", "stiffness"];
@@ -105,7 +105,7 @@ async function togglePrivacy(event: Event): Promise<void> {
 
   <template v-else-if="status">
     <header class="home-hero">
-      <h1 class="home-name" dir="auto">{{ status.state.name }}</h1>
+      <h1 class="home-name"><bdi>{{ status.state.name }}</bdi></h1>
       <p class="home-now">{{ status.state.at_park ? t.home.atPark : fill(t.home.title, { activity }) }}</p>
       <p class="home-age muted">
         {{
@@ -163,19 +163,16 @@ async function togglePrivacy(event: Event): Promise<void> {
           {{ t.home.privacy }}
         </label>
       </div>
-      <form class="inline home-rename" @submit.prevent="rename">
-        <input
-          v-model="name"
-          maxlength="40"
-          :placeholder="t.home.renamePlaceholder"
-          :aria-label="t.home.renamePlaceholder"
-          dir="auto"
-        />
+      <form class="field-row home-rename" @submit.prevent="rename">
+        <label class="field">
+          <span>{{ t.home.renameLabel }}</span>
+          <input v-model="name" maxlength="40" dir="auto" />
+        </label>
         <button type="submit" :disabled="!name.trim()">{{ t.home.rename }}</button>
       </form>
       <p v-if="error" role="alert" class="warn">{{ t.errors[error] ?? t.errors.internal }}</p>
     </section>
 
-    <p class="muted small">{{ fill(t.home.dataDir, { path: status.data_dir }) }}</p>
+    <p class="muted small">{{ fill(t.home.dataDir, { path: isolate(status.data_dir) }) }}</p>
   </template>
 </template>

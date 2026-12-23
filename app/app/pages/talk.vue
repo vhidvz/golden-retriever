@@ -413,7 +413,7 @@ const failureMessage = computed(() => {
     <!-- Persistent from mount, so the stream (and a no-delta answer) is announced; a live
          region inserted with its text is not. Each delta is announced, not the whole answer. -->
     <p class="sr-only" aria-live="polite" aria-atomic="false">{{ announced }}</p>
-    <p v-if="messages.length === 0 && streaming === null" class="muted">{{ t.talk.inputPlaceholder }}</p>
+    <p v-if="messages.length === 0 && streaming === null" class="muted">{{ t.talk.empty }}</p>
     <div v-for="(message, index) in messages" :key="index" class="message" :class="message.from">
       <span class="label muted small">{{ message.from === "person" ? t.talk.youLabel : t.talk.answerLabel }}</span>
       <p class="answer" dir="auto">{{ message.text }}</p>
@@ -459,7 +459,10 @@ const failureMessage = computed(() => {
   </section>
 
   <section class="card">
-    <textarea v-model="input" :rows="3" :placeholder="t.talk.inputPlaceholder" dir="auto" @keydown.enter.exact.prevent="send" />
+    <label class="field wide">
+      <span>{{ t.talk.inputLabel }}</span>
+      <textarea v-model="input" :rows="3" :placeholder="t.talk.inputPlaceholder" dir="auto" @keydown.enter.exact.prevent="send" />
+    </label>
     <div class="actions">
       <button :disabled="running || !input.trim()" @click="send">{{ t.common.send }}</button>
       <button :disabled="!running" @click="stop">{{ t.common.cancel }}</button>

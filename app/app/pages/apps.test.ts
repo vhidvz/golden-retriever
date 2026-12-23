@@ -311,9 +311,9 @@ describe("Connected apps", () => {
 
     const dialog = wrapper.find("[role='alertdialog']");
     expect(dialog.exists()).toBe(true);
-    expect(dialog.text()).toContain("calendar wants to use its tool delete_event.");
-    expect(dialog.text()).toContain("Every call is confirmed.");
-    expect(dialog.find("pre").text()).toContain('"event": "standup"');
+    expect(dialog.text()).toContain("He wants to use “delete event” in the connected app “calendar”.");
+    expect(dialog.text()).toContain("He asks every time.");
+    expect(dialog.find("dl.spoken").text()).toBe("eventstandup");
 
     await dialog.findAll("button").find((button) => button.text() === "Allow once")!.trigger("click");
     await flushPromises();
@@ -348,8 +348,8 @@ describe("Connected apps", () => {
     await flushPromises();
 
     const dialog = wrapper.find("[role='alertdialog']");
-    expect(dialog.text()).toContain("این فراخوانی مجاز باشد؟");
-    expect(dialog.findAll("button").map((button) => button.text())).toEqual(["فقط همین بار", "رد کردن"]);
+    expect(dialog.text()).toContain("این کار را اجازه می‌دهید؟");
+    expect(dialog.findAll("button").map((button) => button.text())).toEqual(["فقط همین بار اجازه بده", "اجازه نده"]);
     wrapper.unmount();
 
     await setLanguage("English");

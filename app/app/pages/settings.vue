@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { api, type Language, type SetupInfo } from "~/lib/api";
-import { fill } from "~/lib/i18n";
+import { fill, isolate } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const LANGUAGES: Array<{ code: Language; label: string }> = [
@@ -66,7 +66,7 @@ onMounted(() => {
 
   <section v-if="info" class="card">
     <h2>{{ t.settings.desktopDog }}</h2>
-    <label class="inline">
+    <label class="field-row">
       <input type="checkbox" :checked="info.show_desktop_dog" @change="toggleDog" />
       {{ t.settings.desktopDogShow }}
     </label>
@@ -86,8 +86,8 @@ onMounted(() => {
       <dd>{{ t.settings.setup[info.identity.state] }}</dd>
     </dl>
     <p v-if="paymentSetupDetail" class="warn small">{{ paymentSetupDetail }}</p>
-    <p class="muted small" dir="auto">
-      {{ fill(t.settings.settingsFile, { path: info.settings_file }) }}
+    <p class="muted small">
+      {{ fill(t.settings.settingsFile, { path: isolate(info.settings_file) }) }}
       <template v-if="!info.settings_file_exists">{{ t.settings.settingsFileMissing }}</template>
     </p>
   </section>

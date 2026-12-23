@@ -10,7 +10,7 @@ import {
   type RewindResultView,
   type SensesView,
 } from "~/lib/api";
-import { fill, formatNumber, formatPercent } from "~/lib/i18n";
+import { fill, isolate, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -88,11 +88,13 @@ function errorText(code: string): string {
 function contextLine(note: ContextNoteView): string {
   const kind = t.value.senses.accessibilityContext.kinds[note.kind] ?? note.kind;
   return fill(t.value.senses.accessibilityContext.contextLine, {
-    app: note.app,
+    app: isolate(note.app),
     kind,
     words: formatNumber(lang.value, note.words),
     chars: formatNumber(lang.value, note.chars),
-    age: fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, note.age_secs) }),
+    age: note.age_secs < 60
+      ? fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, note.age_secs) })
+      : fill(t.value.common.minutesAgo, { n: formatNumber(lang.value, Math.floor(note.age_secs / 60)) }),
   });
 }
 
@@ -364,7 +366,7 @@ onUnmounted(() => {
             <strong>{{ t.senses.senses[source] }}</strong>
             <p class="muted small">{{ t.senses.senseHints[source] }}</p>
           </div>
-          <label class="inline">
+          <label class="field-row">
             <input
               type="checkbox"
               :checked="view.senses[source]"
@@ -418,7 +420,7 @@ onUnmounted(() => {
       <p v-else class="muted">{{ t.senses.accessibilityContext.focusedNone }}</p>
       <h3>{{ t.senses.accessibilityContext.contextTitle }}</h3>
       <p v-if="!view.senses.context || !view.senses.desktop || view.privacy" class="muted">{{ t.senses.accessibilityContext.contextOff }}</p>
-      <p v-else-if="view.context_note" dir="auto">{{ contextLine(view.context_note) }}</p>
+      <p v-else-if="view.context_note">{{ contextLine(view.context_note) }}</p>
       <p v-else class="muted">{{ t.senses.accessibilityContext.contextNone }}</p>
       <button :disabled="busy" @click="clearObservations">{{ t.senses.accessibilityContext.clear }}</button>
     </section>
@@ -474,11 +476,11 @@ onUnmounted(() => {
     <section class="card">
       <h2>{{ t.senses.control.title }}</h2>
       <p class="muted">{{ t.senses.control.description }}</p>
-      <label class="inline">
+      <label class="field-row">
         <input type="checkbox" :checked="view.desktop_control" :disabled="busy || view.privacy" @change="setControl" />
         <span>{{ t.senses.control.enable }}</span>
       </label>
-      <label class="inline">
+      <label class="field-row">
         <input type="checkbox" :checked="view.camera_vision" :disabled="busy || view.privacy || !view.senses.camera" @change="setCameraVision" />
         <span>{{ t.senses.control.cameraVision }}</span>
       </label>

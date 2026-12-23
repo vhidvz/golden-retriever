@@ -460,12 +460,32 @@ summary:focus-visible {
     border-color: var(--amber-soft);
   }
 
-  .inline {
+  /* A field's label stays when the hint is gone. */
+  .field {
+    display: grid;
+    gap: 4px;
+  }
+
+  .field > span {
+    font-size: 0.84rem;
+    color: var(--muted);
+  }
+
+  .field.wide > textarea {
+    inline-size: 100%;
+  }
+
+  .field-row {
     display: flex;
     flex-wrap: wrap;
     gap: 9px;
     align-items: center;
     margin-block: 8px;
+  }
+
+  /* Beside a labelled field, a button stands on the field's line and not on the label's. */
+  .field-row:has(.field) {
+    align-items: end;
   }
 
   /* Home is a portrait of him, not a dashboard: his name at poster scale, then his needs as
@@ -761,7 +781,7 @@ summary:focus-visible {
     background: #fffefa;
   }
 
-  .routine .inline {
+  .routine .field-row {
     margin-block: 2px 6px;
   }
 
@@ -1110,6 +1130,51 @@ summary:focus-visible {
     overflow-wrap: anywhere;
   }
 
+  .spoken {
+    margin: 6px 0 12px;
+  }
+
+  .spoken > div {
+    display: grid;
+    grid-template-columns: minmax(7rem, 11rem) 1fr;
+    gap: 2px 14px;
+    padding-block: 6px;
+    border-block-end: 1px solid var(--line);
+  }
+
+  .spoken dt {
+    color: var(--muted);
+  }
+
+  .spoken dd {
+    margin: 0;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+    max-block-size: 220px;
+    overflow: auto;
+  }
+
+  .approval details {
+    margin-block: 4px 12px;
+  }
+
+  .approval summary {
+    cursor: pointer;
+    padding-block: 4px;
+  }
+
+  /* Refusing must not look like agreeing. */
+  button.refuse {
+    background: transparent;
+    color: var(--forest-2);
+    box-shadow: none;
+  }
+
+  button.refuse:hover:not(:disabled) {
+    background: var(--amber-soft);
+    color: var(--forest-deep);
+  }
+
   .approval pre,
   .card pre {
     margin: 6px 0 10px;
@@ -1150,7 +1215,7 @@ summary:focus-visible {
     display: flex;
     flex-wrap: wrap;
     gap: 9px;
-    align-items: center;
+    align-items: end;
     margin-block: 10px 6px;
   }
 
@@ -1158,7 +1223,7 @@ summary:focus-visible {
     min-inline-size: 210px;
   }
 
-  .teach input {
+  .teach .field {
     flex: 1 1 220px;
     min-inline-size: 160px;
   }

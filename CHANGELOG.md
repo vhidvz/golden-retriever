@@ -81,6 +81,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- The card that asks before a connected app acts now says in plain words what will be sent, and refusing looks different. @vhidvz
+- Every field keeps a label after you start typing, and fields, switches and buttons no longer touch. @vhidvz
 - The desktop interface is Nuxt 4 + Tailwind, statically generated; React and Vite are gone. @vhidvz
 - Plan prices come from the payment gateway by lookup key; a plan is offered only at the owner's price. @vhidvz
 - An old settings file with `plan_prices` or `top_up_product` is invalid, with the reason in both languages. @vhidvz
@@ -102,6 +104,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Account opens with what this computer knows when the server is away, and Models and Account offer to try again. @vhidvz
+- Latin names, paths and typed amounts read correctly on the Persian pages. @vhidvz
 - A failed model-list read keeps the known models and marks the gateway unreachable instead of empty. @vhidvz
 - A gone-model message now also points to the connection address in Settings. @vhidvz
 - A long greeting, play bow or yawn settles into standing or lying instead of holding its last frame. @vhidvz

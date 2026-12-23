@@ -18,6 +18,11 @@ export function fill(template: string, values: Record<string, string | number>):
   return template.replace(/\{(\w+)\}/g, (whole, key: string) => (key in values ? String(values[key]) : whole));
 }
 
+/** A path, an address or a name inside a sentence: read left to right as written, wherever it stands. */
+export function isolate(text: string): string {
+  return `\u2066${text}\u2069`;
+}
+
 export function formatNumber(lang: Language, value: number, fractionDigits = 0): string {
   return new Intl.NumberFormat(locales[lang], { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits }).format(value);
 }
@@ -30,6 +35,11 @@ export function formatPercent(lang: Language, fraction: number): string {
 /** US dollars from cents, in the reader's digits: `$12.50` or `‎$۱۲٫۵۰`. */
 export function formatCents(lang: Language, cents: number): string {
   return new Intl.NumberFormat(locales[lang], { style: "currency", currency: "USD" }).format(cents / 100);
+}
+
+/** An amount as the person would type it, in their digits and decimal mark and without a currency. */
+export function formatAmount(lang: Language, micro: number): string {
+  return new Intl.NumberFormat(locales[lang], { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false }).format(micro / 1_000_000);
 }
 
 /** US dollars from micro-dollars, keeping sub-cent precision for usage costs. */
@@ -49,6 +59,11 @@ export function formatTime(lang: Language, unixSeconds: number): string {
   // Integer digits, not fraction digits: the minutes keep their leading zero.
   const part = (value: number) => new Intl.NumberFormat(locales[lang], { minimumIntegerDigits: 2, maximumFractionDigits: 0 }).format(value);
   return `${part(at.getHours())}:${part(at.getMinutes())}`;
+}
+
+/** A Unix time in seconds as a date and time on this computer's clock, in the reader's calendar. */
+export function formatDateTime(lang: Language, unixSeconds: number): string {
+  return new Intl.DateTimeFormat(locales[lang], { dateStyle: "long", timeStyle: "short" }).format(new Date(unixSeconds * 1000));
 }
 
 /** A duration in the largest sensible unit: "3 days", "5 h", "12 min". */

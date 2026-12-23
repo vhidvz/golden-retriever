@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from "vue";
 import { api, errorCode, type McpPermission, type McpServerView, type McpView, type NewMcpServer } from "~/lib/api";
-import { fill, formatTime } from "~/lib/i18n";
+import { fill, isolate, formatTime } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -214,7 +214,7 @@ function removeServer(server: McpServerView): void {
 
     <section v-if="!view.configured" class="card">
       <p>{{ t.apps.notConfigured }}</p>
-      <p class="muted small" dir="auto">{{ fill(t.apps.file, { path: view.file }) }}</p>
+      <p class="muted small">{{ fill(t.apps.file, { path: isolate(view.file) }) }}</p>
       <p class="muted small">{{ t.apps.fileHint }}</p>
     </section>
 
@@ -222,7 +222,7 @@ function removeServer(server: McpServerView): void {
       <section v-for="server in servers" :key="server.name" class="card">
         <div class="row-head">
           <div class="grow">
-            <h2 dir="auto">{{ server.name }}</h2>
+            <h2><bdi>{{ server.name }}</bdi></h2>
             <p class="muted small">{{ transportWords(server) }} · {{ stateWords(server) }}</p>
           </div>
           <button v-if="server.enabled && server.state !== 'connected'" :disabled="busy" @click="turnOff(server)">{{ t.apps.turnOff }}</button>
@@ -237,8 +237,8 @@ function removeServer(server: McpServerView): void {
         <ul v-else class="known">
           <li v-for="tool in server.tools" :key="tool.name">
             <div class="grow">
-              <strong dir="auto">{{ tool.name }}</strong>
-              <p v-if="tool.description" class="muted small" dir="auto">{{ tool.description }}</p>
+              <strong><bdi>{{ tool.name }}</bdi></strong>
+              <p v-if="tool.description" class="muted small"><bdi>{{ tool.description }}</bdi></p>
               <p v-if="tool.permission === 'ask'" class="muted small">{{ t.apps.askHint }}</p>
               <p v-if="tool.destructive" class="warn small">{{ t.apps.destructiveHint }}</p>
             </div>
@@ -256,14 +256,14 @@ function removeServer(server: McpServerView): void {
         <p v-if="view.calls.length === 0" class="muted">{{ t.apps.noCalls }}</p>
         <ul v-else class="known">
           <li v-for="(call, index) in [...view.calls].reverse()" :key="index">
-            <span class="grow" dir="auto">{{ call.server }} · {{ call.tool }}</span>
+            <span class="grow"><bdi>{{ call.server }} · {{ call.tool }}</bdi></span>
             <span class="muted small">{{ formatTime(lang, call.at) }}</span>
             <span class="muted small">{{ outcomeWords(call.outcome) }}</span>
           </li>
         </ul>
       </section>
 
-      <p class="muted small" dir="auto">{{ fill(t.apps.file, { path: view.file }) }}</p>
+      <p class="muted small">{{ fill(t.apps.file, { path: isolate(view.file) }) }}</p>
       <p class="muted small">{{ t.apps.fileHint }}</p>
     </template>
   </template>

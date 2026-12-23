@@ -54,6 +54,8 @@ function refresh(): void {
   api
     .aiRefresh()
     .then((value) => {
+      // The first read's failure is over; a failed answer below keeps its own words.
+      if (overview.value === null) failure.value = null;
       overview.value = value;
     })
     .catch(() => {
@@ -288,7 +290,11 @@ function tokensLine(record: UsageRecordView): string {
 </script>
 
 <template>
-  <p v-if="!overview">{{ t.common.loading }}</p>
+  <section v-if="!overview && failure && !busy" class="card">
+    <p role="alert">{{ t.common.offline }}</p>
+    <button type="button" @click="refresh">{{ t.common.retry }}</button>
+  </section>
+  <p v-else-if="!overview" class="muted">{{ t.common.loading }}</p>
   <template v-else>
     <header class="page-head">
       <h1>{{ t.models.title }}</h1>
@@ -336,7 +342,10 @@ function tokensLine(record: UsageRecordView): string {
         <option value="">{{ t.models.pick }}</option>
         <option v-for="x in targets" :key="x.key" :value="x.key">{{ x.label }}</option>
       </select>
-      <textarea v-model="prompt" :rows="3" :placeholder="t.models.promptPlaceholder" dir="auto" />
+      <label class="field wide">
+        <span>{{ t.models.promptLabel }}</span>
+        <textarea v-model="prompt" :rows="3" :placeholder="t.models.promptPlaceholder" dir="auto" />
+      </label>
       <div class="actions">
         <button :disabled="running || !target || !prompt.trim()" @click="send">{{ t.common.send }}</button>
         <button :disabled="!running" @click="stop">{{ t.common.cancel }}</button>

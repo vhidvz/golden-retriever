@@ -13,7 +13,7 @@ import {
   type SkillsState,
   type SkillView,
 } from "~/lib/api";
-import { fill, formatNumber } from "~/lib/i18n";
+import { fill, isolate, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Approval = Extract<SkillOutcome, { state: "needs_approval" }>;
@@ -403,9 +403,9 @@ async function confirmHelper(): Promise<void> {
       <ul v-else class="known">
         <li v-for="skill in privateSkills" :key="skill.id">
           <div class="grow">
-            <strong dir="auto">{{ skill.title }}</strong>
+            <strong><bdi>{{ skill.title }}</bdi></strong>
             <span class="muted small"> · {{ t.skills.private.badge }}</span>
-            <p v-if="skill.description" class="muted" dir="auto">{{ skill.description }}</p>
+            <p v-if="skill.description" class="muted"><bdi>{{ skill.description }}</bdi></p>
             <details>
               <summary class="small muted">{{ t.skills.private.showBody }}</summary>
               <pre class="detail" dir="auto">{{ skill.body }}</pre>
@@ -462,7 +462,7 @@ async function confirmHelper(): Promise<void> {
         <h3>{{ t.skills.confirm.title }}</h3>
         <p>{{ wouldText(approval.skill, approval.arguments) }}.</p>
         <pre v-if="approval.command" class="detail" dir="auto">{{ approval.command }}</pre>
-        <label v-if="approval.can_remember" class="inline">
+        <label v-if="approval.can_remember" class="field-row">
           <input v-model="remember" type="checkbox" />
           {{ t.skills.confirm.remember }}
         </label>
@@ -480,7 +480,7 @@ async function confirmHelper(): Promise<void> {
       <p v-if="state.folders.length === 0" class="muted">{{ t.skills.folders.empty }}</p>
       <ul v-else class="known">
         <li v-for="folder in state.folders" :key="folder">
-          <span class="mono grow" dir="auto">{{ folder }}</span>
+          <span class="mono grow"><bdi>{{ folder }}</bdi></span>
           <button class="link" :disabled="busy" @click="removeFolder(folder)">{{ t.skills.folders.remove }}</button>
         </li>
       </ul>
@@ -493,7 +493,7 @@ async function confirmHelper(): Promise<void> {
       <p v-if="state.commands.length === 0" class="muted">{{ t.skills.commands.empty }}</p>
       <ul v-else class="known">
         <li v-for="command in state.commands" :key="command">
-          <span class="mono grow" dir="auto">{{ command }}</span>
+          <span class="mono grow"><bdi>{{ command }}</bdi></span>
           <button class="link" :disabled="busy" @click="revokeCommand(command)">{{ t.skills.commands.revoke }}</button>
         </li>
       </ul>
@@ -505,7 +505,7 @@ async function confirmHelper(): Promise<void> {
       <p class="muted">{{ t.skills.standing.intro }}</p>
       <ul class="known">
         <li v-for="answer in state.standing" :key="answer.key">
-          <span class="grow" dir="auto">{{ standingText(answer) }}</span>
+          <span class="grow"><bdi>{{ standingText(answer) }}</bdi></span>
           <span class="muted">{{ answer.answer === "always" ? t.skills.standing.always : t.skills.standing.never }}</span>
           <button class="link" :disabled="busy" @click="revokeStanding(answer.key)">{{ t.skills.standing.revoke }}</button>
         </li>
@@ -520,8 +520,8 @@ async function confirmHelper(): Promise<void> {
       <ul v-else class="known">
         <li v-for="helper in state.helpers" :key="helper.file" class="helper-row">
           <div class="grow">
-            <strong dir="auto">{{ helper.name }}</strong>
-            <p v-if="helper.description" class="muted" dir="auto">{{ helper.description }}</p>
+            <strong><bdi>{{ helper.name }}</bdi></strong>
+            <p v-if="helper.description" class="muted"><bdi>{{ helper.description }}</bdi></p>
             <p class="small muted">{{ fill(t.skills.helpers.risk, { risk: riskName(helper.risk) }) }}</p>
             <p v-if="helper.sandbox" class="small muted">
               {{ helper.sandbox_available ? t.skills.helpers.sandbox : helperError("sandbox_unavailable") }}
@@ -543,7 +543,7 @@ async function confirmHelper(): Promise<void> {
               <div v-if="previews[helper.name]">
                 <p class="small muted">{{ t.skills.helpers.preview }}</p>
                 <pre class="detail" dir="auto">{{ previews[helper.name]?.argv.join(" ") }}</pre>
-                <p class="small muted" dir="auto">{{ fill(t.skills.helpers.cwd, { path: previews[helper.name]?.cwd ?? "" }) }}</p>
+                <p class="small muted">{{ fill(t.skills.helpers.cwd, { path: isolate(previews[helper.name]?.cwd ?? "") }) }}</p>
               </div>
             </template>
           </div>
@@ -553,7 +553,7 @@ async function confirmHelper(): Promise<void> {
       <div v-if="helperApproval" class="confirm">
         <h3>{{ t.skills.helpers.confirm }}</h3>
         <pre class="detail" dir="auto">{{ helperApproval.argv.join(" ") }}</pre>
-        <p class="small muted" dir="auto">{{ fill(t.skills.helpers.cwd, { path: helperApproval.cwd }) }}</p>
+        <p class="small muted">{{ fill(t.skills.helpers.cwd, { path: isolate(helperApproval.cwd) }) }}</p>
         <p v-if="helperApproval.sandbox" class="small muted">{{ t.skills.helpers.sandbox }}</p>
         <div class="actions">
           <button :disabled="busy" @click="confirmHelper">{{ t.skills.helpers.run }}</button>

@@ -11,7 +11,7 @@ import {
   type SpendingPeriod,
   type SpendingStateView,
 } from "~/lib/api";
-import { fill, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
+import { fill, formatAmount, formatCents, formatDate, formatDuration, formatMicroUsd, formatNumber, formatPercent } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const { lang, t } = useI18n();
@@ -67,6 +67,26 @@ function load(): void {
     .catch(() => {
       if (request === overviewRequest) error.value = "internal";
     });
+}
+
+/**
+ * The first read: what this computer knows at once, and the server's word over it when it comes.
+ * Without the server the page still opens; only when neither answers is there nothing to show.
+ */
+function open(): void {
+  const request = ++overviewRequest;
+  error.value = null;
+  let refreshed = false;
+  const known = api.accountOverview().then((value) => {
+    if (request === overviewRequest && !refreshed) adopt(value);
+  });
+  const fresh = api.accountRefresh().then((value) => {
+    refreshed = true;
+    if (request === overviewRequest) adopt(value);
+  });
+  void Promise.allSettled([known, fresh]).then(() => {
+    if (request === overviewRequest && view.value === null) error.value = "internal";
+  });
 }
 
 /** Reads one page. A failed first page wipes the list to "unknown"; a failed older page
@@ -165,6 +185,16 @@ watch(view, (current) => {
   }, 5000);
 });
 
+/** The ceiling as the person would type it, in their own digits; the shell reads both. */
+function ceilingText(value: SpendingStateView): string {
+  return value.limit_micro === null ? "" : formatAmount(lang.value, value.limit_micro);
+}
+
+// The saved language can arrive after the ceiling did.
+watch(lang, () => {
+  if (spending.value && !spendingTouched.value) spendingAmount.value = ceilingText(spending.value);
+});
+
 function loadSpending(): void {
   api
     .spendingState()
@@ -172,7 +202,7 @@ function loadSpending(): void {
       spending.value = value;
       spendingPeriod.value = value.period;
       if (!spendingTouched.value) {
-        spendingAmount.value = value.limit_micro === null ? "" : (value.limit_micro / 1_000_000).toFixed(2);
+        spendingAmount.value = ceilingText(value);
       }
     })
     .catch(() => {
@@ -190,7 +220,7 @@ function saveSpending(off = false): void {
     .then((value) => {
       spending.value = value;
       spendingPeriod.value = value.period;
-      spendingAmount.value = value.limit_micro === null ? "" : (value.limit_micro / 1_000_000).toFixed(2);
+      spendingAmount.value = ceilingText(value);
       spendingTouched.value = false;
       spendingSaved.value = true;
     })
@@ -220,15 +250,8 @@ const spendingErrorText = computed(() => {
 });
 
 onMounted(() => {
-  load();
+  open();
   loadSpending();
-  const request = ++overviewRequest;
-  api
-    .accountRefresh()
-    .then((value) => {
-      if (request === overviewRequest) adopt(value);
-    })
-    .catch(() => {});
 });
 
 onUnmounted(stopPolling);
@@ -381,7 +404,11 @@ function signOut(): void {
 </script>
 
 <template>
-  <p v-if="!view">{{ t.common.loading }}</p>
+  <section v-if="!view && error" class="card">
+    <p role="alert">{{ t.common.offline }}</p>
+    <button type="button" @click="open">{{ t.common.retry }}</button>
+  </section>
+  <p v-else-if="!view" class="muted">{{ t.common.loading }}</p>
   <template v-else>
     <header class="page-head">
       <h1>{{ t.account.title }}</h1>
@@ -432,8 +459,11 @@ function signOut(): void {
       <h2>{{ t.account.credit }}</h2>
       <p>{{ balanceLine }}</p>
       <p v-if="balanceNegative" class="warn small">{{ t.account.balanceNegative }}</p>
-      <form class="inline" @submit.prevent="runPurchase(() => api.topUp(amount))">
-        <input v-model="amount" inputmode="decimal" :placeholder="t.account.topUpPlaceholder" dir="ltr" />
+      <form class="field-row" @submit.prevent="runPurchase(() => api.topUp(amount))">
+        <label class="field">
+          <span>{{ t.account.topUpLabel }}</span>
+          <input v-model="amount" inputmode="decimal" dir="ltr" />
+        </label>
         <button type="submit" :disabled="!canBuy || !view.top_up.offered || !amount.trim()">
           {{ view.top_up.offered || !paymentsReady ? t.account.topUp : t.account.notOfferedYet }}
         </button>
@@ -456,19 +486,15 @@ function signOut(): void {
         <p class="muted small">{{ fill(t.spending.resets, { date: formatDate(lang, spending.resets_at) }) }}</p>
         <p v-if="spending.limit_micro === null" class="muted">{{ t.spending.noCeiling }}</p>
         <p v-if="spending.unknown_count > 0" class="muted small">{{ t.spending.unknown }}</p>
-        <form class="inline" @submit.prevent="saveSpending(false)">
+        <form class="field-row" @submit.prevent="saveSpending(false)">
           <select v-model="spendingPeriod" :aria-label="t.spending.period">
             <option value="weekly">{{ t.spending.weekly }}</option>
             <option value="monthly">{{ t.spending.monthly }}</option>
           </select>
-          <input
-            v-model="spendingAmount"
-            inputmode="decimal"
-            :placeholder="t.spending.amountPlaceholder"
-            :aria-label="t.spending.amountPlaceholder"
-            dir="ltr"
-            @input="spendingTouched = true; spendingSaved = false"
-          />
+          <label class="field">
+            <span>{{ t.spending.amountLabel }}</span>
+            <input v-model="spendingAmount" inputmode="decimal" dir="ltr" @input="spendingTouched = true; spendingSaved = false" />
+          </label>
           <button type="submit" :disabled="spendingBusy">{{ t.spending.save }}</button>
           <button v-if="spending.limit_micro !== null" type="button" class="link" :disabled="spendingBusy" @click="saveSpending(true)">
             {{ t.spending.off }}
