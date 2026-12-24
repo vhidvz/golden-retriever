@@ -70,7 +70,7 @@ jobs:
       - name: Lint
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       # The scenario suite drives the app without a Tauri handle (P3); it is feature-gated so
       # no shipped build carries it.
       - name: Scenarios
