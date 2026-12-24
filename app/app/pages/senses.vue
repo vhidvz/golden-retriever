@@ -89,7 +89,7 @@ function contextLine(note: ContextNoteView): string {
   const kind = t.value.senses.accessibilityContext.kinds[note.kind] ?? note.kind;
   return fill(t.value.senses.accessibilityContext.contextLine, {
     app: isolate(note.app),
-    kind,
+    kind: isolate(kind),
     words: formatNumber(lang.value, note.words),
     chars: formatNumber(lang.value, note.chars),
     age: note.age_secs < 60
@@ -414,8 +414,8 @@ onUnmounted(() => {
       <p class="muted small">{{ t.senses.accessibilityContext.note }}</p>
       <h3>{{ t.senses.accessibilityContext.focusedTitle }}</h3>
       <p v-if="!view.senses.accessibility || !view.senses.desktop || view.privacy" class="muted">{{ t.senses.accessibilityContext.focusedOff }}</p>
-      <p v-else-if="view.focused_control" dir="auto">
-        {{ view.focused_control.app }} · {{ view.focused_control.role }} · {{ view.focused_control.name }}
+      <p v-else-if="view.focused_control">
+        <bdi>{{ view.focused_control.app }}</bdi> · <bdi>{{ view.focused_control.role }}</bdi> · <bdi>{{ view.focused_control.name }}</bdi>
       </p>
       <p v-else class="muted">{{ t.senses.accessibilityContext.focusedNone }}</p>
       <h3>{{ t.senses.accessibilityContext.contextTitle }}</h3>

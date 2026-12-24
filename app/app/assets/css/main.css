@@ -385,6 +385,11 @@ summary:focus-visible {
     transition: border-color 140ms ease, box-shadow 140ms ease, background-color 140ms ease;
   }
 
+  /* An empty dir="auto" field reads as left to right; its hint is in the page's language. */
+  [dir="rtl"] :is(input, textarea)[dir="auto"]:placeholder-shown {
+    direction: rtl;
+  }
+
   input::placeholder,
   textarea::placeholder {
     color: #929a93;

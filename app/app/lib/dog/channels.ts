@@ -255,9 +255,10 @@ const SPHINX: Channels = {
   pawFRX: 0.235,
   pawFRZ: -0.012,
   pawFRM: 82.0,
-  pawHLX: 0.25,
+  // The hocks lie just ahead of the hips: farther forward, the knees stand up like a chair's.
+  pawHLX: 0.09,
   pawHLM: -82.0,
-  pawHRX: 0.275,
+  pawHRX: 0.115,
   pawHRM: -82.0,
 };
 
@@ -468,6 +469,21 @@ function spinAt(clip: string, spec: ClipSpec, t: number): number {
   if (clip === "greet_turn") return 360 * smoothstep(0, 0.35, progress);
   if (clip === "invite_turn") return 360 * smoothstep(0, 0.3, progress);
   return 0;
+}
+
+/**
+ * Keep a turning dog in the middle of his picture. He turns about a point nearer his hips, so half
+ * way round his nose would leave the frame. The body and all four paws move together along him, and
+ * nothing bends.
+ */
+function centreTurn(pose: Channels): void {
+  const turned = Math.abs(pose.spin) % 360;
+  if (turned === 0) return;
+  // 35 degrees is how far he stands turned from the camera before he starts.
+  const across = Math.sin(((35 - pose.spin) * Math.PI) / 180);
+  const along = 0.11 * across * smoothstep(0, 70, Math.min(turned, 360 - turned));
+  pose.shift += along;
+  for (const leg of ["FL", "FR", "HL", "HR"] as const) pose[`paw${leg}X`] += along;
 }
 
 /** The activity recipes of section 8, added on top of the starting pose. */
@@ -795,7 +811,7 @@ function motionProfile(clip: string): {
     case "tail_chase_back":
       return { arousal: 0.75, pleased: 0.85, wag: 1, attention: 1 };
     case "roll":
-      return { arousal: 0.6, pleased: 0.8, wag: 0.8, attention: 0 };
+      return { arousal: 0.6, pleased: 0.8, wag: 0.4, attention: 0 };
     case "eat":
     case "drink":
       return { arousal: 0.3, pleased: 0.6, wag: 0.2, attention: 0 };
@@ -1102,6 +1118,7 @@ export function applyActivity(
   applyGait(pose, spec, phase, growth);
   // The body turn is root motion, not a joint channel; the bake applies it to the whole dog.
   pose.spin += spinAt(clip, spec, phase);
+  if (spec.posture === "stand") centreTurn(pose);
 
   if (look) {
     const gaze = look[1] as Gaze;

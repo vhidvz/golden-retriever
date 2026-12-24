@@ -168,6 +168,20 @@ describe("channels", () => {
     expect(end.frontL).toBeCloseTo(posturePose("sit").frontL);
   });
 
+  it("moves a turning dog along himself without bending him, and starts and ends in his place", () => {
+    for (const name of ["tail_chase", "tail_chase_back", "greet_turn", "invite_turn"]) {
+      const { seconds } = CLIPS[name]!;
+      const turnEnd = name === "greet_turn" ? 0.35 : name === "invite_turn" ? 0.3 : 1;
+      for (const at of [0, turnEnd]) {
+        expect(Math.abs(applyActivity(NEUTRAL, name, seconds * at, 1, 1).pawHLX), `${name} ${at}`).toBeLessThan(0.02);
+      }
+      const half = applyActivity(NEUTRAL, name, seconds * turnEnd * 0.5, 1, 1);
+      const paws = [half.pawFLX, half.pawFRX, half.pawHLX, half.pawHRX];
+      expect(Math.max(...paws) - Math.min(...paws), name).toBeLessThan(0.02);
+      expect(Math.abs(half.pawHLX), name).toBeGreaterThan(0.05);
+    }
+  });
+
   it("turns the body a whole turn through the spin clips", () => {
     const chase = spec("tail_chase");
     const back = spec("tail_chase_back");

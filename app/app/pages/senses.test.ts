@@ -377,7 +377,7 @@ describe("Senses", () => {
 
     const section = card(wrapper, "Accessibility and context");
     expect(section.text()).toContain("editor · text · Title");
-    expect(section.text()).toContain("\u2066editor\u2069 · a link · 1 words · 24 characters · 3 s ago");
+    expect(section.text()).toContain("\u2066editor\u2069 · \u2066a link\u2069 · 1 words · 24 characters · 3 s ago");
     expect(section.text()).toContain("the text is never stored");
     await section.find("button").trigger("click");
     await flushPromises();
