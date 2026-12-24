@@ -51,18 +51,6 @@ jobs:
           cache: pnpm
           cache-dependency-path: app/pnpm-lock.yaml
 
-      # TEMPORARY: what Node needs from its environment on Windows. Python passes `env` as it is given.
-      - name: Node with an emptied environment
-        if: runner.os == 'Windows'
-        shell: python
-        run: |
-          import os, shutil, subprocess
-          node = shutil.which("node")
-          root = {"SystemRoot": os.environ["SystemRoot"]}
-          for label, env in (("empty", {}), ("only SystemRoot", root)):
-              r = subprocess.run([node, "-e", "console.log('alive')"], env=env, capture_output=True, text=True)
-              print(f"DIAG {label}: exit={r.returncode:#x} out={r.stdout.strip()!r} err={r.stderr.strip()[:600]!r}", flush=True)
-
       # app/pnpm-workspace.yaml enables esbuild's install script (allowBuilds), which a
       # frozen install needs. pnpm generate writes the static app/dist that Tauri embeds.
       - name: Front end
