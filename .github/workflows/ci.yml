@@ -4,8 +4,7 @@ name: ci
 
 on:
   push:
-    # TEMPORARY: this branch, until its Windows run is read.
-    branches: [main, fix/windows-mcp]
+    branches: [main]
   pull_request:
 
 permissions:
