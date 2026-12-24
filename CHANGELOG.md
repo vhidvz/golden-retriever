@@ -106,6 +106,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Apps connected through a local MCP server now start on Windows. @vhidvz
 - His paws and his raised tail are no longer cut off at the edge of his strip, and he finishes what he began. @vhidvz
 - His last minutes are kept when you sign out, restart or shut down without choosing Quit. @vhidvz
 - He finds the bottom of the main screen again when a monitor comes, goes or changes its scale. @vhidvz

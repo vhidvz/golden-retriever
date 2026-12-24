@@ -199,7 +199,8 @@ impl std::fmt::Debug for McpClient {
 
 impl McpClient {
     /// Launches a configured command over stdio and completes the protocol probe. The child
-    /// gets only the configured environment, never the app's own tokens.
+    /// gets only the configured environment (and on Windows `SystemRoot`), never the app's own
+    /// tokens.
     pub async fn connect_stdio(name: &str, command: &str, args: &[String], env: &BTreeMap<String, String>) -> Result<McpClient, McpFailure> {
         Self::connect_stdio_with_timeout(name, command, args, env, CONNECT_TIMEOUT).await
     }
@@ -219,6 +220,13 @@ impl McpClient {
         let mut command = which_command(command).map_err(|error| McpFailure::new("unreachable", format!("{name}: {error}")))?;
         command.args(args);
         command.env_clear();
+        // Windows finds its own system libraries through `SystemRoot`: without it a runtime such as
+        // Node ends before it reads a line. It names the Windows folder and holds nothing of the
+        // app's; the person's own value, set below, wins.
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            command.env("SystemRoot", root);
+        }
         command.envs(env);
         // On Windows the child starts without a console window and joins a Job Object, so it
         // dies with the app even if the client is dropped abruptly (FR-MCP-8, T9.6). The
@@ -589,6 +597,26 @@ mod tests {
             .expect("the pipe is readable")
             .expect("a line");
         assert_eq!(line, "server is ready");
+        client.close().await;
+    }
+
+    /// Cargo sets `CARGO_MANIFEST_DIR` for this process, so it stands for anything the app holds.
+    #[tokio::test]
+    async fn a_server_gets_its_configured_environment_and_nothing_of_the_apps() {
+        use tokio::io::AsyncBufReadExt;
+        assert!(std::env::var_os("CARGO_MANIFEST_DIR").is_some(), "the app has something to leak");
+        let env = BTreeMap::from([("BUDDY_TEST".to_string(), "1".to_string())]);
+        let mut client = McpClient::connect_stdio("env", "node", &args("env"), &env).await.expect("the server starts");
+        let mut lines = tokio::io::BufReader::new(client.take_stderr().expect("stderr is piped")).lines();
+        let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line())
+            .await
+            .expect("the line arrives")
+            .expect("the pipe is readable")
+            .expect("a line");
+        let mut names: Vec<String> = serde_json::from_str::<Vec<String>>(&line).expect("names").iter().map(|name| name.to_uppercase()).collect();
+        names.sort();
+        let expected: &[&str] = if cfg!(windows) { &["BUDDY_TEST", "SYSTEMROOT"] } else { &["BUDDY_TEST"] };
+        assert_eq!(names, expected);
         client.close().await;
     }
 

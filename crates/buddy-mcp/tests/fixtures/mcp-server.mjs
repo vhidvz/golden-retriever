@@ -9,6 +9,8 @@ const mode = process.argv[2] ?? "modern";
 
 // A server that writes a diagnostic on its own stderr, as real ones do.
 if (mode === "stderr") process.stderr.write("server is ready\n");
+// The names it was started with, so a test can see what the app let through.
+if (mode === "env") process.stderr.write(JSON.stringify(Object.keys(process.env)) + "\n");
 
 const tools = [
   {
