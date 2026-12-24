@@ -14,7 +14,7 @@ import type { AssetSet, DogEvent, Manifest, Posture, Shot } from "~/lib/dog/type
 import { drawVectorDog } from "~/lib/dog/vector";
 import { createSoundLoader, DogVoice } from "~/lib/dog/voice";
 import { Stride } from "~/lib/dog/stride";
-import { groundY, targetX } from "~/lib/frame";
+import { BELOW_GROUND, BELOW_GROUND_ON_SIDE, groundY, targetX } from "~/lib/frame";
 
 /**
  * `devFixture` lets a development build fall back to `app/public/dog-fixture` while the
@@ -83,6 +83,8 @@ const stride = new Stride();
 let walking = false;
 /** The shadow's half length in standing heights, eased from posture to posture. */
 let shadowLength = 0.42;
+/** The room under his ground line, eased the same way: he needs more of it on his side. */
+let below: number | null = null;
 let lastTick = 0;
 let lastDraw = 0;
 let frame = 0;
@@ -306,7 +308,7 @@ function minInterval(s: StateMsg): number {
  */
 function drawShadow(context: CanvasRenderingContext2D, s: StateMsg, x: number, height: number): void {
   const bodyHeight = Math.max(24, s.size_px * s.scale);
-  const ground = groundY(height);
+  const ground = groundY(height, bodyHeight, below ?? undefined);
   context.save();
   context.fillStyle = "#1c1208";
   for (let i = 0; i < 5; i += 1) {
@@ -327,7 +329,7 @@ function drawListening(s: StateMsg, now: number): void {
   if (!ctx || now >= listenUntil) return;
   const height = window.innerHeight;
   const bodyHeight = Math.max(24, s.size_px * s.scale);
-  const ground = groundY(height);
+  const ground = groundY(height, bodyHeight, below ?? undefined);
   const headX = shownX + bodyHeight * 0.16;
   const headY = ground - bodyHeight * 1.0;
   const pulse = 0.55 + 0.35 * Math.sin(now / 180);
@@ -413,6 +415,7 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
       width,
       height,
       shownX,
+      below: below ?? undefined,
     });
   }
 
@@ -508,7 +511,10 @@ function draw(now: number): void {
     previousShot = null;
   }
   clear();
-  const length = SHADOW_LENGTH[shot.clip === "roll" || shot.clip === "lie_side" ? "sleep_side" : shot.posture];
+  const onSide = /side|^roll$/.test(shot.clip);
+  const length = SHADOW_LENGTH[onSide ? "sleep_side" : shot.posture];
+  const room = onSide ? BELOW_GROUND_ON_SIDE : BELOW_GROUND;
+  below = below === null ? room : below + (room - below) * Math.min(1, dt * 4);
   shadowLength += (length - shadowLength) * Math.min(1, dt * 3);
   drawShadow(ctx, s, shownX, height);
   drawShot(drawn.state, shot, now);

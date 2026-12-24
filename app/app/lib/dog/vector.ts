@@ -32,7 +32,7 @@ export function drawVectorDog(
 
   const bodyHeight = Math.max(24, state.size_px * state.scale);
   const length = bodyHeight * 1.35;
-  const ground = groundY(height);
+  const ground = groundY(height, bodyHeight);
   const lying = ["lie", "sleep", "roll"].includes(state.activity);
   const sitting = state.activity === "sit";
   const moving = Math.abs(state.speed_px) > 1;

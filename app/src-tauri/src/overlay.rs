@@ -21,8 +21,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WebviewWindowBuilder};
 
-/// Room above his standing height, in logical pixels, for ears, jumps and a raised tail.
-const HEADROOM: f64 = 80.0;
+/// The strip's height in standing heights: a tail raised in a bow reaches 1.23 above the ground, and
+/// the paws nearest to the person come 0.08 below it.
+const STRIP_HEIGHTS: f64 = 1.31;
+/// The room under the ground line, in standing heights and pixels, as the page draws it
+/// (`app/lib/frame.ts`).
+const BELOW_GROUND: f64 = 0.042;
 /// How often the displays are looked at: a monitor may come, go or change its scale, and a taskbar
 /// may move, and none of the three platforms' windowing layers reports all of it.
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
@@ -43,13 +47,13 @@ pub fn hit_box(width_css: f64, height_css: f64, state: &StateMsg) -> Option<(f64
     let length = body * 1.35;
     let margin = length * 0.6;
     let center = margin + state.x_frac * (width_css - 2.0 * margin).max(1.0);
-    let ground = height_css - 4.0;
+    let ground = height_css - 2.0 - BELOW_GROUND * body;
     let (top, half_width) = match state.activity {
         Activity::Sleep | Activity::Lie => (ground - body * 0.62, body * 0.72),
         Activity::Sit => (ground - body * 0.88, body * 0.62),
         _ => (ground - body * 1.08, body * 0.64),
     };
-    Some((center - half_width, top, center + half_width, ground + 6.0))
+    Some((center - half_width, top, center + half_width, height_css))
 }
 
 /// Whether a pointer at `(cursor_x, cursor_y)` in physical screen coordinates is over the dog.
@@ -272,7 +276,7 @@ struct Strip {
 impl Strip {
     /// Along the bottom of a work area, high enough for him and never higher than the screen.
     fn along(position: PhysicalPosition<i32>, size: PhysicalSize<u32>, scale: f64, size_px: f64) -> Self {
-        let height = (((size_px + HEADROOM) * scale).round() as u32).min(size.height);
+        let height = ((size_px * STRIP_HEIGHTS * scale).round() as u32).min(size.height);
         let y = position.y + i32::try_from(size.height - height).unwrap_or(0);
         Self { x: position.x, y, width: size.width, height, scale }
     }
@@ -348,9 +352,9 @@ mod tests {
     #[test]
     fn the_strip_lies_along_the_bottom_of_whichever_screen_is_primary() {
         let at = |x, y, w, h, scale| Strip::along(PhysicalPosition::new(x, y), PhysicalSize::new(w, h), scale, 200.0);
-        assert_eq!(at(0, 0, 1920, 1040, 1.0), Strip { x: 0, y: 760, width: 1920, height: 280, scale: 1.0 });
+        assert_eq!(at(0, 0, 1920, 1040, 1.0), Strip { x: 0, y: 778, width: 1920, height: 262, scale: 1.0 });
         // A second screen to the left and higher, at another scale.
-        assert_eq!(at(-2560, -200, 2560, 1400, 1.5), Strip { x: -2560, y: 780, width: 2560, height: 420, scale: 1.5 });
+        assert_eq!(at(-2560, -200, 2560, 1400, 1.5), Strip { x: -2560, y: 807, width: 2560, height: 393, scale: 1.5 });
         // A screen lower than he is tall holds what it can.
         assert_eq!(at(0, 0, 800, 200, 1.0), Strip { x: 0, y: 0, width: 800, height: 200, scale: 1.0 });
         // The taskbar growing is a change; the same screen is none.
@@ -399,7 +403,7 @@ mod tests {
         let s = state(Activity::Stand, 0.5);
         let width = 1000.0;
         let height = 300.0;
-        // At x_frac 0.5 the body is centred at 500 CSS px, standing on the ground at 296.
+        // At x_frac 0.5 the body is centred at 500 CSS px, standing on the ground at 289.6.
         assert!(screen_hit(500.0, 200.0, 0.0, 0.0, 1.0, width, height, &s));
         assert!(!screen_hit(20.0, 200.0, 0.0, 0.0, 1.0, width, height, &s), "far to the side is click-through");
         assert!(!screen_hit(500.0, 20.0, 0.0, 0.0, 1.0, width, height, &s), "above his head is click-through");

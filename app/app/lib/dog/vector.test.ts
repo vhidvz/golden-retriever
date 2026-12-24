@@ -30,7 +30,7 @@ describe("drawVectorDog", () => {
 
     // The body is placed at the given spot on the ground line (the window height less 4).
     expect(ctx.save).toHaveBeenCalled();
-    expect(ctx.translate).toHaveBeenCalledWith(400, 496);
+    expect(ctx.translate).toHaveBeenCalledWith(400, 500 - 2 - 0.042 * 420);
     expect(ctx.scale).toHaveBeenCalledWith(1, 1);
     expect(ctx.ellipse).toHaveBeenCalled();
     expect(ctx.fill).toHaveBeenCalled();

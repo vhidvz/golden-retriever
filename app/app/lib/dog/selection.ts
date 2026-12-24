@@ -67,6 +67,28 @@ export const REPEAT_CLIPS: ReadonlySet<string> = new Set([
   "tail_chase_back",
 ]);
 
+/**
+ * Movements with a beginning and an end, away from the resting posture in between. One that is
+ * called off is played out before the next begins; cut half way, two dogs would show through each
+ * other for the length of the crossfade.
+ */
+export const FINISHED_CLIPS: ReadonlySet<string> = new Set([
+  "greet",
+  "greet_turn",
+  "play_bow",
+  "invite_bow",
+  "invite_turn",
+  "yawn_stand",
+  "yawn_sit",
+  "yawn_lie",
+  "stretch",
+  "stretch_back",
+  "shake",
+  "roll",
+  "tail_chase",
+  "tail_chase_back",
+]);
+
 /** The locomotion clip the core's activity and variant name (dog-motion.md 4.4). */
 export function paceClip(activity: string, variant: number): string {
   if (activity === "zoomies") return "gallop";

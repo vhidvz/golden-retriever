@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { StateMsg } from "./api";
-import { easeX, groundY, targetX } from "./frame";
+import { BELOW_GROUND_ON_SIDE, easeX, groundY, targetX } from "./frame";
 
 /** A complete StateMsg; the frame math reads only a few fields, but the type has no partial. */
 function state(overrides: Partial<StateMsg> = {}): StateMsg {
@@ -80,7 +80,17 @@ describe("easeX", () => {
 });
 
 describe("groundY", () => {
-  it("keeps the body four pixels above the bottom edge", () => {
-    expect(groundY(500)).toBe(496);
+  it("leaves room for the paws nearest to the person, measured on the grown dog's pictures", () => {
+    // The pictures are 609 high with the ground at 0.92; standing paws reach row 577, and 592 on
+    // his side. Drawn at their own size, none of it may fall below the window.
+    const top = (ground: number) => ground - 609 * 0.92;
+    expect(top(groundY(550, 420)) + 577).toBeLessThanOrEqual(550);
+    expect(top(groundY(550, 420, BELOW_GROUND_ON_SIDE)) + 592).toBeLessThanOrEqual(550);
+    // His tail in a bow is the highest thing he has: 514 above the ground.
+    expect(groundY(550, 420) - 514).toBeGreaterThan(0);
+  });
+
+  it("shrinks with a small dog", () => {
+    expect(groundY(550, 200)).toBeGreaterThan(groundY(550, 420));
   });
 });

@@ -40,7 +40,7 @@ describe("planDraw", () => {
     });
     expect(frames).toHaveLength(1);
     expect(frames[0]!.dh).toBeCloseTo((SET_G09.frame.height * 420) / SET_G09.bake_height_px);
-    expect(frames[0]!.dy + frames[0]!.dh * SET_G09.ground).toBeCloseTo(496);
+    expect(frames[0]!.dy + frames[0]!.dh * SET_G09.ground).toBeCloseTo(500 - 2 - 0.042 * 420);
   });
 
   it("mirrors for a left-facing dog and does not move the anchor", () => {

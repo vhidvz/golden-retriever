@@ -36,6 +36,8 @@ export interface PlanInput {
   width: number;
   height: number;
   shownX: number;
+  /** Room under the ground line in standing heights; more when he lies on his side. */
+  below?: number;
 }
 
 /** The frame path below the manifest base. */
@@ -101,6 +103,7 @@ function planSet(
   height: number,
   shownX: number,
   alpha: number,
+  below?: number,
 ): DrawFrame[] {
   const clip = clipByName(set, shot.clip);
   if (clip === undefined) return [];
@@ -113,7 +116,7 @@ function planSet(
     {
       url: frameUrl(set.id, clip.name, index),
       dx: shownX - dw / 2,
-      dy: groundY(height) - dh * set.ground,
+      dy: groundY(height, state.size_px * state.scale, below) - dh * set.ground,
       dw,
       dh,
       alpha,
@@ -135,6 +138,7 @@ export function planDraw(input: PlanInput): DrawFrame[] {
     input.height,
     input.shownX,
     1,
+    input.below,
   );
   if (frames.length === 0) return [];
 
@@ -148,6 +152,7 @@ export function planDraw(input: PlanInput): DrawFrame[] {
         input.height,
         input.shownX,
         input.shot.fade,
+        input.below,
       ),
     );
   }

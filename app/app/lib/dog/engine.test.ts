@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { CLIPS } from "./catalog";
 import { DogEngine } from "./engine";
+import type { StateMsg } from "../api";
 import { state } from "./__fixtures__/state";
 
 describe("DogEngine", () => {
@@ -197,5 +198,39 @@ describe("DogEngine", () => {
     for (let i = 0; i < 90 && shot.clip !== "stretch"; i += 1) shot = engine.advance(1 / 30, s, []);
     expect(shot.clip).toBe("stretch");
     expect(shot.clipElapsed).toBeLessThan(0.1);
+  });
+
+  it("finishes a movement he is in the middle of, a little faster, before the next one", () => {
+    let now = 1_000;
+    const engine = new DogEngine({ clock: () => now });
+    const greeting = state({ activity: "greet", variant: 1, started: now, planned_secs: 8 });
+    const play = (secs: number, what: StateMsg) => {
+      const shots = [];
+      for (let t = 0; t < secs; t += 0.05) {
+        now += 0.05;
+        shots.push(engine.advance(0.05, what, []));
+      }
+      return shots;
+    };
+    play(6, greeting);
+    const { seconds } = CLIPS.greet_turn!;
+    const after = play(3, state({ activity: "sniff", variant: 0, started: now, planned_secs: 6 }));
+    const changed = after.findIndex((shot) => shot.clip !== "greet_turn");
+    expect(changed).toBeGreaterThan(0);
+    // He was three quarters through; the last second takes less than that, and nothing is skipped.
+    expect(changed * 0.05).toBeLessThan(0.8);
+    const steps = after.slice(0, changed).map((shot) => shot.clipElapsed);
+    for (let i = 1; i < steps.length; i += 1) expect(steps[i]! - steps[i - 1]!).toBeLessThan(0.15);
+    expect(after[changed]!.fadeFromElapsed).toBeGreaterThan(seconds - 0.1);
+  });
+
+  it("finishes a greeting before the next greeting begins", () => {
+    let now = 1_000;
+    const engine = new DogEngine({ clock: () => now });
+    engine.advance(0.05, state({ activity: "greet", variant: 0, started: now, planned_secs: 6 }), []);
+    now += 1.5;
+    for (let t = 0; t < 1.5; t += 0.05) engine.advance(0.05, state({ activity: "greet", variant: 0, started: 1_000, planned_secs: 6 }), []);
+    const shot = engine.advance(0.05, state({ activity: "greet", variant: 1, started: now, planned_secs: 8 }), []);
+    expect(shot.clip).toBe("greet");
   });
 });

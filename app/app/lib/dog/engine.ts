@@ -9,6 +9,7 @@
 import type { StateMsg } from "../api";
 import { CLIPS, type ClipSpec } from "./catalog";
 import {
+  FINISHED_CLIPS,
   PLAYBACK_MAX,
   PLAYBACK_MIN,
   PROGRESS_CLIPS,
@@ -33,6 +34,13 @@ const MAX_ANIMATION_DT = 0.25;
 /** With less of its activity left than this, a clip plays at its authored rate instead of being
  * squeezed into it. */
 const MIN_SPREAD_SECS = 0.5;
+
+/** What is left of a movement that was called off is played this much faster, at most. */
+const HURRY = 2.2;
+/** And in about this many seconds, when that is no faster than the most. */
+const HURRY_SECS = 0.7;
+/** A movement called off sooner than this after it began is simply dropped. */
+const BARELY_SECS = 0.15;
 
 export interface DogEngineOptions {
   /**
@@ -80,6 +88,8 @@ export class DogEngine {
   /** The clip on screen is playing its way out: the head comes up from the bowl, the chin from
    * the ground, before the next clip begins. */
   private leaving = false;
+  /** How fast a movement that was called off is being played out. */
+  private pace = 1;
   /** Where in the activity a progress clip took over, so it plays from its own beginning. */
   private progressFrom = 0;
 
@@ -140,7 +150,7 @@ export class DogEngine {
     if (this.clip === null) {
       this.clip = choice.clip;
       this.progressFrom = 0;
-    } else if (this.leave(choice.clip, step)) {
+    } else if (this.leave(choice.clip, step, activitySeconds ?? 0)) {
       this.fadeFrom = this.clip;
       this.fadeFromElapsed = this.elapsed;
       this.fade = 1;
@@ -208,6 +218,10 @@ export class DogEngine {
   /** How long the clip on screen needs to come back to its resting posture, in seconds. */
   private timeToLeave(): number {
     const spec = this.clip === null ? undefined : CLIPS[this.clip];
+    if (spec && !spec.hold && FINISHED_CLIPS.has(spec.name)) {
+      const left = spec.seconds - this.elapsed;
+      return left / (this.leaving ? this.pace : hurry(left));
+    }
     if (!spec?.hold) return 0;
     const out = spec.seconds - spec.hold[1];
     return this.leaving ? Math.max(0, spec.seconds - this.elapsed) : out;
@@ -217,8 +231,9 @@ export class DogEngine {
    * Whether the clip on screen may give way to `next` now. A clip with a hold plays its way out
    * first; this moves it there, by the full step, for a machine that slept has long finished it.
    */
-  private leave(next: string, step: number): boolean {
+  private leave(next: string, step: number, activitySeconds: number): boolean {
     const spec = this.clip === null ? undefined : CLIPS[this.clip];
+    if (spec && !spec.hold && FINISHED_CLIPS.has(spec.name)) return this.finish(spec, next, step, activitySeconds);
     if (!spec?.hold) return next !== this.clip;
     const [from, until] = spec.hold;
     const out = spec.seconds - until;
@@ -246,6 +261,29 @@ export class DogEngine {
     return true;
   }
 
+  /** Play a movement that was called off to its end. True once the next clip may begin. */
+  private finish(spec: ClipSpec, next: string, step: number, activitySeconds: number): boolean {
+    if (!this.leaving) {
+      if (next === spec.name) return false;
+      // Hardly begun, he is still where he rests.
+      if (this.elapsed < BARELY_SECS) return true;
+      this.leaving = true;
+      this.elapsed = Math.min(this.elapsed, spec.seconds);
+      this.pace = hurry(spec.seconds - this.elapsed);
+    }
+    this.elapsed += step * this.pace;
+    if (this.elapsed < spec.seconds) return false;
+    if (next === spec.name) {
+      // The same movement was asked for again in the meantime: it begins anew.
+      this.leaving = false;
+      this.elapsed = 0;
+      this.progressFrom = activitySeconds;
+      return false;
+    }
+    this.elapsed = spec.seconds - 1 / spec.fps;
+    return true;
+  }
+
   /**
    * How far into its clip an activity already under way is when the engine first sees it: an
    * overlay that mounted mid-walk joins the walk. A loop wraps, a one-shot cannot run past its
@@ -257,6 +295,11 @@ export class DogEngine {
     if (elapsed === null) return 0;
     return spec.loop ? withinHold(spec, elapsed) : Math.min(elapsed, spec.seconds);
   }
+}
+
+/** How fast to play what is left of a movement that was called off. */
+function hurry(left: number): number {
+  return Math.min(HURRY, Math.max(1, left / HURRY_SECS));
 }
 
 /** A clip with a hold repeats the hold and nothing else until he leaves it. */

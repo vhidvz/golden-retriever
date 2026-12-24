@@ -30,7 +30,14 @@ export function easeX(shown: number, target: number, dt: number): number {
   return shown + (target - shown) * Math.min(1, dt * 6);
 }
 
-/** The ground line: four pixels above the bottom edge of the window. */
-export function groundY(height: number): number {
-  return height - 4;
+/**
+ * How far his nearest paw comes below the ground line, in standing heights. He is seen a little from
+ * above, so what is nearer to the person is lower in the picture; on his side his legs lie nearest.
+ */
+export const BELOW_GROUND = 0.042;
+export const BELOW_GROUND_ON_SIDE = 0.078;
+
+/** The ground line for a body this tall: high enough that no paw is cut by the edge of the window. */
+export function groundY(height: number, body: number, below = BELOW_GROUND): number {
+  return height - 2 - below * Math.max(MIN_HEIGHT, body);
 }
