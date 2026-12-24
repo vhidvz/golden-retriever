@@ -327,6 +327,24 @@ mod tests {
         dir
     }
 
+    /// Windows shows a shortcut by its file name, and the Start Menu keeps shortcuts in folders.
+    #[cfg(windows)]
+    #[test]
+    fn an_app_is_found_by_the_persian_name_of_its_shortcut() {
+        let dir = temp("launchers");
+        fs::create_dir_all(dir.join("Internet")).unwrap();
+        fs::write(dir.join("ماشین‌حساب.lnk"), "").unwrap();
+        fs::write(dir.join("Internet").join("Web Browser.LNK"), "").unwrap();
+        fs::write(dir.join("Read me.txt"), "").unwrap();
+
+        assert_eq!(find_app_in("ماشین حساب", std::slice::from_ref(&dir)).expect("the calculator").name, "ماشین‌حساب");
+        assert_eq!(find_app_in("browser", std::slice::from_ref(&dir)).expect("a shortcut in a folder").name, "Web Browser");
+        assert!(find_app_in("read me", std::slice::from_ref(&dir)).is_none(), "only shortcuts are offered");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The same promise on Linux, where the name is in the `.desktop` file.
+    #[cfg(unix)]
     #[test]
     fn an_app_is_found_by_its_displayed_persian_name() {
         let dir = temp("launchers");

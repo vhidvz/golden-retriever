@@ -416,6 +416,7 @@ mod tests {
     use crate::models::Ai;
     use crate::paths::Paths;
     use crate::ports::{SystemClock, TestOpener};
+    use crate::skills::helpers::echo_program;
     use buddy_ai::ModelEvent;
     use http_stub::{Reply, Stub};
     use std::path::PathBuf;
@@ -919,7 +920,8 @@ mod tests {
         std::fs::create_dir_all(&helper_dir).unwrap();
         std::fs::write(
             helper_dir.join("echo.json"),
-            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#
+                .replace("/bin/echo", echo_program(&helper_dir)),
         )
         .unwrap();
         let mut permissions = state.life.permissions();
@@ -979,7 +981,8 @@ mod tests {
         std::fs::create_dir_all(&helper_dir).unwrap();
         std::fs::write(
             helper_dir.join("echo.json"),
-            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#,
+            r#"{"name":"echo","description":"say it","arguments":["word"],"command":["/bin/echo","{word}"],"dry_run":["/bin/echo","dry","{word}"],"timeout_secs":5,"risk":"changes"}"#
+                .replace("/bin/echo", echo_program(&helper_dir)),
         )
         .unwrap();
         crate::models::refresh(&state).await;
@@ -1003,7 +1006,7 @@ mod tests {
         assert_eq!(helper, "echo");
         assert_eq!(arguments.get("word").map(String::as_str), Some("hello"));
         assert_eq!(preview.argv.len(), 2);
-        assert!(preview.argv[0].ends_with("echo"), "{}", preview.argv[0]);
+        assert_eq!(std::path::Path::new(&preview.argv[0]).file_stem().unwrap(), "echo", "{}", preview.argv[0]);
         assert_eq!(preview.argv[1], "hello");
         assert_eq!(preview.helper, "echo");
         assert_eq!(preview.risk, "changes");

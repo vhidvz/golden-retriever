@@ -429,6 +429,18 @@ fn sandboxed(_program: &Path, _argv: &[String], _cwd: &Path, _source: &Path, _pe
     Err(SkillFailure::new("sandbox_unavailable", ""))
 }
 
+/// A program that says its first argument, for the tests that need a real one: `/bin/echo`, or on
+/// Windows, which has no such file, a batch file written beside the manifests.
+#[cfg(test)]
+pub(crate) fn echo_program(dir: &Path) -> &'static str {
+    if cfg!(windows) {
+        fs::write(dir.join("echo.cmd"), "@echo %~1\r\n").unwrap();
+        "echo.cmd"
+    } else {
+        "/bin/echo"
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -461,16 +473,17 @@ mod tests {
     #[test]
     fn a_helper_manifest_is_validated() {
         let dir = sandbox("validate");
-        let mut helper = manifest(&dir, "echo", vec!["/bin/echo", "{word}"]);
+        let echo = echo_program(&dir);
+        let mut helper = manifest(&dir, "echo", vec![echo, "{word}"]);
         assert!(validate(&helper, &dir).is_ok());
         helper.name = "bad name".into();
         assert_eq!(validate(&helper, &dir).unwrap_err(), "bad_name");
         helper.name = "good".into();
-        helper.command = vec!["/bin/echo".into(), "{missing}".into()];
+        helper.command = vec![echo.into(), "{missing}".into()];
         assert_eq!(validate(&helper, &dir).unwrap_err(), "undeclared_argument");
         helper.command = vec!["/not/a/program".into()];
         assert_eq!(validate(&helper, &dir).unwrap_err(), "missing_program");
-        helper.command = vec!["/bin/echo".into()];
+        helper.command = vec![echo.into()];
         helper.timeout_secs = 0;
         assert_eq!(validate(&helper, &dir).unwrap_err(), "bad_timeout");
         helper.timeout_secs = 5;
@@ -482,7 +495,7 @@ mod tests {
     #[test]
     fn an_invalid_manifest_is_listed_not_fatal() {
         let dir = sandbox("listing");
-        manifest(&dir, "good", vec!["/bin/echo", "{word}"]);
+        manifest(&dir, "good", vec![echo_program(&dir), "{word}"]);
         fs::write(dir.join("bad.json"), "{not json").unwrap();
         let views = load_all(&dir);
         assert_eq!(views.len(), 2);
@@ -494,7 +507,7 @@ mod tests {
     #[test]
     fn a_helper_needs_all_declared_arguments() {
         let dir = sandbox("arguments");
-        let helper = manifest(&dir, "echo", vec!["/bin/echo", "{word}"]);
+        let helper = manifest(&dir, "echo", vec![echo_program(&dir), "{word}"]);
         let error = dry_run(&helper, &BTreeMap::new(), &Permissions::default()).unwrap_err();
         assert_eq!(error.code, "missing_argument");
         let mut values = BTreeMap::new();
@@ -507,13 +520,14 @@ mod tests {
     #[test]
     fn a_dry_run_prints_the_argv_and_executes_nothing() {
         let dir = sandbox("dry");
-        let helper = manifest(&dir, "echo", vec!["/bin/echo", "hello", "{word}"]);
+        let echo = echo_program(&dir);
+        let helper = manifest(&dir, "echo", vec![echo, "hello", "{word}"]);
         let mut values = BTreeMap::new();
         values.insert("word".into(), "world; not a command".into());
         let preview = dry_run(&helper, &values, &Permissions::default()).unwrap();
-        assert_eq!(preview.argv[0], Path::new("/bin/echo").canonicalize().unwrap().display().to_string(), "the program is resolved to its real file");
+        assert_eq!(preview.argv[0], dir.join(echo).canonicalize().unwrap().display().to_string(), "the program is resolved to its real file");
         assert_eq!(preview.argv[2], "world; not a command", "one argv entry, not a shell string");
-        assert_eq!(preview.cwd, dir.canonicalize().unwrap().display().to_string());
+        assert_eq!(Path::new(&preview.cwd).canonicalize().unwrap(), dir.canonicalize().unwrap(), "it runs in the helper's own folder");
         assert!(!dir.join("world; not a command").exists(), "nothing ran");
         let _ = fs::remove_dir_all(dir);
     }
@@ -565,7 +579,7 @@ mod tests {
             return;
         }
         let dir = sandbox("sandbox");
-        let mut helper = manifest(&dir, "echo", vec!["/bin/echo", "{word}"]);
+        let mut helper = manifest(&dir, "echo", vec![echo_program(&dir), "{word}"]);
         helper.sandbox = true;
         let mut values = BTreeMap::new();
         values.insert("word".into(), "x".into());
@@ -579,7 +593,7 @@ mod tests {
         let dir = sandbox("cwd");
         let outside = std::env::temp_dir().join(format!("gr-helpers-outside-{}", std::process::id()));
         fs::create_dir_all(&outside).unwrap();
-        let mut helper = manifest(&dir, "echo", vec!["/bin/echo", "{word}"]);
+        let mut helper = manifest(&dir, "echo", vec![echo_program(&dir), "{word}"]);
         helper.cwd = Some(outside.display().to_string());
         let mut values = BTreeMap::new();
         values.insert("word".into(), "x".into());
