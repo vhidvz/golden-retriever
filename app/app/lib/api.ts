@@ -536,6 +536,82 @@ export interface MarketplaceFilter {
   q?: string;
 }
 
+/** The Publish form's fields, matching the server's apply request. */
+export interface MarketplacePublishApply {
+  display_name: string;
+  title: string;
+  description: string;
+  skill_id: string;
+  price_min_micro: number;
+  price_max_micro: number;
+  currency: string;
+  terms: string;
+  manifest: Record<string, unknown>;
+}
+
+export interface MarketplaceApplication {
+  id: string;
+  skill_id: string;
+  title: string;
+  display_name: string;
+  /** `pending`, `approved`, `rejected` or `other`. */
+  status: "pending" | "approved" | "rejected" | "other";
+  /** `none`, `pending`, `approved`, `rejected` or `other`. */
+  kyc_status: "none" | "pending" | "approved" | "rejected" | "other";
+  currency: string;
+  proposed_price_min_micro: number;
+  proposed_price_max_micro: number;
+  approved_price_min_micro: number | null;
+  approved_price_max_micro: number | null;
+  created_at: string;
+  reviewed_at: string | null;
+  /** Null when the server supplies no rejection reason; never invented locally. */
+  reason: string | null;
+}
+
+export interface MarketplaceEarningsPublisher {
+  id: string;
+  display_name: string;
+  kind: "official" | "unofficial" | "other";
+  /** `none`, `pending`, `approved`, `rejected` or `other`. */
+  kyc_status: "none" | "pending" | "approved" | "rejected" | "other";
+}
+
+export interface MarketplacePayout {
+  id: string;
+  sale_ref: string;
+  gross_micro: number;
+  vat_micro: number;
+  net_micro: number;
+  cost_micro: number;
+  profit_micro: number;
+  /** The server's configured creator share in basis points; never recalculated here. */
+  share_bp: number;
+  share_micro: number;
+  /** The server's configured platform share in basis points; never recalculated here. */
+  platform_bp: number;
+  platform_micro: number;
+  withheld_micro: number;
+  paid_micro: number;
+  offset_micro: number;
+  unpaid_micro: number;
+  withholding_tax_record_id: string | null;
+  currency: string;
+  /** `accrued`, `approved`, `paid`, `held`, `reversed` or `other`. */
+  status: "accrued" | "approved" | "paid" | "held" | "reversed" | "other";
+  /** Null when the server supplies no timestamp; the interface says the age is unknown. */
+  created_at: string | null;
+  paid_at: string | null;
+}
+
+export interface MarketplaceEarnings {
+  publisher: MarketplaceEarningsPublisher | null;
+  accrued_micro: number;
+  withheld_micro: number;
+  paid_micro: number;
+  payouts: MarketplacePayout[];
+}
+
 /** One typed step of a routine; the Rust enum is adjacently tagged by `kind`. */
 export type WorkflowStep =
   | { kind: "open_app"; app: string }
@@ -1075,6 +1151,10 @@ export const api = {
   marketplaceListing: (listingId: string) => invoke<MarketplaceListing>("marketplace_listing", { listingId }),
   marketplaceEntitlements: () => invoke<MarketplaceEntitlement[]>("marketplace_entitlements"),
   marketplaceGrantFree: (listingId: string) => invoke<MarketplaceEntitlement>("marketplace_grant_free", { listingId }),
+  marketplacePublishApply: (request: MarketplacePublishApply) =>
+    invoke<MarketplaceApplication>("marketplace_publish_apply", { request }),
+  marketplacePublisherApplications: () => invoke<MarketplaceApplication[]>("marketplace_publisher_applications"),
+  marketplacePublisherEarnings: () => invoke<MarketplaceEarnings>("marketplace_publisher_earnings"),
   workflowsState: () => invoke<WorkflowsView>("workflows_state"),
   workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
   workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),

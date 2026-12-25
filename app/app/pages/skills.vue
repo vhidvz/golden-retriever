@@ -6,8 +6,11 @@ import {
   type HabitAnswerView,
   type HelperPreview,
   type HelperView,
+  type MarketplaceApplication,
+  type MarketplaceEarnings,
   type MarketplaceEntitlement,
   type MarketplaceListing,
+  type MarketplacePayout,
   type MarketplaceRow,
   type MarketplaceStateView,
   type PrivateSkill,
@@ -17,7 +20,7 @@ import {
   type SkillsState,
   type SkillView,
 } from "~/lib/api";
-import { fill, isolate, formatAmount, formatNumber } from "~/lib/i18n";
+import { fill, isolate, formatAmount, formatDate, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Approval = Extract<SkillOutcome, { state: "needs_approval" }>;
@@ -61,6 +64,28 @@ const detailLoading = ref<string | null>(null);
 const detailError = ref<string | null>(null);
 const granting = ref<string | null>(null);
 
+// Publication requests and creator earnings. The server owns review, KYC and the figures; the
+// page shows its answers untouched and never invents a reason, age, split or balance.
+const applications = ref<MarketplaceApplication[]>([]);
+const applicationsLoaded = ref(false);
+const applicationsError = ref<string | null>(null);
+const earnings = ref<MarketplaceEarnings | null>(null);
+const earningsLoaded = ref(false);
+const earningsError = ref<string | null>(null);
+const publishing = ref<number | null>(null);
+const publishBusy = ref(false);
+const publishError = ref<string | null>(null);
+const publishSubmitted = ref<string | null>(null);
+const publishForm = reactive({
+  display_name: "",
+  title: "",
+  description: "",
+  pricing: "paid" as "free" | "paid",
+  priceMin: "",
+  priceMax: "",
+  terms: false,
+});
+
 const marketplaceInvalidReason = computed(() => {
   const reason = marketplace.value?.reason ?? "";
   return t.value.skills.marketplace.invalidReasons[reason] ?? t.value.skills.marketplace.invalidReasonUnknown;
@@ -70,6 +95,7 @@ const privateSkills = computed(() => state.value?.private_skills ?? []);
 const skillForm = reactive({ id: null as number | null, title: "", description: "", body: "" });
 const deletingSkill = ref<number | null>(null);
 const skillFormReady = computed(() => skillForm.title.trim().length > 0 && skillForm.body.trim().length > 0);
+const publishingSkill = computed(() => privateSkills.value.find((skill) => skill.id === publishing.value) ?? null);
 
 /** The eight skills the Try card runs; helpers run from their own section. */
 const runnable = computed(() => (state.value?.skills ?? []).filter((skill) => skill.name !== "run_helper"));
@@ -150,10 +176,193 @@ function actionErrorText(code: string): string {
   return code === "grant_failed" ? t.value.skills.marketplace.grantFailed : marketplaceErrorText(code);
 }
 
+function moneyText(micro: number, currency: string): string {
+  const amount = formatAmount(lang.value, micro);
+  const code = currency.trim().toUpperCase();
+  return code ? `${amount} ${code}` : amount;
+}
+
 function priceText(row: { price_micro: number; currency: string }): string {
-  const amount = formatAmount(lang.value, row.price_micro);
-  const currency = row.currency.trim().toUpperCase();
-  return currency ? `${amount} ${currency}` : amount;
+  return moneyText(row.price_micro, row.currency);
+}
+
+/** A private skill's stable publication key on the server. */
+function skillIdFor(skill: PrivateSkill): string {
+  return `private-skill-${skill.id}`;
+}
+
+function applicationForSkill(skill: PrivateSkill): MarketplaceApplication | undefined {
+  return applications.value.find((item) => item.skill_id === skillIdFor(skill));
+}
+
+function applicationStatusText(status: string): string {
+  return t.value.skills.marketplace.publish.statuses[status] ?? t.value.common.unknown;
+}
+
+function skillPublishBadge(skill: PrivateSkill): string | null {
+  const application = applicationForSkill(skill);
+  if (!application) return null;
+  if (application.status === "approved") return t.value.skills.marketplace.publish.skillPublished;
+  if (application.status === "pending") return t.value.skills.marketplace.publish.skillPending;
+  if (application.status === "rejected") return t.value.skills.marketplace.publish.skillRejected;
+  return applicationStatusText(application.status);
+}
+
+function kycStatusText(status: string): string {
+  return t.value.skills.marketplace.kyc[status] ?? t.value.common.unknown;
+}
+
+function payoutStatusText(status: string): string {
+  return t.value.skills.marketplace.earnings.payoutStatuses[status] ?? t.value.common.unknown;
+}
+
+/**
+ * Parses a price typed in any supported digits (Latin, Persian or Arabic-Indic), with `.` or
+ * the Persian `٫` as decimal mark, into integer micro-EUR. Returns null unless positive.
+ */
+function parseMicro(raw: string): number | null {
+  let text = "";
+  for (const ch of raw.trim()) {
+    const code = ch.codePointAt(0)!;
+    if (code >= 0x06f0 && code <= 0x06f9) text += String(code - 0x06f0);
+    else if (code >= 0x0660 && code <= 0x0669) text += String(code - 0x0660);
+    else if (ch === "٫") text += ".";
+    else text += ch;
+  }
+  text = text.replace(/[,\s٬]/g, "");
+  if (!/^\d+(\.\d{1,6})?$/.test(text)) return null;
+  const [whole, fraction = ""] = text.split(".");
+  const micro = Number(whole) * 1_000_000 + Number((fraction + "000000").slice(0, 6));
+  if (!Number.isSafeInteger(micro) || micro <= 0) return null;
+  return micro;
+}
+
+const publishPriceMin = computed(() => parseMicro(publishForm.priceMin));
+const publishPriceMax = computed(() => {
+  if (!publishForm.priceMax.trim()) return publishPriceMin.value;
+  return parseMicro(publishForm.priceMax);
+});
+const publishPriceError = computed(() => {
+  if (publishForm.pricing !== "paid" || !publishForm.priceMin.trim()) return "";
+  if (publishPriceMin.value === null) return t.value.skills.marketplace.publish.invalidPrice;
+  if (publishForm.priceMax.trim() && publishPriceMax.value === null) return t.value.skills.marketplace.publish.invalidPrice;
+  if (publishPriceMin.value !== null && publishPriceMax.value !== null && publishPriceMin.value > publishPriceMax.value) {
+    return t.value.skills.marketplace.publish.invalidPrice;
+  }
+  return "";
+});
+const publishReady = computed(
+  () =>
+    publishForm.pricing === "paid" &&
+    publishForm.display_name.trim().length > 0 &&
+    publishForm.title.trim().length > 0 &&
+    publishForm.description.trim().length > 0 &&
+    publishForm.terms &&
+    publishPriceMin.value !== null &&
+    publishPriceMax.value !== null &&
+    publishPriceMin.value <= publishPriceMax.value,
+);
+
+function priceRangeText(minMicro: number, maxMicro: number | null | undefined, currency: string): string {
+  const max = maxMicro ?? minMicro;
+  if (max === minMicro) return moneyText(minMicro, currency);
+  return fill(t.value.skills.marketplace.publish.priceRange, {
+    min: moneyText(minMicro, currency),
+    max: moneyText(max, currency),
+  });
+}
+
+function approvedPriceText(application: MarketplaceApplication): string {
+  if (application.status !== "approved" || application.approved_price_min_micro === null) {
+    return t.value.skills.marketplace.publish.notApprovedYet;
+  }
+  return priceRangeText(application.approved_price_min_micro, application.approved_price_max_micro, application.currency);
+}
+
+function dateText(raw: string | null | undefined): string {
+  const value = (raw ?? "").trim();
+  if (!value) return t.value.common.unknown;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? formatDate(lang.value, Math.floor(ms / 1000)) : isolate(value);
+}
+
+function payoutAgeText(payout: MarketplacePayout): string {
+  const stamp = payout.paid_at ?? payout.created_at;
+  const value = (stamp ?? "").trim();
+  if (!value) return t.value.skills.marketplace.earnings.ageUnknown;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? formatDate(lang.value, Math.floor(ms / 1000)) : isolate(value);
+}
+
+const earningsCurrency = computed(() => earnings.value?.payouts.find((payout) => payout.currency.trim())?.currency ?? "");
+
+function earningsMoney(micro: number): string {
+  return moneyText(micro, earningsCurrency.value);
+}
+
+function payoutMoney(payout: MarketplacePayout, micro: number): string {
+  return moneyText(micro, payout.currency);
+}
+
+function basisPoints(value: number): string {
+  return fill(t.value.skills.marketplace.earnings.basisPoints, { bp: formatNumber(lang.value, value) });
+}
+
+function openPublish(skill: PrivateSkill): void {
+  publishError.value = null;
+  publishSubmitted.value = null;
+  if (publishing.value === skill.id) {
+    publishing.value = null;
+    return;
+  }
+  publishing.value = skill.id;
+  publishForm.display_name = "";
+  publishForm.title = skill.title;
+  publishForm.description = skill.description;
+  publishForm.pricing = "paid";
+  publishForm.priceMin = "";
+  publishForm.priceMax = "";
+  publishForm.terms = false;
+}
+
+function cancelPublish(): void {
+  publishing.value = null;
+  publishError.value = null;
+}
+
+async function submitPublish(): Promise<void> {
+  const skill = publishingSkill.value;
+  if (!skill || !publishReady.value || publishBusy.value) return;
+  publishBusy.value = true;
+  publishError.value = null;
+  publishSubmitted.value = null;
+  try {
+    const application = await api.marketplacePublishApply({
+      display_name: publishForm.display_name.trim(),
+      title: publishForm.title.trim(),
+      description: publishForm.description.trim(),
+      skill_id: skillIdFor(skill),
+      price_min_micro: publishPriceMin.value!,
+      price_max_micro: publishPriceMax.value!,
+      currency: "EUR",
+      terms: "accepted",
+      // The server's apply request takes a public manifest object; the private copy is never deleted.
+      manifest: { permissions: [], entry: "main.js" },
+    });
+    applications.value = [application, ...applications.value.filter((item) => item.id !== application.id)];
+    applicationsLoaded.value = true;
+    applicationsError.value = null;
+    publishSubmitted.value = application.status;
+    publishing.value = null;
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    publishError.value = code;
+  } finally {
+    publishBusy.value = false;
+  }
 }
 
 function pricingBadge(row: MarketplaceRow): string {
@@ -206,6 +415,9 @@ async function loadMarketplace(): Promise<void> {
   marketplaceError.value = null;
   marketplaceActionError.value = null;
   detailError.value = null;
+  applicationsError.value = null;
+  earningsError.value = null;
+  publishError.value = null;
   selectedListing.value = null;
   try {
     const snapshot = await api.marketplaceState();
@@ -215,11 +427,22 @@ async function loadMarketplace(): Promise<void> {
       marketplaceCatalogTried.value = false;
       entitlements.value = [];
       entitlementsLoaded.value = false;
+      applications.value = [];
+      applicationsLoaded.value = false;
+      earnings.value = null;
+      earningsLoaded.value = false;
       return;
     }
     const catalogRequest = api.marketplaceCatalog();
     const entitlementsRequest = snapshot.signed_in ? api.marketplaceEntitlements() : Promise.resolve<MarketplaceEntitlement[] | null>(null);
-    const [catalogResult, entitlementsResult] = await Promise.allSettled([catalogRequest, entitlementsRequest]);
+    const applicationsRequest = snapshot.signed_in ? api.marketplacePublisherApplications() : Promise.resolve<MarketplaceApplication[] | null>(null);
+    const earningsRequest = snapshot.signed_in ? api.marketplacePublisherEarnings() : Promise.resolve<MarketplaceEarnings | null>(null);
+    const [catalogResult, entitlementsResult, applicationsResult, earningsResult] = await Promise.allSettled([
+      catalogRequest,
+      entitlementsRequest,
+      applicationsRequest,
+      earningsRequest,
+    ]);
     marketplaceCatalogTried.value = true;
     if (catalogResult.status === "fulfilled") {
       marketplaceRows.value = catalogResult.value;
@@ -227,19 +450,49 @@ async function loadMarketplace(): Promise<void> {
       marketplaceRows.value = [];
       marketplaceError.value = errorCode(catalogResult.reason);
     }
+    const markSignedOutIfNeeded = (result: PromiseSettledResult<unknown>): void => {
+      if (result.status !== "rejected") return;
+      const code = errorCode(result.reason);
+      if (code === "not_signed_in" || code === "unauthorized") {
+        marketplace.value = { ...snapshot, signed_in: false, state: "signed_out" };
+      }
+    };
     if (!snapshot.signed_in) {
       entitlements.value = [];
       entitlementsLoaded.value = false;
-    } else if (entitlementsResult.status === "fulfilled" && entitlementsResult.value !== null) {
-      entitlements.value = entitlementsResult.value;
-      entitlementsLoaded.value = true;
+      applications.value = [];
+      applicationsLoaded.value = false;
+      earnings.value = null;
+      earningsLoaded.value = false;
     } else {
-      entitlements.value = [];
-      entitlementsLoaded.value = false;
-      if (entitlementsResult.status === "rejected") {
-        const code = errorCode(entitlementsResult.reason);
-        if (code === "not_signed_in" || code === "unauthorized") {
-          marketplace.value = { ...snapshot, signed_in: false, state: "signed_out" };
+      if (entitlementsResult.status === "fulfilled" && entitlementsResult.value !== null) {
+        entitlements.value = entitlementsResult.value;
+        entitlementsLoaded.value = true;
+      } else {
+        entitlements.value = [];
+        entitlementsLoaded.value = false;
+        markSignedOutIfNeeded(entitlementsResult);
+      }
+      if (applicationsResult.status === "fulfilled" && applicationsResult.value !== null) {
+        applications.value = applicationsResult.value;
+        applicationsLoaded.value = true;
+      } else {
+        applications.value = [];
+        applicationsLoaded.value = false;
+        markSignedOutIfNeeded(applicationsResult);
+        if (applicationsResult.status === "rejected" && !(marketplace.value?.signed_in === false)) {
+          applicationsError.value = errorCode(applicationsResult.reason);
+        }
+      }
+      if (earningsResult.status === "fulfilled" && earningsResult.value !== null) {
+        earnings.value = earningsResult.value;
+        earningsLoaded.value = true;
+      } else {
+        earnings.value = null;
+        earningsLoaded.value = false;
+        markSignedOutIfNeeded(earningsResult);
+        if (earningsResult.status === "rejected" && marketplace.value?.signed_in !== false) {
+          earningsError.value = errorCode(earningsResult.reason);
         }
       }
     }
@@ -657,6 +910,82 @@ async function confirmHelper(): Promise<void> {
       </template>
     </section>
 
+    <section v-if="marketplace?.setup === 'configured' && marketplace?.signed_in" class="card earnings">
+      <h2>{{ t.skills.marketplace.earnings.title }}</h2>
+      <p class="muted">{{ t.skills.marketplace.earnings.intro }}</p>
+      <p v-if="earningsError" role="alert" class="warn">
+        {{ marketplaceErrorText(earningsError) }}
+        <button class="link" :disabled="marketplaceLoading" @click="loadMarketplace">{{ t.common.retry }}</button>
+      </p>
+      <p v-else-if="!earningsLoaded || !earnings" class="muted">{{ t.common.loading }}</p>
+      <template v-else>
+        <p v-if="!earnings.publisher" class="muted">{{ t.skills.marketplace.earnings.noPublisher }}</p>
+        <template v-else>
+          <p>
+            <strong>{{ t.skills.marketplace.earnings.publisherLabel }}:</strong>
+            <bdi>{{ earnings.publisher.display_name }}</bdi>
+            · {{ publisherKindText(earnings.publisher.kind) }}
+          </p>
+          <p>
+            <strong>{{ t.skills.marketplace.earnings.kycLabel }}:</strong>
+            {{ kycStatusText(earnings.publisher.kyc_status) }}
+          </p>
+        </template>
+        <ul class="known earnings-totals">
+          <li>
+            <span class="grow">{{ t.skills.marketplace.earnings.accrued }}</span>
+            <span>{{ earningsMoney(earnings.accrued_micro) }}</span>
+          </li>
+          <li>
+            <span class="grow">{{ t.skills.marketplace.earnings.withheld }}</span>
+            <span>{{ earningsMoney(earnings.withheld_micro) }}</span>
+          </li>
+          <li>
+            <span class="grow">{{ t.skills.marketplace.earnings.paid }}</span>
+            <span>{{ earningsMoney(earnings.paid_micro) }}</span>
+          </li>
+        </ul>
+        <h3>{{ t.skills.marketplace.earnings.payoutsTitle }}</h3>
+        <p v-if="earnings.payouts.length === 0" class="muted">{{ t.skills.marketplace.earnings.payoutsEmpty }}</p>
+        <ul v-else class="known payout-list">
+          <li v-for="payout in earnings.payouts" :key="payout.id">
+            <div class="grow">
+              <p>
+                <strong>{{ t.skills.marketplace.earnings.saleLabel }}:</strong>
+                <bdi>{{ payout.sale_ref }}</bdi>
+                · {{ payoutStatusText(payout.status) }}
+              </p>
+              <p class="small muted">
+                {{ t.skills.marketplace.earnings.ageLabel }}: {{ payoutAgeText(payout) }}
+              </p>
+              <p class="small">
+                {{ t.skills.marketplace.earnings.grossLabel }}: {{ payoutMoney(payout, payout.gross_micro) }}
+                · {{ t.skills.marketplace.earnings.vatLabel }}: {{ payoutMoney(payout, payout.vat_micro) }}
+                · {{ t.skills.marketplace.earnings.netLabel }}: {{ payoutMoney(payout, payout.net_micro) }}
+              </p>
+              <p class="small">
+                {{ t.skills.marketplace.earnings.costLabel }}: {{ payoutMoney(payout, payout.cost_micro) }}
+                · {{ t.skills.marketplace.earnings.profitLabel }}: {{ payoutMoney(payout, payout.profit_micro) }}
+                · {{ t.skills.marketplace.earnings.shareLabel }}: {{ payoutMoney(payout, payout.share_micro) }}
+                ({{ basisPoints(payout.share_bp) }})
+                · {{ t.skills.marketplace.earnings.platformLabel }}: {{ payoutMoney(payout, payout.platform_micro) }}
+                ({{ basisPoints(payout.platform_bp) }})
+              </p>
+              <p class="small">
+                {{ t.skills.marketplace.earnings.withheldLabel }}: {{ payoutMoney(payout, payout.withheld_micro) }}
+                · {{ t.skills.marketplace.earnings.paidLabel }}: {{ payoutMoney(payout, payout.paid_micro) }}
+                · {{ t.skills.marketplace.earnings.offsetLabel }}: {{ payoutMoney(payout, payout.offset_micro) }}
+                · {{ t.skills.marketplace.earnings.unpaidLabel }}: {{ payoutMoney(payout, payout.unpaid_micro) }}
+              </p>
+              <p v-if="payout.withholding_tax_record_id" class="small muted">
+                {{ t.skills.marketplace.earnings.taxRecordLabel }}: <bdi>{{ payout.withholding_tax_record_id }}</bdi>
+              </p>
+            </div>
+          </li>
+        </ul>
+      </template>
+    </section>
+
     <section class="card">
       <h2>{{ t.skills.what }}</h2>
       <p class="muted">{{ t.skills.whatIntro }}</p>
@@ -690,18 +1019,111 @@ async function confirmHelper(): Promise<void> {
           <div class="grow">
             <strong><bdi>{{ skill.title }}</bdi></strong>
             <span class="muted small"> · {{ t.skills.private.badge }}</span>
+            <span v-if="skillPublishBadge(skill)" class="small"> · {{ skillPublishBadge(skill) }}</span>
             <p v-if="skill.description" class="muted"><bdi>{{ skill.description }}</bdi></p>
             <details>
               <summary class="small muted">{{ t.skills.private.showBody }}</summary>
               <pre class="detail" dir="auto">{{ skill.body }}</pre>
             </details>
           </div>
+          <button :disabled="busy || publishBusy" @click="openPublish(skill)">{{ t.skills.marketplace.publish.open }}</button>
           <button :disabled="busy" @click="editPrivateSkill(skill)">{{ t.skills.private.edit }}</button>
           <button :disabled="busy" @click="deletePrivateSkill(skill)">
             {{ deletingSkill === skill.id ? t.skills.private.confirmDelete : t.skills.private.delete }}
           </button>
         </li>
       </ul>
+
+      <p class="muted small">{{ t.skills.marketplace.publish.localEditNote }}</p>
+
+      <form v-if="publishingSkill" class="skill-form publish-form" @submit.prevent="submitPublish">
+        <h3>{{ t.skills.marketplace.publish.formTitle }}: <bdi>{{ publishingSkill.title }}</bdi></h3>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.displayNameLabel }}</span>
+          <input v-model="publishForm.display_name" name="publisher_name" dir="auto" maxlength="160" />
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.titleLabel }}</span>
+          <input v-model="publishForm.title" name="publish_title" dir="auto" maxlength="200" />
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.descriptionLabel }}</span>
+          <textarea v-model="publishForm.description" name="publish_description" dir="auto" rows="2" maxlength="2000"></textarea>
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.pricingLabel }}</span>
+          <select v-model="publishForm.pricing" name="publish_pricing">
+            <option value="paid">{{ t.skills.marketplace.publish.paid }}</option>
+            <option value="free">{{ t.skills.marketplace.publish.free }}</option>
+          </select>
+        </label>
+        <p v-if="publishForm.pricing === 'free'" role="status" class="muted">
+          {{ t.skills.marketplace.publish.freeUnavailable }}
+        </p>
+        <template v-if="publishForm.pricing === 'paid'">
+          <label class="arg-field">
+            <span>{{ t.skills.marketplace.publish.priceMinLabel }}</span>
+            <input v-model="publishForm.priceMin" name="price_min" dir="auto" inputmode="decimal" />
+          </label>
+          <label class="arg-field">
+            <span>{{ t.skills.marketplace.publish.priceMaxLabel }}</span>
+            <input v-model="publishForm.priceMax" name="price_max" dir="auto" inputmode="decimal" />
+          </label>
+          <p class="small muted">{{ t.skills.marketplace.publish.priceHint }}</p>
+          <p v-if="publishPriceError" role="alert" class="warn">{{ publishPriceError }}</p>
+        </template>
+        <label class="field-row">
+          <input v-model="publishForm.terms" type="checkbox" name="publish_terms" />
+          {{ t.skills.marketplace.publish.termsLabel }}
+        </label>
+        <p class="small muted">{{ t.skills.marketplace.publish.keptPrivate }}</p>
+        <p v-if="publishError" role="alert" class="warn">{{ marketplaceErrorText(publishError) }}</p>
+        <div class="actions">
+          <button type="submit" :disabled="publishBusy || !publishReady">
+            {{ publishBusy ? t.skills.marketplace.publish.submitting : t.skills.marketplace.publish.submit }}
+          </button>
+          <button type="button" class="link" :disabled="publishBusy" @click="cancelPublish">{{ t.skills.marketplace.publish.cancel }}</button>
+        </div>
+      </form>
+      <p v-if="publishSubmitted" role="status" class="ok">
+        {{ publishSubmitted === "pending" ? t.skills.marketplace.publish.submittedPending : applicationStatusText(publishSubmitted) }}
+      </p>
+
+      <template v-if="marketplace?.setup === 'configured' && marketplace?.signed_in">
+        <h3>{{ t.skills.marketplace.publish.applicationsTitle }}</h3>
+        <p v-if="applicationsError" role="alert" class="warn">{{ marketplaceErrorText(applicationsError) }}</p>
+        <p v-else-if="!applicationsLoaded" class="muted">{{ t.common.loading }}</p>
+        <p v-else-if="applications.length === 0" class="muted">{{ t.skills.marketplace.publish.applicationsEmpty }}</p>
+        <ul v-else class="known application-list">
+          <li v-for="application in applications" :key="application.id">
+            <div class="grow">
+              <strong><bdi>{{ application.title }}</bdi></strong>
+              <p class="small muted"><bdi>{{ application.display_name }}</bdi> · <bdi>{{ application.skill_id }}</bdi></p>
+              <p class="small">
+                {{ t.skills.marketplace.publish.statusLabel }}: {{ applicationStatusText(application.status) }}
+                · {{ t.skills.marketplace.publish.kycLabel }}: {{ kycStatusText(application.kyc_status) }}
+                <template v-if="application.status === 'approved'">
+                  · {{ t.skills.marketplace.publish.approvedPriceLabel }}: {{ approvedPriceText(application) }}
+                  · {{ t.skills.marketplace.badges.unofficial }}
+                </template>
+              </p>
+              <p v-if="application.status === 'rejected'" class="small muted">
+                {{ t.skills.marketplace.publish.reasonLabel }}:
+                {{ application.reason && application.reason.trim() ? application.reason : t.skills.marketplace.publish.reasonNotStated }}
+              </p>
+              <p class="small muted">
+                {{ t.skills.marketplace.publish.proposedPriceLabel }}:
+                {{ priceRangeText(application.proposed_price_min_micro, application.proposed_price_max_micro, application.currency) }}
+                · {{ t.skills.marketplace.publish.submittedAtLabel }}: {{ dateText(application.created_at) }}
+                <template v-if="application.reviewed_at">
+                  · {{ t.skills.marketplace.publish.reviewedAtLabel }}: {{ dateText(application.reviewed_at) }}
+                </template>
+              </p>
+            </div>
+          </li>
+        </ul>
+      </template>
+
       <form class="skill-form" @submit.prevent="savePrivateSkill">
         <h3>{{ skillForm.id === null ? t.skills.private.formNew : t.skills.private.formEdit }}</h3>
         <label class="arg-field">

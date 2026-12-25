@@ -8,16 +8,18 @@
 //!
 //! A missing shared-server section reads **not set up**; a malformed one reads **invalid**;
 //! a configured server that cannot be reached reads **unreachable**; no account session reads
-//! **signed out**, while the public catalog can still be browsed. Artifact/key decryption,
-//! local execution, paid checkout, publication and earnings belong to later slices.
+//! **signed out**, while the public catalog can still be browsed. Publication requests and
+//! creator earnings pass the server's answers through untouched; artifact/key decryption,
+//! local execution and paid checkout belong to later slices.
 
 use crate::AppState;
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::settings::{Connections, Setup as GatewaySetup};
 use gateway_marketplace::{
-    BUDDY_SLUG, CatalogFilter, CatalogRow, Entitlement, EntitlementKind, EntitlementState, ErrorKind, ListingDetail, MarketplaceClient,
-    MarketplaceConfig, MarketplaceError, Pricing, PublisherKind, Setup, SharedSection, VersionPublic,
+    ApplicationStatus, BUDDY_SLUG, CatalogFilter, CatalogRow, Earnings, Entitlement, EntitlementKind, EntitlementState, ErrorKind, KycStatus,
+    ListingDetail, MarketplaceClient, MarketplaceConfig, MarketplaceError, Payout, PayoutStatus, Pricing, PublisherApplication, PublisherApply,
+    PublisherKind, Setup, SharedSection, VersionPublic,
 };
 use serde::Serialize;
 use std::sync::{Arc, Mutex};
@@ -113,6 +115,91 @@ pub struct MarketplaceEntitlementView {
     /// `granted`, `revoked`, `expired` or `other`.
     pub state: &'static str,
     pub granted_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceApplicationView {
+    pub id: String,
+    pub skill_id: String,
+    pub title: String,
+    pub display_name: String,
+    /// `pending`, `approved`, `rejected` or `other`.
+    pub status: &'static str,
+    /// `none`, `pending`, `approved`, `rejected` or `other`.
+    pub kyc_status: &'static str,
+    pub currency: String,
+    pub proposed_price_min_micro: i64,
+    pub proposed_price_max_micro: i64,
+    pub approved_price_min_micro: Option<i64>,
+    pub approved_price_max_micro: Option<i64>,
+    pub created_at: String,
+    pub reviewed_at: Option<String>,
+    /// The server supplies no rejection reason today; `None` stays explicit, never invented.
+    pub reason: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceEarningsPublisherView {
+    pub id: String,
+    pub display_name: String,
+    /// `official`, `unofficial` or `other`.
+    pub kind: &'static str,
+    /// `none`, `pending`, `approved`, `rejected` or `other`.
+    pub kyc_status: &'static str,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplacePayoutView {
+    pub id: String,
+    pub sale_ref: String,
+    pub gross_micro: i64,
+    pub vat_micro: i64,
+    pub net_micro: i64,
+    pub cost_micro: i64,
+    pub profit_micro: i64,
+    /// The server's configured creator share, in basis points, never recalculated here.
+    pub share_bp: u32,
+    pub share_micro: i64,
+    /// The server's configured platform share, in basis points, never recalculated here.
+    pub platform_bp: u32,
+    pub platform_micro: i64,
+    pub withheld_micro: i64,
+    pub paid_micro: i64,
+    pub offset_micro: i64,
+    pub unpaid_micro: i64,
+    pub withholding_tax_record_id: Option<String>,
+    pub currency: String,
+    /// `accrued`, `approved`, `paid`, `held`, `reversed` or `other`.
+    pub status: &'static str,
+    /// The wire omits payout timestamps today; `None` reads unknown, never invented.
+    pub created_at: Option<String>,
+    pub paid_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceEarningsView {
+    pub publisher: Option<MarketplaceEarningsPublisherView>,
+    pub accrued_micro: i64,
+    pub withheld_micro: i64,
+    pub paid_micro: i64,
+    pub payouts: Vec<MarketplacePayoutView>,
+}
+
+/// The Publish form's fields, matching the server's apply request.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PublishApplyInput {
+    pub display_name: String,
+    pub title: String,
+    pub description: String,
+    pub skill_id: String,
+    pub price_min_micro: i64,
+    pub price_max_micro: i64,
+    #[serde(default)]
+    pub currency: String,
+    #[serde(default)]
+    pub terms: String,
+    #[serde(default)]
+    pub manifest: serde_json::Value,
 }
 
 #[derive(Clone, Debug)]
@@ -270,6 +357,36 @@ fn entitlement_state_name(state: EntitlementState) -> &'static str {
     }
 }
 
+fn application_status_name(status: ApplicationStatus) -> &'static str {
+    match status {
+        ApplicationStatus::Pending => "pending",
+        ApplicationStatus::Approved => "approved",
+        ApplicationStatus::Rejected => "rejected",
+        ApplicationStatus::Other => "other",
+    }
+}
+
+fn kyc_status_name(status: KycStatus) -> &'static str {
+    match status {
+        KycStatus::NotStarted => "none",
+        KycStatus::Pending => "pending",
+        KycStatus::Approved => "approved",
+        KycStatus::Rejected => "rejected",
+        KycStatus::Other => "other",
+    }
+}
+
+fn payout_status_name(status: PayoutStatus) -> &'static str {
+    match status {
+        PayoutStatus::Accrued => "accrued",
+        PayoutStatus::Approved => "approved",
+        PayoutStatus::Paid => "paid",
+        PayoutStatus::Held => "held",
+        PayoutStatus::Reversed => "reversed",
+        PayoutStatus::Other => "other",
+    }
+}
+
 fn review_status(raw: &str) -> Option<String> {
     let raw = raw.trim();
     (!raw.is_empty()).then(|| raw.to_owned())
@@ -355,6 +472,151 @@ fn listing_uuid(text: &str) -> Result<uuid::Uuid, CmdError> {
     uuid::Uuid::parse_str(text.trim()).map_err(|_| CmdError::new("invalid_request"))
 }
 
+fn application_view(application: PublisherApplication) -> MarketplaceApplicationView {
+    MarketplaceApplicationView {
+        id: application.id,
+        skill_id: application.skill_id,
+        title: application.title,
+        display_name: application.display_name,
+        status: application_status_name(application.status),
+        kyc_status: kyc_status_name(application.kyc_status),
+        currency: application.currency,
+        proposed_price_min_micro: application.proposed_price_min_micro,
+        proposed_price_max_micro: application.proposed_price_max_micro,
+        approved_price_min_micro: application.approved_price_min_micro,
+        approved_price_max_micro: application.approved_price_max_micro,
+        created_at: application.created_at,
+        reviewed_at: application.reviewed_at,
+        reason: None,
+    }
+}
+
+fn payout_view(payout: Payout) -> MarketplacePayoutView {
+    MarketplacePayoutView {
+        id: payout.id,
+        sale_ref: payout.sale_ref,
+        gross_micro: payout.gross_micro,
+        vat_micro: payout.vat_micro,
+        net_micro: payout.net_micro,
+        cost_micro: payout.cost_micro,
+        profit_micro: payout.profit_micro,
+        share_bp: payout.share_bp,
+        share_micro: payout.share_micro,
+        platform_bp: payout.platform_bp,
+        platform_micro: payout.platform_micro,
+        withheld_micro: payout.withheld_micro,
+        paid_micro: payout.paid_micro,
+        offset_micro: payout.offset_micro,
+        unpaid_micro: payout.unpaid_micro,
+        withholding_tax_record_id: payout.withholding_tax_record_id,
+        currency: payout.currency,
+        status: payout_status_name(payout.status),
+        created_at: None,
+        paid_at: None,
+    }
+}
+
+fn earnings_view(earnings: Earnings) -> MarketplaceEarningsView {
+    let Earnings { publisher, accrued_micro, withheld_micro, paid_micro, payouts } = earnings;
+    MarketplaceEarningsView {
+        publisher: publisher.map(|publisher| MarketplaceEarningsPublisherView {
+            id: publisher.id,
+            display_name: publisher.display_name,
+            kind: publisher_kind_name(publisher.kind),
+            kyc_status: kyc_status_name(publisher.kyc_status),
+        }),
+        accrued_micro,
+        withheld_micro,
+        paid_micro,
+        payouts: payouts.into_iter().map(payout_view).collect(),
+    }
+}
+
+fn clean_text(value: &str, max_chars: usize, single_line: bool) -> Result<String, CmdError> {
+    let trimmed = value.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > max_chars
+        || trimmed.chars().any(|ch| ch == '\0' || (single_line && (ch.is_control() || matches!(ch, '\u{2028}' | '\u{2029}'))))
+    {
+        return Err(CmdError::new("invalid_request"));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn secret_key(key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    matches!(
+        key.as_str(),
+        "token"
+            | "access_token"
+            | "refresh_token"
+            | "api_key"
+            | "apikey"
+            | "key"
+            | "secret"
+            | "client_secret"
+            | "password"
+            | "credential"
+            | "credentials"
+            | "authorization"
+            | "auth"
+            | "bearer"
+    ) || key.ends_with("_token")
+        || key.ends_with("_secret")
+        || key.ends_with("_key")
+        || key.ends_with("_password")
+}
+
+fn manifest_has_secret(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::Object(map) => map.iter().any(|(key, item)| secret_key(key) || manifest_has_secret(item)),
+        serde_json::Value::Array(items) => items.iter().any(manifest_has_secret),
+        _ => false,
+    }
+}
+
+/// Validates the Publish form before anything is sent: non-empty bounded fields, a positive
+/// integer micro-price range, a manifest object and no credential-looking key in it.
+fn publisher_apply_request(input: PublishApplyInput) -> Result<PublisherApply, CmdError> {
+    let display_name = clean_text(&input.display_name, 160, true)?;
+    let title = clean_text(&input.title, 200, true)?;
+    let description = clean_text(&input.description, 5000, false)?;
+    let skill_id = clean_text(&input.skill_id, 128, true)?;
+    let terms = clean_text(&input.terms, 1000, false)?;
+    if input.price_min_micro <= 0 || input.price_max_micro <= 0 || input.price_min_micro > input.price_max_micro {
+        return Err(CmdError::new("invalid_request"));
+    }
+    if !input.manifest.is_object() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    if manifest_has_secret(&input.manifest) {
+        return Err(CmdError::new("secret"));
+    }
+    let currency = input.currency.trim();
+    let currency = if currency.is_empty() { "EUR".to_owned() } else { currency.to_ascii_uppercase() };
+    if currency.len() != 3 || !currency.bytes().all(|byte| byte.is_ascii_alphabetic()) {
+        return Err(CmdError::new("invalid_request"));
+    }
+    Ok(PublisherApply {
+        display_name,
+        title,
+        description,
+        skill_id,
+        price_min_micro: input.price_min_micro,
+        price_max_micro: input.price_max_micro,
+        currency,
+        terms,
+        manifest: input.manifest,
+    })
+}
+
+fn publisher_error(error: &MarketplaceError) -> CmdError {
+    if error.is_user_publishers_disabled() {
+        return CmdError::new("user_publishers_disabled");
+    }
+    cmd_error(error)
+}
+
 pub(crate) async fn catalog_in(
     state: &AppState,
     buddy: Option<&str>,
@@ -430,6 +692,52 @@ pub(crate) async fn grant_free_in(state: &AppState, listing_id: &str) -> Result<
     }
 }
 
+pub(crate) async fn publish_apply_in(state: &AppState, input: PublishApplyInput) -> Result<MarketplaceApplicationView, CmdError> {
+    let apply = publisher_apply_request(input)?;
+    let (client, source) = client_for(state)?;
+    match client.apply_publisher(&apply).await {
+        Ok(application) => {
+            state.marketplace.record(&source, false, Ok(()));
+            Ok(application_view(application))
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure("publish apply", &error);
+            Err(publisher_error(&error))
+        }
+    }
+}
+
+pub(crate) async fn publisher_applications_in(state: &AppState) -> Result<Vec<MarketplaceApplicationView>, CmdError> {
+    let (client, source) = client_for(state)?;
+    match client.publisher_applications().await {
+        Ok(items) => {
+            state.marketplace.record(&source, false, Ok(()));
+            Ok(items.into_iter().map(application_view).collect())
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure("publisher applications", &error);
+            Err(publisher_error(&error))
+        }
+    }
+}
+
+pub(crate) async fn publisher_earnings_in(state: &AppState) -> Result<MarketplaceEarningsView, CmdError> {
+    let (client, source) = client_for(state)?;
+    match client.publisher_earnings().await {
+        Ok(earnings) => {
+            state.marketplace.record(&source, false, Ok(()));
+            Ok(earnings_view(earnings))
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure("publisher earnings", &error);
+            Err(publisher_error(&error))
+        }
+    }
+}
+
 #[tauri::command]
 pub fn marketplace_state(state: State<'_, Arc<AppState>>) -> MarketplaceStateView {
     state_view(&state)
@@ -459,6 +767,21 @@ pub async fn marketplace_entitlements(state: State<'_, Arc<AppState>>) -> Result
 #[tauri::command]
 pub async fn marketplace_grant_free(state: State<'_, Arc<AppState>>, listing_id: String) -> Result<MarketplaceEntitlementView, CmdError> {
     grant_free_in(&state, &listing_id).await
+}
+
+#[tauri::command]
+pub async fn marketplace_publish_apply(state: State<'_, Arc<AppState>>, request: PublishApplyInput) -> Result<MarketplaceApplicationView, CmdError> {
+    publish_apply_in(&state, request).await
+}
+
+#[tauri::command]
+pub async fn marketplace_publisher_applications(state: State<'_, Arc<AppState>>) -> Result<Vec<MarketplaceApplicationView>, CmdError> {
+    publisher_applications_in(&state).await
+}
+
+#[tauri::command]
+pub async fn marketplace_publisher_earnings(state: State<'_, Arc<AppState>>) -> Result<MarketplaceEarningsView, CmdError> {
+    publisher_earnings_in(&state).await
 }
 
 #[cfg(test)]
@@ -737,5 +1060,312 @@ mod tests {
         let private = state.life.private_skills().unwrap();
         assert_eq!(private.len(), 1);
         assert_eq!(private[0].title, "Offline note");
+    }
+
+    const PENDING_APPLICATION: &str = r#"{
+        "id": "66666666-6666-4666-8666-666666666666",
+        "skill_id": "private-skill-1",
+        "title": "Author Skill",
+        "display_name": "Independent Author",
+        "status": "pending",
+        "kyc_status": "pending",
+        "currency": "EUR",
+        "proposed_price_min_micro": 1000000,
+        "proposed_price_max_micro": 5000000,
+        "approved_price_min_micro": null,
+        "approved_price_max_micro": null,
+        "created_at": "2026-12-25T10:00:00+00:00",
+        "reviewed_at": null
+    }"#;
+
+    fn apply_input() -> PublishApplyInput {
+        PublishApplyInput {
+            display_name: " Independent Author ".into(),
+            title: " Author Skill ".into(),
+            description: " Public description only ".into(),
+            skill_id: "private-skill-1".into(),
+            price_min_micro: 1_000_000,
+            price_max_micro: 5_000_000,
+            currency: String::new(),
+            terms: "accepted".into(),
+            manifest: serde_json::json!({"permissions": [], "entry": "main.js"}),
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_apply_sends_the_exact_contract_body_with_the_session() {
+        let stub = Stub::start(vec![Reply::json(200, &data(PENDING_APPLICATION))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+
+        let view = publish_apply_in(&state, apply_input()).await.unwrap();
+        assert_eq!(view.id, "66666666-6666-4666-8666-666666666666");
+        assert_eq!(view.skill_id, "private-skill-1");
+        assert_eq!(view.status, "pending");
+        assert_eq!(view.kyc_status, "pending");
+        assert_eq!(view.proposed_price_min_micro, 1_000_000);
+        assert_eq!(view.proposed_price_max_micro, 5_000_000);
+        assert_eq!(view.approved_price_min_micro, None);
+        assert_eq!(view.approved_price_max_micro, None);
+        assert_eq!(view.reason, None);
+        assert_eq!(serde_json::to_value(&view).unwrap()["reason"], serde_json::Value::Null);
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, "/v1/marketplace/publisher/apply");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer session-token"));
+        assert!(requests[0].header("content-type").unwrap().starts_with("application/json"));
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "display_name": "Independent Author",
+                "title": "Author Skill",
+                "description": "Public description only",
+                "skill_id": "private-skill-1",
+                "price_min_micro": 1_000_000,
+                "price_max_micro": 5_000_000,
+                "currency": "EUR",
+                "terms": "accepted",
+                "manifest": {"permissions": [], "entry": "main.js"}
+            })
+        );
+    }
+
+    #[tokio::test]
+    async fn publish_apply_maps_disabled_publishers_to_its_own_code() {
+        let stub = Stub::start(vec![
+            Reply::json(
+                403,
+                r#"{"error":{"code":"forbidden","message":"User publishers are not enabled.","metadata":{"reason":"user_publishers_disabled"}}}"#,
+            ),
+            Reply::json(403, r#"{"error":{"code":"forbidden","message":"raw refusal","metadata":{"reason":"other"}}}"#),
+        ])
+        .await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+
+        let disabled = publish_apply_in(&state, apply_input()).await.unwrap_err();
+        assert_eq!(disabled.code, "user_publishers_disabled");
+        assert!(!disabled.code.contains("raw"));
+        let forbidden = publish_apply_in(&state, apply_input()).await.unwrap_err();
+        assert_eq!(forbidden.code, "forbidden");
+        assert_eq!(stub.requests().len(), 2);
+        assert_eq!(stub.requests()[0].header("authorization"), Some("Bearer session-token"));
+    }
+
+    #[tokio::test]
+    async fn publisher_applications_return_every_status_without_inventing_a_reason() {
+        let approved = r#"{
+            "id": "66666666-6666-4666-8666-666666666667",
+            "skill_id": "approved-skill",
+            "title": "Approved Skill",
+            "display_name": "Independent Author",
+            "status": "approved",
+            "kyc_status": "approved",
+            "currency": "EUR",
+            "proposed_price_min_micro": 1000000,
+            "proposed_price_max_micro": 5000000,
+            "approved_price_min_micro": 1500000,
+            "approved_price_max_micro": 4000000,
+            "created_at": "2026-12-25T10:00:00+00:00",
+            "reviewed_at": "2026-12-25T11:00:00+00:00"
+        }"#;
+        let rejected = r#"{
+            "id": "66666666-6666-4666-8666-666666666668",
+            "skill_id": "rejected-skill",
+            "title": "Rejected Skill",
+            "display_name": "Independent Author",
+            "status": "rejected",
+            "kyc_status": "none",
+            "currency": "EUR",
+            "proposed_price_min_micro": 1000000,
+            "proposed_price_max_micro": 5000000,
+            "approved_price_min_micro": null,
+            "approved_price_max_micro": null,
+            "created_at": "2026-12-25T10:00:00+00:00",
+            "reviewed_at": "2026-12-25T12:00:00+00:00"
+        }"#;
+        let unknown = r#"{
+            "id": "66666666-6666-4666-8666-666666666669",
+            "skill_id": "future-skill",
+            "title": "Future Skill",
+            "display_name": "Independent Author",
+            "status": "withdrawn",
+            "kyc_status": "manual_review",
+            "currency": "EUR",
+            "proposed_price_min_micro": 1,
+            "proposed_price_max_micro": 2,
+            "created_at": "2026-12-25T10:00:00+00:00"
+        }"#;
+        let list = data(&format!("[{PENDING_APPLICATION},{approved},{rejected},{unknown}]"));
+        let stub = Stub::start(vec![Reply::json(200, &list)]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+
+        let items = publisher_applications_in(&state).await.unwrap();
+        assert_eq!(items.len(), 4);
+        assert_eq!(items[0].status, "pending");
+        assert_eq!(items[0].kyc_status, "pending");
+        assert_eq!(items[0].reviewed_at, None);
+        assert_eq!(items[1].status, "approved");
+        assert_eq!(items[1].kyc_status, "approved");
+        assert_eq!(items[1].approved_price_min_micro, Some(1_500_000));
+        assert_eq!(items[1].approved_price_max_micro, Some(4_000_000));
+        assert_eq!(items[1].reviewed_at.as_deref(), Some("2026-12-25T11:00:00+00:00"));
+        assert_eq!(items[2].status, "rejected");
+        assert_eq!(items[2].kyc_status, "none");
+        assert_eq!(items[2].reason, None, "no reason is invented when the server omits one");
+        assert_eq!(items[3].status, "other");
+        assert_eq!(items[3].kyc_status, "other");
+        assert!(items.iter().all(|item| item.reason.is_none()));
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/marketplace/publisher/applications");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer session-token"));
+    }
+
+    #[tokio::test]
+    async fn publisher_earnings_pass_the_servers_figures_through_untouched() {
+        let earnings = r#"{
+            "publisher":{"id":"77777777-7777-4777-8777-777777777777","display_name":"Unofficial","kind":"unofficial","kyc_status":"approved"},
+            "accrued_micro":0,
+            "withheld_micro":142500,
+            "paid_micro":1282500,
+            "payouts":[
+                {
+                    "id":"88888888-8888-4888-8888-888888888888",
+                    "sale_ref":"99999999-9999-4999-8999-999999999999",
+                    "gross_micro":2000000,"vat_micro":0,"net_micro":2000000,
+                    "cost_micro":100000,"profit_micro":1900000,
+                    "share_bp":7500,"share_micro":1425000,
+                    "platform_bp":2500,"platform_micro":475000,
+                    "withheld_micro":142500,"paid_micro":1282500,
+                    "offset_micro":0,"unpaid_micro":0,
+                    "withholding_tax_record_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+                    "currency":"EUR","status":"paid"
+                },
+                {
+                    "id":"88888888-8888-4888-8888-888888888889",
+                    "sale_ref":"99999999-9999-4999-8999-999999999998",
+                    "gross_micro":3000000,"vat_micro":250000,"net_micro":2750000,
+                    "cost_micro":250000,"profit_micro":2500000,
+                    "share_bp":8000,"share_micro":2000000,
+                    "platform_bp":2000,"platform_micro":500000,
+                    "withheld_micro":0,"paid_micro":0,
+                    "offset_micro":0,"unpaid_micro":2000000,
+                    "withholding_tax_record_id":null,
+                    "currency":"EUR","status":"accrued"
+                }
+            ]
+        }"#;
+        let empty = r#"{"publisher":null,"accrued_micro":0,"withheld_micro":0,"paid_micro":0,"payouts":[]}"#;
+        let stub = Stub::start(vec![Reply::json(200, &data(earnings)), Reply::json(200, &data(empty))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+
+        let view = publisher_earnings_in(&state).await.unwrap();
+        let publisher = view.publisher.as_ref().expect("publisher present");
+        assert_eq!(publisher.display_name, "Unofficial");
+        assert_eq!(publisher.kind, "unofficial");
+        assert_eq!(publisher.kyc_status, "approved");
+        assert_eq!(view.accrued_micro, 0);
+        assert_eq!(view.withheld_micro, 142_500);
+        assert_eq!(view.paid_micro, 1_282_500);
+        assert_eq!(view.payouts.len(), 2);
+        let first = &view.payouts[0];
+        assert_eq!(first.gross_micro, 2_000_000);
+        assert_eq!(first.vat_micro, 0);
+        assert_eq!(first.net_micro, 2_000_000);
+        assert_eq!(first.cost_micro, 100_000);
+        assert_eq!(first.profit_micro, 1_900_000);
+        assert_eq!(first.share_bp, 7500, "the server's configured split is shown untouched");
+        assert_eq!(first.share_micro, 1_425_000);
+        assert_eq!(first.platform_bp, 2500);
+        assert_eq!(first.platform_micro, 475_000);
+        assert_eq!(first.withheld_micro, 142_500);
+        assert_eq!(first.paid_micro, 1_282_500);
+        assert_eq!(first.offset_micro, 0);
+        assert_eq!(first.unpaid_micro, 0);
+        assert_eq!(first.withholding_tax_record_id.as_deref(), Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
+        assert_eq!(first.currency, "EUR");
+        assert_eq!(first.status, "paid");
+        assert_eq!(first.created_at, None, "the wire omits timestamps today");
+        assert_eq!(first.paid_at, None);
+        let second = &view.payouts[1];
+        assert_eq!(second.share_bp, 8000, "a different server split is not rewritten to 75/25");
+        assert_eq!(second.platform_bp, 2000);
+        assert_eq!(second.status, "accrued");
+        assert_eq!(second.withholding_tax_record_id, None);
+
+        let empty_view = publisher_earnings_in(&state).await.unwrap();
+        assert_eq!(empty_view.publisher, None);
+        assert!(empty_view.payouts.is_empty());
+
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests[0].path, "/v1/marketplace/publisher/earnings");
+        assert_eq!(requests[0].header("authorization"), Some("Bearer session-token"));
+    }
+
+    #[tokio::test]
+    async fn publisher_commands_need_a_session_and_publish_validation_sends_nothing() {
+        let stub = Stub::start(vec![Reply::json(200, &data(PENDING_APPLICATION))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let signed_out = AppState::new(paths, None).unwrap();
+        assert_eq!(publish_apply_in(&signed_out, apply_input()).await.unwrap_err().code, "not_signed_in");
+        assert_eq!(publisher_applications_in(&signed_out).await.unwrap_err().code, "not_signed_in");
+        assert_eq!(publisher_earnings_in(&signed_out).await.unwrap_err().code, "not_signed_in");
+        assert!(stub.requests().is_empty(), "signed-out publisher calls send nothing");
+
+        let signed_in_paths = configured(&temp, &stub.base);
+        let state = AppState::new(signed_in_paths, Some(session("session-token"))).unwrap();
+        let mut invalid = apply_input();
+        invalid.display_name = "  ".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.title = "  ".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.description = "  ".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.skill_id = "".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.terms = "  ".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.price_min_micro = 0;
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.price_max_micro = -1;
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.price_min_micro = 2_000_000;
+        invalid.price_max_micro = 1_000_000;
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.currency = "EURO".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.manifest = serde_json::json!([]);
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.manifest = serde_json::json!({"permissions": [], "api_key": "sk-live-123"});
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "secret");
+        let mut invalid = apply_input();
+        invalid.manifest = serde_json::json!({"nested": [{"client_secret": "nope"}]});
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "secret");
+        assert!(stub.requests().is_empty(), "locally refused publish requests send nothing");
     }
 }

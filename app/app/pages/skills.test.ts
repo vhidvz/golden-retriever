@@ -28,6 +28,9 @@ const apiMock = vi.hoisted(() => ({
   marketplaceListing: vi.fn(),
   marketplaceEntitlements: vi.fn(),
   marketplaceGrantFree: vi.fn(),
+  marketplacePublishApply: vi.fn(),
+  marketplacePublisherApplications: vi.fn(),
+  marketplacePublisherEarnings: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -55,6 +58,9 @@ vi.mock("~/lib/api", () => ({
     marketplaceListing: apiMock.marketplaceListing,
     marketplaceEntitlements: apiMock.marketplaceEntitlements,
     marketplaceGrantFree: apiMock.marketplaceGrantFree,
+    marketplacePublishApply: apiMock.marketplacePublishApply,
+    marketplacePublisherApplications: apiMock.marketplacePublisherApplications,
+    marketplacePublisherEarnings: apiMock.marketplacePublisherEarnings,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -209,6 +215,76 @@ const LISTING_DETAIL = {
   ],
 };
 
+const PRIVATE_SKILL = {
+  id: 1,
+  title: "Morning notes",
+  description: "A checklist",
+  body: "Check the calendar",
+  created_at: 1,
+  updated_at: 1,
+};
+
+const PENDING_APPLICATION = {
+  id: "66666666-6666-4666-8666-666666666666",
+  skill_id: "private-skill-1",
+  title: "Morning notes",
+  display_name: "Independent Author",
+  status: "pending",
+  kyc_status: "pending",
+  currency: "EUR",
+  proposed_price_min_micro: 2_000_000,
+  proposed_price_max_micro: 4_000_000,
+  approved_price_min_micro: null,
+  approved_price_max_micro: null,
+  created_at: "2026-12-25T10:00:00+00:00",
+  reviewed_at: null,
+  reason: null,
+};
+
+const EMPTY_EARNINGS = {
+  publisher: null,
+  accrued_micro: 0,
+  withheld_micro: 0,
+  paid_micro: 0,
+  payouts: [],
+};
+
+const EARNINGS = {
+  publisher: {
+    id: "77777777-7777-4777-8777-777777777777",
+    display_name: "Independent Author",
+    kind: "unofficial",
+    kyc_status: "approved",
+  },
+  accrued_micro: 750_000,
+  withheld_micro: 150_000,
+  paid_micro: 1_250_000,
+  payouts: [
+    {
+      id: "88888888-8888-4888-8888-888888888888",
+      sale_ref: "99999999-9999-4999-8999-999999999999",
+      gross_micro: 2_000_000,
+      vat_micro: 250_000,
+      net_micro: 1_750_000,
+      cost_micro: 100_000,
+      profit_micro: 1_650_000,
+      share_bp: 8100,
+      share_micro: 1_620_000,
+      platform_bp: 1900,
+      platform_micro: 380_000,
+      withheld_micro: 150_000,
+      paid_micro: 1_250_000,
+      offset_micro: 0,
+      unpaid_micro: 300_000,
+      withholding_tax_record_id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      currency: "EUR",
+      status: "paid",
+      created_at: null,
+      paid_at: null,
+    },
+  ],
+};
+
 /** The marketplace card by its heading. */
 function marketplaceCard(wrapper: VueWrapper) {
   return card(wrapper, "Skill marketplace");
@@ -263,6 +339,9 @@ beforeEach(() => {
   apiMock.marketplaceListing.mockResolvedValue(LISTING_DETAIL);
   apiMock.marketplaceEntitlements.mockResolvedValue([]);
   apiMock.marketplaceGrantFree.mockResolvedValue(GRANTED);
+  apiMock.marketplacePublishApply.mockResolvedValue(PENDING_APPLICATION);
+  apiMock.marketplacePublisherApplications.mockResolvedValue([]);
+  apiMock.marketplacePublisherEarnings.mockResolvedValue(EMPTY_EARNINGS);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -818,6 +897,244 @@ describe("Skills", () => {
     const buy = row.findAll("button").find((button) => button.text().includes(formatAmount("fa", 2_000_000)))!;
     expect(buy).toBeDefined();
     expect((buy.element as HTMLButtonElement).disabled).toBe(true);
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+
+  it("publishes a private skill with the form fields and shows it pending", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    let privateCard = card(wrapper, "Private skills");
+    await privateCard.findAll("button").find((button) => button.text() === "Publish")!.trigger("click");
+    await flushPromises();
+
+    const form = card(wrapper, "Private skills").find("form.publish-form");
+    expect(form.exists()).toBe(true);
+    expect(form.text()).toContain("Publish this skill");
+    expect((form.find("input[name='publish_title']").element as HTMLInputElement).value).toBe("Morning notes");
+    expect((form.find("textarea[name='publish_description']").element as HTMLTextAreaElement).value).toBe("A checklist");
+    expect((form.find("select[name='publish_pricing']").element as HTMLSelectElement).value).toBe("paid");
+    const submit = form.find("button[type='submit']");
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true);
+
+    await form.find("input[name='publisher_name']").setValue("Independent Author");
+    await form.find("input[name='price_min']").setValue("2");
+    await form.find("input[name='price_max']").setValue("4");
+    await form.find("input[name='publish_terms']").setValue(true);
+    await flushPromises();
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false);
+    await form.trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.marketplacePublishApply).toHaveBeenCalledWith({
+      display_name: "Independent Author",
+      title: "Morning notes",
+      description: "A checklist",
+      skill_id: "private-skill-1",
+      price_min_micro: 2_000_000,
+      price_max_micro: 4_000_000,
+      currency: "EUR",
+      terms: "accepted",
+      manifest: { permissions: [], entry: "main.js" },
+    });
+    privateCard = card(wrapper, "Private skills");
+    expect(privateCard.text()).toContain("Request submitted. It is pending the server's review.");
+    expect(privateCard.text()).toContain("Pending");
+    expect(privateCard.text()).toContain("Morning notes");
+    expect(privateCard.text()).toContain("Private");
+    expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("accepts Persian digits and the Persian decimal mark in the price fields", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const privateCard = card(wrapper, "Private skills");
+    await privateCard.findAll("button").find((button) => button.text() === "Publish")!.trigger("click");
+    await flushPromises();
+    const form = card(wrapper, "Private skills").find("form.publish-form");
+    await form.find("input[name='publisher_name']").setValue("Independent Author");
+    await form.find("input[name='price_min']").setValue("۲٫۵");
+    await form.find("input[name='price_max']").setValue("۵");
+    await form.find("input[name='publish_terms']").setValue(true);
+    await form.trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.marketplacePublishApply).toHaveBeenCalledWith(
+      expect.objectContaining({ price_min_micro: 2_500_000, price_max_micro: 5_000_000 }),
+    );
+    wrapper.unmount();
+  });
+
+  it("disables submit and explains when Free is chosen", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const privateCard = card(wrapper, "Private skills");
+    await privateCard.findAll("button").find((button) => button.text() === "Publish")!.trigger("click");
+    await flushPromises();
+    const form = card(wrapper, "Private skills").find("form.publish-form");
+    await form.find("input[name='publisher_name']").setValue("Independent Author");
+    await form.find("input[name='price_min']").setValue("2");
+    await form.find("input[name='publish_terms']").setValue(true);
+    await form.find("select[name='publish_pricing']").setValue("free");
+    await flushPromises();
+
+    expect(form.text()).toContain("The server currently publishes paid skills only. Choose Paid to submit a request.");
+    const submit = form.find("button[type='submit']");
+    expect((submit.element as HTMLButtonElement).disabled).toBe(true);
+    await form.trigger("submit");
+    await flushPromises();
+    expect(apiMock.marketplacePublishApply).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("shows pending, approved and rejected applications, marks the published skill Unofficial and keeps every private copy", async () => {
+    const skills = [
+      PRIVATE_SKILL,
+      { ...PRIVATE_SKILL, id: 2, title: "Approved skill", description: "Approved description", body: "B" },
+      { ...PRIVATE_SKILL, id: 3, title: "Rejected skill", description: "Rejected description", body: "C" },
+    ];
+    const applications = [
+      PENDING_APPLICATION,
+      {
+        ...PENDING_APPLICATION,
+        id: "66666666-6666-4666-8666-666666666667",
+        skill_id: "private-skill-2",
+        title: "Approved skill",
+        status: "approved",
+        kyc_status: "approved",
+        approved_price_min_micro: 1_500_000,
+        approved_price_max_micro: 4_000_000,
+        reviewed_at: "2026-12-25T11:00:00+00:00",
+      },
+      {
+        ...PENDING_APPLICATION,
+        id: "66666666-6666-4666-8666-666666666668",
+        skill_id: "private-skill-3",
+        title: "Rejected skill",
+        status: "rejected",
+        kyc_status: "none",
+        reviewed_at: "2026-12-25T12:00:00+00:00",
+      },
+    ];
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: skills });
+    apiMock.marketplacePublisherApplications.mockResolvedValue(applications);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const privateCard = card(wrapper, "Private skills");
+    const rows = privateCard.findAll("ul.known")[0]!.findAll("li");
+    expect(rows).toHaveLength(3);
+    expect(rows[0]!.text()).toContain("Publication pending");
+    expect(rows[1]!.text()).toContain("Published · Unofficial");
+    expect(rows[2]!.text()).toContain("Publication rejected");
+    expect(privateCard.text()).toContain("Morning notes");
+    expect(privateCard.text()).toContain("Approved skill");
+    expect(privateCard.text()).toContain("Rejected skill");
+    expect(privateCard.text()).toContain("Status: Pending");
+    expect(privateCard.text()).toContain("Status: Approved");
+    expect(privateCard.text()).toContain("Status: Rejected");
+    expect(privateCard.text()).toContain("Identity check: Approved");
+    expect(privateCard.text()).toContain("Identity check: Not started");
+    expect(privateCard.text()).toContain("Approved price: 1.50 EUR – 4.00 EUR");
+    expect(privateCard.text()).toContain("Rejection reason: No reason was given.");
+    expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("shows the disabled-publishers error and keeps the private copy", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    apiMock.marketplacePublishApply.mockRejectedValue({ code: "user_publishers_disabled" });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const privateCard = card(wrapper, "Private skills");
+    await privateCard.findAll("button").find((button) => button.text() === "Publish")!.trigger("click");
+    await flushPromises();
+    const form = card(wrapper, "Private skills").find("form.publish-form");
+    await form.find("input[name='publisher_name']").setValue("Independent Author");
+    await form.find("input[name='price_min']").setValue("2");
+    await form.find("input[name='publish_terms']").setValue(true);
+    await form.trigger("submit");
+    await flushPromises();
+
+    expect(card(wrapper, "Private skills").text()).toContain("Publishing skills is turned off on this server.");
+    expect(card(wrapper, "Private skills").text()).toContain("Morning notes");
+    expect(card(wrapper, "Private skills").text()).toContain("Private");
+    expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("shows the server's earnings figures untouched with an unknown age", async () => {
+    apiMock.marketplacePublisherEarnings.mockResolvedValue(EARNINGS);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const earningsCard = card(wrapper, "Creator earnings");
+    expect(earningsCard.text()).toContain("Independent Author");
+    expect(earningsCard.text()).toContain("Identity check: Approved");
+    expect(earningsCard.text()).toContain(formatAmount("en", 750_000));
+    expect(earningsCard.text()).toContain(formatAmount("en", 150_000));
+    expect(earningsCard.text()).toContain(formatAmount("en", 1_250_000));
+    for (const value of [2_000_000, 250_000, 1_750_000, 100_000, 1_650_000, 1_620_000, 380_000, 300_000]) {
+      expect(earningsCard.text()).toContain(formatAmount("en", value));
+    }
+    expect(earningsCard.text()).toContain(`${formatNumber("en", 8100)} bp`);
+    expect(earningsCard.text()).toContain(`${formatNumber("en", 1900)} bp`);
+    expect(earningsCard.text()).not.toContain("75%");
+    expect(earningsCard.text()).not.toContain("25%");
+    expect(earningsCard.text()).toContain("Age unknown");
+    expect(earningsCard.text()).toContain("Paid");
+    expect(earningsCard.text()).toContain("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
+    wrapper.unmount();
+  });
+
+  it("renders publication and earnings in Persian with Persian digits and no local arithmetic", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.skillsState.mockResolvedValue({
+      ...STATE,
+      private_skills: [PRIVATE_SKILL, { ...PRIVATE_SKILL, id: 2, title: "Published skill", body: "B" }],
+    });
+    apiMock.marketplacePublisherApplications.mockResolvedValue([
+      {
+        ...PENDING_APPLICATION,
+        id: "66666666-6666-4666-8666-666666666667",
+        skill_id: "private-skill-2",
+        title: "Published skill",
+        status: "approved",
+        kyc_status: "approved",
+        approved_price_min_micro: 1_500_000,
+        approved_price_max_micro: 1_500_000,
+      },
+    ]);
+    apiMock.marketplacePublisherEarnings.mockResolvedValue(EARNINGS);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    const privateCard = card(wrapper, "مهارت‌های خصوصی");
+    expect(privateCard.text()).toContain("منتشرشده · غیررسمی");
+    expect(privateCard.text()).toContain(formatAmount("fa", 1_500_000));
+    expect(privateCard.text()).toMatch(/[۰-۹]/);
+
+    const earningsCard = card(wrapper, "درآمد سازنده");
+    expect(earningsCard.text()).toContain(formatAmount("fa", 750_000));
+    expect(earningsCard.text()).toContain(formatAmount("fa", 150_000));
+    expect(earningsCard.text()).toContain(formatAmount("fa", 1_250_000));
+    expect(earningsCard.text()).toContain(formatAmount("fa", 300_000));
+    expect(earningsCard.text()).toContain(`${formatNumber("fa", 8100)} واحد پایه`);
+    expect(earningsCard.text()).toContain(`${formatNumber("fa", 1900)} واحد پایه`);
+    expect(earningsCard.text()).toContain("سن نامعلوم");
+    expect(earningsCard.text()).not.toContain(formatAmount("en", 750_000));
+    expect(earningsCard.text()).toMatch(/[۰-۹]/);
     wrapper.unmount();
 
     await setLanguage("English");
