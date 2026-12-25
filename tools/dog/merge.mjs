@@ -9,8 +9,9 @@
 // native rate, transitions at 15 fps) without slowing the fast clips down or speeding the
 // slow ones up. Each input is validated by check.mjs; duplicate clip names and mismatched set
 // metadata are refused; the merged set is validated again before the tool reports success.
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkSet } from "./check.mjs";
 
 export function parseArgs(argv) {
@@ -87,7 +88,17 @@ export async function mergeSets(setDirs, outDir) {
   return { manifest: merged, target };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/** True when this file is the process's entry point; realpath keeps a symlinked checkout working. */
+function isMain() {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const args = parseArgs(process.argv.slice(2));
   if (args.error) {
     console.error(`merge: ${args.error}`);

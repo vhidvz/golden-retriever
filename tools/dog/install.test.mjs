@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { cpSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildInstallManifest, installSets } from "./install.mjs";
@@ -56,4 +57,38 @@ test("merging identical geometry parts unions their clips and refuses duplicates
   const merged = await mergeSets([a, b], out);
   assert.equal(merged.manifest.clips.length, 3);
   assert.equal(merged.manifest.complete, true);
+});
+
+// The CLI guards once compared `import.meta.url` with `file://${process.argv[1]}`, which never
+// matched on Windows (backslashes and a drive letter): the tools exited 0 and did nothing.
+test("the merge and install CLIs run when invoked as scripts", (t) => {
+  const usage = [
+    ["tools/dog/merge.mjs", "usage: node tools/dog/merge.mjs"],
+    ["tools/dog/install.mjs", "usage: node tools/dog/install.mjs"],
+  ];
+  for (const [script, expected] of usage) {
+    const result = spawnSync(process.execPath, [script], { encoding: "utf8" });
+    assert.equal(result.status, 2, `${script}: no arguments is a usage error`);
+    assert.match(result.stderr, new RegExp(expected), `${script}: names its usage`);
+  }
+
+  const a = tempCopy(t);
+  const b = tempCopy(t);
+  const manifest = JSON.parse(readFileSync(join(b, "manifest.json"), "utf8"));
+  manifest.clips = [{ ...manifest.clips[1], name: "sit_idle" }];
+  writeFileSync(join(b, "manifest.json"), JSON.stringify(manifest, null, 2) + "\n");
+  cpSync(join(b, "stand_idle"), join(b, "sit_idle"), { recursive: true });
+  const merged = mkdtempSync(join(tmpdir(), "dog-merge-cli-"));
+  t.after(() => rmSync(merged, { recursive: true, force: true }));
+  const result = spawnSync(process.execPath, ["tools/dog/merge.mjs", "--set", a, "--set", b, "--out", merged], { encoding: "utf8" });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /merge: 3 clip\(s\)/);
+  assert.equal(JSON.parse(readFileSync(join(merged, "manifest.json"), "utf8")).clips.length, 3);
+
+  const installed = mkdtempSync(join(tmpdir(), "dog-install-cli-"));
+  t.after(() => rmSync(installed, { recursive: true, force: true }));
+  const install = spawnSync(process.execPath, ["tools/dog/install.mjs", "--set", merged, "--out", installed], { encoding: "utf8" });
+  assert.equal(install.status, 0, install.stderr);
+  assert.match(install.stdout, /install: 1 set\(s\), 3 clip\(s\)/);
+  assert.equal(JSON.parse(readFileSync(join(installed, "manifest.json"), "utf8")).sets.length, 1);
 });

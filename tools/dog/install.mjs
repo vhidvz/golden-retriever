@@ -8,8 +8,9 @@
 // Each set directory holds one AssetSet manifest (`manifest.json`, checked by check.mjs). The
 // runtime expects an install Manifest: { "version": 1, "sets": [AssetSet, ...] }. A set that
 // fails the checker is refused, never installed half-way.
-import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { checkSet } from "./check.mjs";
 
 export function parseArgs(argv) {
@@ -74,7 +75,17 @@ export async function installSets(setDirs, outDir) {
   return { install, target };
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+/** True when this file is the process's entry point; realpath keeps a symlinked checkout working. */
+function isMain() {
+  if (process.argv[1] === undefined) return false;
+  try {
+    return realpathSync(process.argv[1]) === fileURLToPath(import.meta.url);
+  } catch {
+    return false;
+  }
+}
+
+if (isMain()) {
   const args = parseArgs(process.argv.slice(2));
   if (args.error) {
     console.error(`install: ${args.error}`);
