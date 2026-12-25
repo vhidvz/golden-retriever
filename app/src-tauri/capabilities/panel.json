@@ -112,6 +112,7 @@
     "allow-senses-set-listen",
     "allow-senses-set-camera-vision",
     "allow-senses-clear-observations",
+    "allow-senses-focus-helper-install",
     "allow-senses-signal-revoke",
     "allow-senses-look-screen",
     "allow-senses-look-camera",

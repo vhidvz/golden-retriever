@@ -20,6 +20,8 @@ const view = ref<SensesView | null>(null);
 const loadFailed = ref(false);
 const error = ref<string | null>(null);
 const busy = ref(false);
+const focusHelperStatus = ref<string | null>(null);
+const focusHelperError = ref<string | null>(null);
 const request = ref("");
 const looking = ref<"screen" | "camera" | null>(null);
 const look = ref<{ kind: "screen" | "camera"; summary: string } | null>(null);
@@ -365,6 +367,15 @@ function clearObservations(): void {
   void apply(api.sensesClearObservations());
 }
 
+async function installFocusHelper(kind: "gnome" | "kde"): Promise<void> {
+  focusHelperError.value = null;
+  try {
+    focusHelperStatus.value = await api.sensesFocusHelperInstall(kind);
+  } catch (error) {
+    focusHelperError.value = errorText(errorCode(error));
+  }
+}
+
 function onKey(event: KeyboardEvent): void {
   if (event.key !== "Escape" || !view.value) return;
   // Esc cancels an open pet-to-talk window (D-064); the desktop agent keeps its double Esc.
@@ -417,7 +428,12 @@ onUnmounted(() => {
       <h2>{{ t.senses.title }}</h2>
       <div class="actions">
         <button :disabled="busy" @click="load()">{{ t.senses.refresh }}</button>
+        <button :disabled="busy" @click="installFocusHelper('gnome')">{{ t.senses.focusHelperGnome }}</button>
+        <button :disabled="busy" @click="installFocusHelper('kde')">{{ t.senses.focusHelperKde }}</button>
       </div>
+      <p class="muted small">{{ t.senses.focusHelperHint }}</p>
+      <p v-if="focusHelperStatus" class="ok small">{{ t.senses.focusHelperStates[focusHelperStatus] ?? focusHelperStatus }}</p>
+      <p v-if="focusHelperError" role="alert" class="warn small">{{ focusHelperError }}</p>
       <ul class="known">
         <li v-for="source in sources" :key="source">
           <div class="grow">

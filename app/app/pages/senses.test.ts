@@ -17,6 +17,7 @@ const apiMock = vi.hoisted(() => ({
   sensesSetCameraVision: vi.fn(),
   sensesClearObservations: vi.fn(),
   sensesSignalRevoke: vi.fn(),
+  sensesFocusHelperInstall: vi.fn(),
   sensesLookScreen: vi.fn(),
   sensesLookCamera: vi.fn(),
   desktopCommand: vi.fn(),

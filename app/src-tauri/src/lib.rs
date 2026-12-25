@@ -617,6 +617,7 @@ pub fn run() {
             senses::commands::senses_set_camera_vision,
             senses::commands::senses_clear_observations,
             senses::commands::senses_signal_revoke,
+            senses::commands::senses_focus_helper_install,
             senses::commands::senses_look_screen,
             senses::commands::senses_look_camera,
             senses::commands::desktop_command,

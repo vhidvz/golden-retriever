@@ -1,0 +1,11 @@
+{
+  "KPlugin": {
+    "Authors": [{ "Name": "Golden Retriever" }],
+    "Description": "Sends only the focused application name to Golden Retriever for its opt-in desktop focus sense.",
+    "Id": "golden-retriever-focus",
+    "License": "MIT",
+    "Name": "Golden Retriever Focus",
+    "Version": "1.0"
+  },
+  "X-Plasma-API-Minimum-Version": "6.0"
+}

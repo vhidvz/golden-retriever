@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Senses can install the GNOME or KDE focus helper on Wayland; it sends only the app name and pid. @vhidvz
 - Senses shows content-free learned desktop patterns, standing answers and safe auto-run eligibility. @vhidvz
 - The Skills page shows the marketplace catalog with free/paid and official/unofficial badges and details. @vhidvz
 - Paid marketplace skills buy through server checkout and show their entitlement, refund and update state. @vhidvz

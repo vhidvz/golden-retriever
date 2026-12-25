@@ -342,10 +342,126 @@ mod compositor {
     }
 }
 
+/// Session-bus helper for GNOME Shell and KDE KWin: both small extensions send only the
+/// focused application's class/name and pid to `org.goldenretriever.Focus.Update`. A GNOME
+/// Shell extension and a KWin script are shipped as embedded installable helpers; the app
+/// registers the bus name and remembers the last value in memory only. Unavailable when the
+/// session bus or the helper is absent.
+#[cfg(target_os = "linux")]
+mod focus_helper {
+    use super::pick_focused;
+    use dbus::blocking::Connection;
+    use dbus::message::{MatchRule, Message};
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    const BUS_NAME: &str = "org.goldenretriever.Focus";
+    const OBJECT_PATH: &str = "/org/goldenretriever/Focus";
+    const INTERFACE: &str = "org.goldenretriever.Focus";
+    const GNOME_UUID: &str = "golden-retriever-focus@vhidvz";
+    const GNOME_METADATA: &str = include_str!("../../helpers/gnome-focus/metadata.json");
+    const GNOME_EXTENSION: &str = include_str!("../../helpers/gnome-focus/extension.js");
+    const KWIN_METADATA: &str = include_str!("../../helpers/kwin-focus/metadata.json");
+    const KWIN_SCRIPT: &str = include_str!("../../helpers/kwin-focus/contents/code/main.js");
+
+    static FOCUS: Mutex<Option<(String, u32)>> = Mutex::new(None);
+    static STARTED: OnceLock<()> = OnceLock::new();
+
+    fn start() {
+        STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new().name("gr-focus-helper".into()).spawn(|| {
+                let Ok(conn) = Connection::new_session() else { return };
+                if conn.request_name(BUS_NAME, false, false, true).is_err() {
+                    return;
+                }
+                let rule = MatchRule::new_method_call().with_interface(INTERFACE).with_member("Update").with_path(OBJECT_PATH).static_clone();
+                let registered = conn.add_match(rule, |args: (String, u32), conn: &Connection, msg: &Message| {
+                    let (app, pid) = args;
+                    if app.chars().count() <= 200 && !app.chars().any(char::is_control) {
+                        *FOCUS.lock().unwrap_or_else(|p| p.into_inner()) = Some((app, pid));
+                    }
+                    let _ = conn.channel().send(msg.method_return());
+                    true
+                });
+                if registered.is_err() {
+                    return;
+                }
+                loop {
+                    let _ = conn.process(Duration::from_millis(500));
+                }
+            });
+        });
+    }
+
+    pub(super) fn current() -> Option<String> {
+        start();
+        let (app, pid) = FOCUS.lock().unwrap_or_else(|p| p.into_inner()).clone()?;
+        pick_focused(&app, pid, std::process::id())
+    }
+
+    fn data_home() -> Result<PathBuf, &'static str> {
+        std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))
+            .ok_or("no_data_home")
+    }
+
+    pub fn install(kind: &str) -> Result<String, &'static str> {
+        let data = data_home()?;
+        match kind {
+            "gnome" => {
+                let dir = data.join("gnome-shell").join("extensions").join(GNOME_UUID);
+                std::fs::create_dir_all(&dir).map_err(|_| "install_failed")?;
+                std::fs::write(dir.join("metadata.json"), GNOME_METADATA).map_err(|_| "install_failed")?;
+                std::fs::write(dir.join("extension.js"), GNOME_EXTENSION).map_err(|_| "install_failed")?;
+                let enabled = std::process::Command::new("gnome-extensions")
+                    .args(["enable", GNOME_UUID])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .is_ok_and(|status| status.success());
+                Ok(if enabled { "gnome_enabled" } else { "gnome_installed_enable_manually" }.into())
+            }
+            "kde" => {
+                let dir = data.join("kwin").join("scripts").join("golden-retriever-focus");
+                std::fs::create_dir_all(dir.join("contents").join("code")).map_err(|_| "install_failed")?;
+                std::fs::write(dir.join("metadata.json"), KWIN_METADATA).map_err(|_| "install_failed")?;
+                std::fs::write(dir.join("contents").join("code").join("main.js"), KWIN_SCRIPT).map_err(|_| "install_failed")?;
+                let loaded = (|| -> Result<(), dbus::Error> {
+                    let conn = Connection::new_session()?;
+                    let proxy = conn.with_proxy("org.kde.KWin", "/Scripting", Duration::from_secs(2));
+                    let (id,): (i32,) =
+                        proxy.method_call("org.kde.KWin.Scripting", "loadScript", (dir.display().to_string(), "golden-retriever-focus"))?;
+                    let _: () = proxy.method_call("org.kde.KWin.Scripting", "start", (id,))?;
+                    Ok(())
+                })();
+                Ok(if loaded.is_ok() { "kde_enabled" } else { "kde_installed_enable_manually" }.into())
+            }
+            _ => Err("unknown_helper"),
+        }
+    }
+}
+
+/// Installs the small GNOME Shell extension or KWin script that forwards the focused
+/// application name/pid over the session bus. The files are embedded in the app; the helper
+/// never sends window titles or contents and only reports while the app is running.
+pub fn install_focus_helper(kind: &str) -> Result<String, &'static str> {
+    #[cfg(target_os = "linux")]
+    {
+        focus_helper::install(kind)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = kind;
+        Err("unsupported_platform")
+    }
+}
+
 /// The focused application's name from the Wayland compositor's IPC socket, when the session
-/// exposes one (Sway/wlroots, then Hyprland). Returns `None` on other platforms, when the
-/// compositor is unknown (KDE/KWin has no small standard API; GNOME needs an extension), and
-/// when the socket or protocol is unavailable. Own-process windows and blank names are
+/// exposes one (Sway/wlroots, then Hyprland), or from the small GNOME/KDE session-bus helper.
+/// Returns `None` when no source is available. Own-process windows and blank names are
 /// filtered exactly like the xcap path; titles and contents are never read.
 pub fn compositor_focus_app() -> Option<String> {
     #[cfg(not(target_os = "linux"))]
@@ -354,7 +470,8 @@ pub fn compositor_focus_app() -> Option<String> {
     }
     #[cfg(target_os = "linux")]
     {
-        let (app, pid) = compositor::sway_focus_app().or_else(compositor::hyprland_focus_app)?;
+        let (app, pid) =
+            compositor::sway_focus_app().or_else(compositor::hyprland_focus_app).or_else(|| focus_helper::current().map(|app| (app, 0)))?;
         pick_focused(&app, pid, std::process::id())
     }
 }

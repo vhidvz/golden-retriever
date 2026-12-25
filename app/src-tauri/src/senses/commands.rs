@@ -203,6 +203,13 @@ async fn vision_target(state: &AppState) -> Result<(Route, String), CmdError> {
     Ok((route, settings.vision_model.clone()))
 }
 
+/// Installs the small GNOME Shell extension or KWin script that forwards only the focused
+/// application name and pid over the session bus; the helper never sends titles or contents.
+#[tauri::command]
+pub fn senses_focus_helper_install(kind: String) -> Result<String, CmdError> {
+    super::capture::install_focus_helper(&kind).map_err(CmdError::new)
+}
+
 #[tauri::command]
 pub async fn senses_state(state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdError> {
     refresh_capabilities(&state, false).await;

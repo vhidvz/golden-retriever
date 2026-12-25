@@ -116,6 +116,7 @@ const COMMANDS: &[&str] = &[
     "senses_set_camera_vision",
     "senses_clear_observations",
     "senses_signal_revoke",
+    "senses_focus_helper_install",
     "senses_look_screen",
     "senses_look_camera",
     "desktop_command",

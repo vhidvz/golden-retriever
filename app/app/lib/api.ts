@@ -1353,6 +1353,7 @@ export const api = {
   sensesSetCameraVision: (on: boolean) => invoke<SensesView>("senses_set_camera_vision", { on }),
   sensesClearObservations: () => invoke<SensesView>("senses_clear_observations"),
   sensesSignalRevoke: (key: string) => invoke<SensesView>("senses_signal_revoke", { key }),
+  sensesFocusHelperInstall: (kind: "gnome" | "kde") => invoke<string>("senses_focus_helper_install", { kind }),
   sensesLookScreen: () => invoke<LookResult>("senses_look_screen"),
   sensesLookCamera: () => invoke<LookResult>("senses_look_camera"),
   desktopCommand: (text: string) => invoke<SensesView>("desktop_command", { text }),

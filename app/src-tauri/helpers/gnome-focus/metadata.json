@@ -1,0 +1,8 @@
+{
+  "uuid": "golden-retriever-focus@vhidvz",
+  "name": "Golden Retriever Focus",
+  "description": "Sends only the focused application name to Golden Retriever for its opt-in desktop focus sense.",
+  "shell-version": ["45", "46", "47", "48", "49", "50", "51"],
+  "url": "https://github.com/vhidvz/golden-retriever",
+  "version": 1
+}
