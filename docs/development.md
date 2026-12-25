@@ -132,6 +132,27 @@ connection. A well-formed file makes a gateway **set up**, not connected. Reacha
 checked and shown separately. Credentials never go in this file. The superrepo's
 `contracts/` documents define what each field means.
 
+### Update settings
+
+Updates are manual (FR-UPD-1): the app never polls in the background and never installs
+silently. A feed is optional; without `updates.json` in the config folder Settings says no feed
+is set up. The file names the manifest and its detached minisign signature and the owner's
+public key:
+
+```json
+{
+  "manifest_url": "https://downloads.buddy.app/updates/latest.json",
+  "signature_url": "https://downloads.buddy.app/updates/latest.json.minisig",
+  "public_key": "<base64 minisign public key>"
+}
+```
+
+URLs follow the connection rules: HTTPS, or loopback HTTP for a local fixture; placeholder hosts
+are refused. The manifest is signed over its exact bytes. It names one asset per platform
+(`linux-x86_64`, `windows-x86_64`) with its URL, SHA-256, size and safe file name; a download is
+written beside its final name, checked against the signed size and checksum, and only then kept
+for the person to open. No feed, URL, key or installer is built into the repository.
+
 ## Test
 
 ```sh

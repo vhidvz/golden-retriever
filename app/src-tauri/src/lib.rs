@@ -32,6 +32,7 @@ mod spending;
 mod talk;
 mod tools;
 mod tray;
+mod update;
 mod watch;
 mod workflows;
 
@@ -78,6 +79,8 @@ pub struct AppState {
     pub reflection: reflection::ReflectionHost,
     /// The in-memory observer of accessible actions for routine shapes (D-066).
     pub watch: std::sync::Mutex<watch::Tracker>,
+    /// Update check state (FR-UPD-1): checked only when asked, never polled or installed silently.
+    pub updates: update::Updates,
     clock: Arc<dyn Clock>,
 }
 
@@ -107,6 +110,8 @@ impl AppState {
         store: Arc<dyn RefreshStore>,
     ) -> anyhow::Result<AppState> {
         let developer = session.is_some();
+        let update_file = paths.update_file();
+        let update_download_dir = paths.update_download_dir();
         let life = Arc::new(Life::open(&paths.database(), paths.data_dir.display().to_string())?);
         let senses = senses::SensesHost::new(Arc::clone(&life), Arc::new(senses::RealPlatform));
         let skills = skills::Skills::new(paths.data_dir.clone(), Arc::clone(&life) as Arc<dyn skills::UndoArchive>);
@@ -136,6 +141,7 @@ impl AppState {
             workflows: workflows::WorkflowsHost::new(),
             reflection: reflection::ReflectionHost::default(),
             watch: std::sync::Mutex::new(watch::Tracker::default()),
+            updates: update::Updates::new(env!("CARGO_PKG_VERSION"), update_file, update_download_dir),
             clock,
         })
     }
@@ -481,6 +487,10 @@ pub fn run() {
             set_language,
             set_show_desktop_dog,
             set_dog_monitor,
+            update::update_state,
+            update::update_check,
+            update::update_download,
+            update::update_open_installer,
             sign_in,
             sign_in_cancel,
             sign_out,

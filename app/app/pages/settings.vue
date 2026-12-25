@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, type Language, type MonitorOption, type SetupInfo } from "~/lib/api";
+import { api, errorCode, type Language, type MonitorOption, type SetupInfo, type UpdateView } from "~/lib/api";
 import { fill, formatNumber, isolate } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
@@ -14,6 +14,9 @@ const info = ref<SetupInfo | null>(null);
 const dogError = ref(false);
 const monitorError = ref(false);
 const monitors = computed(() => info.value?.monitors ?? []);
+const update = ref<UpdateView | null>(null);
+const updateBusy = ref(false);
+const updateError = ref<string | null>(null);
 
 /** The sentence for a known invalid reason; the raw reason code never reaches the person. */
 const paymentSetupDetail = computed(() => {
@@ -57,11 +60,61 @@ function monitorLabel(monitor: MonitorOption, index: number): string {
   });
 }
 
+function updateErrorText(): string {
+  const code = updateError.value ?? update.value?.error;
+  if (!code) return "";
+  return t.value.settings.updateErrors[code] ?? t.value.errors[code] ?? t.value.errors.internal ?? code;
+}
+
+async function checkUpdates(): Promise<void> {
+  if (updateBusy.value) return;
+  updateBusy.value = true;
+  updateError.value = null;
+  try {
+    update.value = await api.updateCheck();
+  } catch (error) {
+    updateError.value = errorCode(error);
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function downloadUpdate(): Promise<void> {
+  if (updateBusy.value) return;
+  updateBusy.value = true;
+  updateError.value = null;
+  try {
+    update.value = await api.updateDownload();
+  } catch (error) {
+    updateError.value = errorCode(error);
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
+async function openInstaller(): Promise<void> {
+  if (updateBusy.value) return;
+  updateBusy.value = true;
+  updateError.value = null;
+  try {
+    update.value = await api.updateOpenInstaller();
+  } catch (error) {
+    updateError.value = errorCode(error);
+  } finally {
+    updateBusy.value = false;
+  }
+}
+
 onMounted(() => {
   api
     .setupInfo()
     .then((value) => {
       info.value = value;
+    })
+    .catch(() => {});
+  Promise.resolve(api.updateState())
+    .then((value) => {
+      if (value) update.value = value;
     })
     .catch(() => {});
 });
@@ -107,6 +160,37 @@ onMounted(() => {
     <p v-if="monitorError" role="alert" class="warn small">{{ t.settings.desktopDogMonitorError }}</p>
     <p v-if="dogError" role="alert" class="warn small">{{ t.settings.desktopDogError }}</p>
     <p class="muted small">{{ t.settings.credits }}</p>
+  </section>
+
+  <section v-if="update" class="card">
+    <h2>{{ t.settings.updates }}</h2>
+    <p class="muted small">{{ fill(t.settings.updatesVersion, { version: isolate(update.current_version) }) }}</p>
+    <p class="muted small">{{ t.settings.updatesSetup[update.setup] ?? update.setup }}</p>
+    <div class="actions">
+      <button :disabled="updateBusy || update.state === 'checking' || update.state === 'downloading'" @click="checkUpdates">
+        {{ t.settings.updatesCheck }}
+      </button>
+      <button v-if="update.state === 'available'" :disabled="updateBusy" @click="downloadUpdate">
+        {{ t.settings.updatesDownload }}
+      </button>
+      <button v-if="update.state === 'downloaded'" :disabled="updateBusy" @click="openInstaller">
+        {{ t.settings.updatesOpen }}
+      </button>
+    </div>
+    <p v-if="update.state === 'up_to_date'" class="ok">
+      {{ fill(t.settings.updatesUpToDate, { version: isolate(update.latest_version ?? update.current_version) }) }}
+    </p>
+    <div v-if="update.state === 'available' || update.state === 'downloading'">
+      <p>{{ fill(t.settings.updatesAvailable, { version: isolate(update.latest_version ?? "") }) }}</p>
+      <p v-if="update.notes" class="muted small" dir="auto">{{ update.notes }}</p>
+      <p v-if="update.size" class="muted small">
+        {{ fill(t.settings.updatesSize, { size: formatNumber(lang, Math.max(1, Math.round(update.size / 1024))) }) }}
+      </p>
+    </div>
+    <p v-if="update.state === 'downloading'" class="muted small">{{ t.settings.updatesDownloading }}</p>
+    <p v-if="update.state === 'downloaded'" class="ok">{{ t.settings.updatesDownloaded }}</p>
+    <p v-if="updateErrorText()" role="alert" class="warn small">{{ updateErrorText() }}</p>
+    <p class="muted small">{{ t.settings.updatesHint }}</p>
   </section>
 
   <section v-if="info" class="card">

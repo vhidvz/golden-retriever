@@ -63,6 +63,16 @@ impl Paths {
         self.config_dir.join("mcp.json")
     }
 
+    /// The update feed settings (FR-UPD-1): manifest and signature URLs plus the minisign key.
+    pub fn update_file(&self) -> PathBuf {
+        self.config_dir.join("updates.json")
+    }
+
+    /// Where a verified installer download is kept until the person opens it.
+    pub fn update_download_dir(&self) -> PathBuf {
+        self.data_dir.join("updates")
+    }
+
     /// The connection settings file: an explicit test path, otherwise `BUDDY_GATEWAYS_FILE`,
     /// otherwise `<config>/gateways.json`.
     pub fn settings_file(&self) -> PathBuf {
@@ -97,7 +107,7 @@ fn transient_io(error: &io::Error) -> bool {
     error.kind() == io::ErrorKind::PermissionDenied || matches!(error.raw_os_error(), Some(32) | Some(33))
 }
 
-fn replace_with_retry(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
+pub(crate) fn replace_with_retry(from: &std::path::Path, to: &std::path::Path) -> io::Result<()> {
     match std::fs::rename(from, to) {
         Ok(()) => Ok(()),
         Err(e) if transient_io(&e) => {

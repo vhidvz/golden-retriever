@@ -11,6 +11,10 @@ const apiMock = vi.hoisted(() => ({
   setLanguage: vi.fn(),
   setShowDesktopDog: vi.fn(),
   setDogMonitor: vi.fn(),
+  updateState: vi.fn(),
+  updateCheck: vi.fn(),
+  updateDownload: vi.fn(),
+  updateOpenInstaller: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -22,6 +26,10 @@ vi.mock("~/lib/api", () => ({
     setLanguage: apiMock.setLanguage,
     setShowDesktopDog: apiMock.setShowDesktopDog,
     setDogMonitor: apiMock.setDogMonitor,
+    updateState: apiMock.updateState,
+    updateCheck: apiMock.updateCheck,
+    updateDownload: apiMock.updateDownload,
+    updateOpenInstaller: apiMock.updateOpenInstaller,
   },
   errorCode: () => "internal",
 }));
@@ -152,6 +160,64 @@ describe("Settings", () => {
     await flushPromises();
     expect(apiMock.setDogMonitor).toHaveBeenCalledWith("name:DP-2");
     expect((select.element as HTMLSelectElement).value).toBe("name:DP-2");
+    wrapper.unmount();
+  });
+
+  it("checks updates only on request and shows download then open", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "/home/owner/.config/buddy/settings.json",
+      settings_file_exists: true,
+      model_gateway: { state: "configured" },
+      payment_gateway: { state: "configured" },
+      identity: { state: "configured" },
+      language: "en",
+      show_desktop_dog: false,
+    });
+    const idle = {
+      current_version: "0.1.0",
+      setup: "set_up",
+      state: "idle",
+      latest_version: null,
+      notes: null,
+      file: null,
+      size: null,
+      error: null,
+      installer_path: null,
+    };
+    apiMock.updateState.mockResolvedValue(idle);
+    apiMock.updateCheck.mockResolvedValue({
+      ...idle,
+      state: "available",
+      latest_version: "0.2.0",
+      notes: "A calmer dog.",
+      file: "GoldenRetriever_0.2.0_amd64.deb",
+      size: 5120,
+    });
+    apiMock.updateDownload.mockResolvedValue({ ...idle, state: "downloaded", installer_path: "/tmp/update.deb" });
+    apiMock.updateOpenInstaller.mockResolvedValue({ ...idle, state: "downloaded", installer_path: "/tmp/update.deb" });
+    const wrapper = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = wrapper.findAll("button[role='radio']").find((r) => r.text() === "English");
+    await en!.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.updateCheck).not.toHaveBeenCalled();
+    const findButton = (text: string) => wrapper.findAll("button").find((b) => b.text() === text)!;
+    await findButton("Check for updates").trigger("click");
+    await flushPromises();
+    expect(apiMock.updateCheck).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("0.2.0");
+    expect(wrapper.text()).toContain("is available.");
+    expect(wrapper.text()).toContain("A calmer dog.");
+
+    await findButton("Download installer").trigger("click");
+    await flushPromises();
+    expect(apiMock.updateDownload).toHaveBeenCalledTimes(1);
+    expect(wrapper.text()).toContain("Downloaded and verified. Open it to install.");
+
+    await findButton("Open installer").trigger("click");
+    await flushPromises();
+    expect(apiMock.updateOpenInstaller).toHaveBeenCalledTimes(1);
     wrapper.unmount();
   });
 });

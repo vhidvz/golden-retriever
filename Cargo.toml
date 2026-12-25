@@ -56,6 +56,8 @@ cpal = "0.18.2"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
 hmac = "0.13.0"
 sha2 = "0.11.3"
+# Update manifests are signed with minisign (FR-UPD-1): zero-dependency Ed25519 verification.
+minisign-verify = "0.3.0"
 
 buddy-core = { path = "crates/buddy-core" }
 buddy-account = { path = "crates/buddy-account" }

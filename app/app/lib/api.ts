@@ -834,6 +834,18 @@ export interface AccountOverview {
   attempts: Attempt[];
 }
 
+export interface UpdateView {
+  current_version: string;
+  setup: "not_set_up" | "invalid" | "set_up" | string;
+  state: "idle" | "checking" | "up_to_date" | "available" | "downloading" | "downloaded" | "error" | string;
+  latest_version: string | null;
+  notes: string | null;
+  file: string | null;
+  size: number | null;
+  error: string | null;
+  installer_path: string | null;
+}
+
 export interface MonitorOption {
   id: string;
   name: string | null;
@@ -1016,4 +1028,8 @@ export const api = {
   setLanguage: (language: Language) => invoke<void>("set_language", { language }),
   setShowDesktopDog: (on: boolean) => invoke<boolean>("set_show_desktop_dog", { on }),
   setDogMonitor: (monitor: string) => invoke<string>("set_dog_monitor", { monitor }),
+  updateState: () => invoke<UpdateView>("update_state"),
+  updateCheck: () => invoke<UpdateView>("update_check"),
+  updateDownload: () => invoke<UpdateView>("update_download"),
+  updateOpenInstaller: () => invoke<UpdateView>("update_open_installer"),
 };
