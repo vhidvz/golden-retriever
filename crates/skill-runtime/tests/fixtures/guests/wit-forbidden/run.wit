@@ -1,0 +1,13 @@
+package evil:extra@1.0.0;
+
+/// A tiny forbidden-import fixture: a component that imports an interface outside the
+/// `buddy:skill` world. The runtime must refuse it with `runtime_import_refused` before linking
+/// or running anything.
+interface ping {
+  ping: func() -> u64;
+}
+
+world run {
+  import ping;
+  export run: func(input: string) -> string;
+}

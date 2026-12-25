@@ -1,0 +1,18 @@
+[package]
+name = "skill-runtime"
+description = "In-process capability sandbox for executable marketplace skill components."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+gateway-marketplace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# Pinned exactly: 52.0.1 requires Rust 1.98 while the workspace floor is 1.97. Default features
+# are disabled; cache, wat, profiling, coredump, debug builtins, GC and threads stay out.
+wasmtime = { version = "=51.0.1", default-features = false, features = ["runtime", "std", "cranelift", "component-model"] }
+
+[dev-dependencies]
+sha2.workspace = true
