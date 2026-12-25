@@ -112,11 +112,13 @@ onMounted(() => {
       info.value = value;
     })
     .catch(() => {});
-  Promise.resolve(api.updateState())
-    .then((value) => {
-      if (value) update.value = value;
-    })
-    .catch(() => {});
+  if (typeof api.updateState === "function") {
+    Promise.resolve(api.updateState())
+      .then((value) => {
+        if (value) update.value = value;
+      })
+      .catch(() => {});
+  }
 });
 </script>
 
