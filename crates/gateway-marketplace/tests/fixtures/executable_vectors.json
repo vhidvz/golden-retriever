@@ -1,0 +1,3148 @@
+{
+  "skill_id": "notes-summary",
+  "component_hex": "0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+  "component_sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+  "component_size": 39,
+  "manifest": {
+    "manifest_version": 2,
+    "runtime": "wasm-component",
+    "skill_id": "notes-summary",
+    "entry": "summarize",
+    "permissions": [
+      "files.read",
+      "notify"
+    ],
+    "limits": {
+      "timeout_ms": 10000,
+      "memory_mib": 64,
+      "output_bytes": 65536
+    },
+    "actions": [
+      {
+        "id": "summarize",
+        "label": {
+          "en": "Summarize a file",
+          "fa": "خلاصه کردن یک فایل"
+        },
+        "inputs": [
+          {
+            "id": "path",
+            "label": {
+              "en": "File",
+              "fa": "فایل"
+            },
+            "kind": "text",
+            "required": true,
+            "max_chars": 500
+          },
+          {
+            "id": "mode",
+            "label": {
+              "en": "Mode",
+              "fa": "حالت"
+            },
+            "kind": "choice",
+            "required": false,
+            "values": [
+              "short",
+              "detailed"
+            ]
+          }
+        ]
+      }
+    ],
+    "component": {
+      "format": "gr-wasm-component-v1",
+      "world": "buddy:skill/run@1.0.0",
+      "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+      "size": 39
+    }
+  },
+  "header_json": "{\"actions\":[{\"id\":\"summarize\",\"inputs\":[{\"id\":\"path\",\"kind\":\"text\",\"label\":{\"en\":\"File\",\"fa\":\"فایل\"},\"max_chars\":500,\"required\":true},{\"id\":\"mode\",\"kind\":\"choice\",\"label\":{\"en\":\"Mode\",\"fa\":\"حالت\"},\"required\":false,\"values\":[\"short\",\"detailed\"]}],\"label\":{\"en\":\"Summarize a file\",\"fa\":\"خلاصه کردن یک فایل\"}}],\"component\":{\"format\":\"gr-wasm-component-v1\",\"sha256\":\"8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a\",\"size\":39,\"world\":\"buddy:skill/run@1.0.0\"},\"entry\":\"summarize\",\"limits\":{\"memory_mib\":64,\"output_bytes\":65536,\"timeout_ms\":10000},\"manifest_version\":2,\"permissions\":[\"files.read\",\"notify\"],\"runtime\":\"wasm-component\",\"skill_id\":\"notes-summary\"}",
+  "container_hex": "4752534b3200000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+  "valid_defaults_manifest": {
+    "manifest_version": 2,
+    "runtime": "wasm-component",
+    "skill_id": "notes-summary",
+    "entry": "summarize",
+    "permissions": [
+      "notify"
+    ],
+    "actions": [
+      {
+        "id": "summarize",
+        "label": {
+          "en": "Summarize a file",
+          "fa": "خلاصه کردن یک فایل"
+        },
+        "inputs": []
+      }
+    ],
+    "component": {
+      "format": "gr-wasm-component-v1",
+      "world": "buddy:skill/run@1.0.0",
+      "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+      "size": 39
+    }
+  },
+  "invalid_manifests": {
+    "unknown_field": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        },
+        "script": "echo no"
+      },
+      "error": "artifact_invalid",
+      "variant": "UnknownField"
+    },
+    "bad_version": {
+      "manifest": {
+        "manifest_version": 3,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "manifest_version_unsupported",
+      "variant": "UnsupportedVersion"
+    },
+    "bad_runtime": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "native",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "runtime_unavailable",
+      "variant": "UnsupportedRuntime"
+    },
+    "bad_permission": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "shell.exec"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "permission_unknown",
+      "variant": "UnknownPermission"
+    },
+    "duplicate_permission": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "files.read"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "permission_not_declared",
+      "variant": "DuplicatePermission"
+    },
+    "timeout_too_low": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 499,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "timeout_too_high": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 60001,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "memory_too_low": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 15,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "memory_too_high": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 129,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "output_too_low": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 1023
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "output_too_high": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65537
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "LimitOutOfBounds"
+    },
+    "unknown_limit_field": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536,
+          "cpu_millis": 1000
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "UnknownField"
+    },
+    "wrong_world": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/other@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidComponent"
+    },
+    "wrong_format": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v2",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidComponent"
+    },
+    "bad_sha_short": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "abc",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidSha256"
+    },
+    "bad_sha_uppercase": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854BA2D61BF9D1861A92A160C251B0411B6C7CADC2B22A075A049BFBF53810A",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidSha256"
+    },
+    "size_zero": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 0
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidComponentSize"
+    },
+    "size_over_four_mib": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 4194305
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidComponentSize"
+    },
+    "too_many_actions": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          },
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "TooManyActions"
+    },
+    "empty_actions": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "TooManyActions"
+    },
+    "too_many_inputs": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "field-0",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-1",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-2",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-3",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-4",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-5",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-6",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-7",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-8",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-9",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-10",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-11",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-12",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-13",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-14",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-15",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              },
+              {
+                "id": "field-16",
+                "label": {
+                  "en": "Field",
+                  "fa": "فیلد"
+                },
+                "kind": "text",
+                "required": false,
+                "max_chars": 10
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "TooManyInputs"
+    },
+    "unknown_entry": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "missing",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "UnknownEntry"
+    },
+    "bad_input_kind": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "file",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidInput"
+    },
+    "max_chars_too_high": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 2001
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidInput"
+    },
+    "max_chars_zero": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 0
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidInput"
+    },
+    "choice_too_many_values": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "value-0",
+                  "value-1",
+                  "value-2",
+                  "value-3",
+                  "value-4",
+                  "value-5",
+                  "value-6",
+                  "value-7",
+                  "value-8",
+                  "value-9",
+                  "value-10",
+                  "value-11",
+                  "value-12",
+                  "value-13",
+                  "value-14",
+                  "value-15",
+                  "value-16"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidInput"
+    },
+    "bad_label_missing_fa": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidText"
+    },
+    "bad_skill_id_empty": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": " ",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_skill_mismatch",
+      "variant": "InvalidSkillId"
+    },
+    "input_unknown_field": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500,
+                "default": "x"
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidInput"
+    },
+    "action_unknown_field": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ],
+            "steps": []
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "InvalidAction"
+    },
+    "component_unknown_field": {
+      "manifest": {
+        "manifest_version": 2,
+        "runtime": "wasm-component",
+        "skill_id": "notes-summary",
+        "entry": "summarize",
+        "permissions": [
+          "files.read",
+          "notify"
+        ],
+        "limits": {
+          "timeout_ms": 10000,
+          "memory_mib": 64,
+          "output_bytes": 65536
+        },
+        "actions": [
+          {
+            "id": "summarize",
+            "label": {
+              "en": "Summarize a file",
+              "fa": "خلاصه کردن یک فایل"
+            },
+            "inputs": [
+              {
+                "id": "path",
+                "label": {
+                  "en": "File",
+                  "fa": "فایل"
+                },
+                "kind": "text",
+                "required": true,
+                "max_chars": 500
+              },
+              {
+                "id": "mode",
+                "label": {
+                  "en": "Mode",
+                  "fa": "حالت"
+                },
+                "kind": "choice",
+                "required": false,
+                "values": [
+                  "short",
+                  "detailed"
+                ]
+              }
+            ]
+          }
+        ],
+        "component": {
+          "format": "gr-wasm-component-v1",
+          "world": "buddy:skill/run@1.0.0",
+          "sha256": "8854ba2d61bf9d1861a92a160c251b0411b6c7cadc2b22a075a049bfbf53810a",
+          "size": 39,
+          "exports": []
+        }
+      },
+      "error": "artifact_invalid",
+      "variant": "UnknownField"
+    }
+  },
+  "invalid_containers": {
+    "too_short": {
+      "container_hex": "4752534b32",
+      "error": "skill_invalid",
+      "variant": "ContainerTooShort"
+    },
+    "bad_magic": {
+      "container_hex": "4752534b3100000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "skill_invalid",
+      "variant": "ContainerMagic"
+    },
+    "header_too_large": {
+      "container_hex": "4752534b320000004001",
+      "error": "skill_invalid",
+      "variant": "HeaderTooLarge"
+    },
+    "header_length_truncated": {
+      "container_hex": "4752534b3200000003e87b7d",
+      "error": "skill_invalid",
+      "variant": "HeaderLength"
+    },
+    "header_not_json": {
+      "container_hex": "4752534b3200000000086e6f74206a736f6e0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "skill_invalid",
+      "variant": "HeaderInvalid"
+    },
+    "header_unknown_field": {
+      "container_hex": "4752534b3200000002ca7b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736372697074223a226563686f206e6f222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "skill_invalid",
+      "variant": "HeaderInvalid"
+    },
+    "header_duplicate_key": {
+      "container_hex": "4752534b3200000002cc7b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "skill_invalid",
+      "variant": "HeaderInvalid"
+    },
+    "header_manifest_mismatch": {
+      "container_hex": "4752534b3200000002b67b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a393030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "skill_invalid",
+      "variant": "HeaderMismatch"
+    },
+    "permission_not_declared": {
+      "container_hex": "4752534b3200000002c57b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679222c2266696c65732e7772697465225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "permission_not_declared",
+      "variant": "PermissionNotDeclared"
+    },
+    "skill_id_mismatch": {
+      "container_hex": "4752534b3200000002b57b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226f746865722d736b696c6c227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7631",
+      "error": "artifact_skill_mismatch",
+      "variant": "SkillMismatch"
+    },
+    "component_hash_mismatch": {
+      "container_hex": "4752534b3200000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d7630",
+      "error": "skill_invalid",
+      "variant": "ComponentHashMismatch"
+    },
+    "component_size_short": {
+      "container_hex": "4752534b3200000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d76",
+      "error": "skill_invalid",
+      "variant": "ComponentSizeMismatch"
+    },
+    "trailing_bytes": {
+      "container_hex": "4752534b3200000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d0061736d01000000736b696c6c2d746f6f6c2d666978747572652d636f6d706f6e656e742d763100",
+      "error": "skill_invalid",
+      "variant": "TrailingBytes"
+    },
+    "empty_component_with_size": {
+      "container_hex": "4752534b3200000002b77b22616374696f6e73223a5b7b226964223a2273756d6d6172697a65222c22696e70757473223a5b7b226964223a2270617468222c226b696e64223a2274657874222c226c6162656c223a7b22656e223a2246696c65222c226661223a22d981d8a7db8cd984227d2c226d61785f6368617273223a3530302c227265717569726564223a747275657d2c7b226964223a226d6f6465222c226b696e64223a2263686f696365222c226c6162656c223a7b22656e223a224d6f6465222c226661223a22d8add8a7d984d8aa227d2c227265717569726564223a66616c73652c2276616c756573223a5b2273686f7274222c2264657461696c6564225d7d5d2c226c6162656c223a7b22656e223a2253756d6d6172697a6520612066696c65222c226661223a22d8aed984d8a7d8b5d98720daa9d8b1d8afd98620db8cdaa920d981d8a7db8cd984227d7d5d2c22636f6d706f6e656e74223a7b22666f726d6174223a2267722d7761736d2d636f6d706f6e656e742d7631222c22736861323536223a2238383534626132643631626639643138363161393261313630633235316230343131623663376361646332623232613037356130343962666266353338313061222c2273697a65223a33392c22776f726c64223a2262756464793a736b696c6c2f72756e40312e302e30227d2c22656e747279223a2273756d6d6172697a65222c226c696d697473223a7b226d656d6f72795f6d6962223a36342c226f75747075745f6279746573223a36353533362c2274696d656f75745f6d73223a31303030307d2c226d616e69666573745f76657273696f6e223a322c227065726d697373696f6e73223a5b2266696c65732e72656164222c226e6f74696679225d2c2272756e74696d65223a227761736d2d636f6d706f6e656e74222c22736b696c6c5f6964223a226e6f7465732d73756d6d617279227d",
+      "error": "skill_invalid",
+      "variant": "ComponentSizeMismatch"
+    }
+  }
+}

@@ -100,6 +100,24 @@ vectors. Tests cover valid decrypt, wrong device key, tampered ciphertext/tag, w
 signature/manifest/version/skill/hash, malformed input, canonical Unicode JSON and redacted
 `Debug`.
 
+## Executable skills (manifest version 2, phase 1)
+
+`src/executable.rs` adds the strict `manifest_version: 2` manifest and `GRSK2\0` container
+parser/validator from the executable skill sandbox design (2026-12-25). Declarative version 1
+in `src/artifact.rs` is unchanged. Public API: `parse_executable_manifest`,
+`parse_executable_manifest_value`, `ExecutableManifest::validate`, `::canonical_json`,
+`::validate_for_listing`, `verify_component_bytes`, `build_executable_container`,
+`parse_executable_container` (takes decrypted container bytes, the signed listing manifest
+`Value` and the expected skill id; call it after signature/hash verification), and
+`ExecutableContainer` whose component bytes are zeroized on drop and redacted from `Debug`.
+Stable error codes live in `ExecutableError::code` (`artifact_invalid`,
+`manifest_version_unsupported`, `runtime_unavailable`, `permission_unknown`,
+`permission_not_declared`, `artifact_skill_mismatch`, `skill_invalid`, `manifest_invalid`).
+JSON objects are parsed without duplicate keys. The container header must parse as the strict
+manifest and equal the signed listing manifest; `pack` emits it compact with sorted keys.
+Test vectors are in `tests/fixtures/executable_vectors.json` with the negative controls in
+`tests/executable.rs`.
+
 ## Remaining
 
 - **T8.2b/T8.4**: manifest/action vocabulary and local execution/permission checks (T8.4).

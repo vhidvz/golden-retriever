@@ -15,6 +15,7 @@ pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod error;
+pub mod executable;
 pub mod wire;
 
 pub use artifact::{
@@ -28,6 +29,14 @@ pub use crypto::{
     decrypt_version, unwrap_content_key, unwrap_wrapped_key, verify_artifact, verify_version, verify_version_signature,
 };
 pub use error::{ErrorKind, MarketplaceError};
+pub use executable::{
+    COMPONENT_FORMAT, COMPONENT_WORLD, CONTAINER_MAGIC, ComponentDescriptor, DEFAULT_MEMORY_MIB, DEFAULT_OUTPUT_BYTES, DEFAULT_TIMEOUT_MS,
+    EXECUTABLE_MANIFEST_VERSION, EXECUTABLE_RUNTIME, ExecutableAction, ExecutableContainer, ExecutableError, ExecutableInput, ExecutableInputKind,
+    ExecutableLimits, ExecutableManifest, HEADER_LENGTH_BYTES, HostCeilings, MAX_CHOICE_VALUES, MAX_COMPONENT_BYTES, MAX_EXEC_ACTIONS,
+    MAX_EXEC_INPUTS, MAX_HEADER_BYTES, MAX_INPUT_CHARS, MAX_MEMORY_MIB, MAX_OUTPUT_BYTES, MAX_TIMEOUT_MS, MIN_MEMORY_MIB, MIN_OUTPUT_BYTES,
+    MIN_TIMEOUT_MS, build_executable_container, parse_executable_container, parse_executable_manifest, parse_executable_manifest_value,
+    verify_component_bytes,
+};
 pub use wire::{
     ApplicationStatus, CatalogRow, Device, DeviceStatus, Earnings, EarningsPublisher, EncryptionInfo, Entitlement, EntitlementKind, EntitlementState,
     ErrorEnvelope, ErrorMetadata, ErrorObject, KycStatus, ListingDetail, Payout, PayoutStatus, Pricing, Publisher, PublisherApplication,

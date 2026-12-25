@@ -1,0 +1,16 @@
+[package]
+name = "skill-tool"
+description = "Publisher tool for executable marketplace skills: validate manifests and pack/check GRSK2 containers."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "skill-tool"
+path = "src/main.rs"
+
+[dependencies]
+gateway-marketplace.workspace = true
+serde_json.workspace = true
+sha2.workspace = true

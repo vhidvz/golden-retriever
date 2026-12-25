@@ -12,6 +12,7 @@ members = [
     "crates/gateway-payments",
     "crates/gateway-sim",
     "crates/http-stub",
+    "crates/skill-tool",
     "app/src-tauri",
 ]
 resolver = "3"

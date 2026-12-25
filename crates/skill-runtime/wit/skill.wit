@@ -1,0 +1,86 @@
+package buddy:skill@1.0.0;
+
+/// Shared types for the executable skill world.
+interface types {
+  /// A stable capability failure code. The host never returns raw system errors or paths.
+  record capability-error {
+    code: string,
+  }
+
+  /// An accessibility target identified by the approved control locator.
+  record control-target {
+    app: string,
+    frame: string,
+    role: string,
+    name: string,
+  }
+
+  /// The bounded UTF-8 text read from an approved folder.
+  record read-result {
+    path: string,
+    contents: string,
+  }
+}
+
+/// In-app notice only; plain text, at most 500 characters, at most 8 per run.
+/// Permission: notify.
+interface notify {
+  use types.{capability-error};
+
+  notify: func(message: string) -> result<_, capability-error>;
+}
+
+/// Launch a known application by id; no argv and no shell.
+/// Permission: apps.open.
+interface apps {
+  use types.{capability-error};
+
+  open-app: func(app: string) -> result<_, capability-error>;
+}
+
+/// Accessibility actions through the existing validation, password-role refusal and target
+/// classifier. Permissions: accessibility.activate and accessibility.type.
+interface accessibility {
+  use types.{capability-error, control-target};
+
+  activate-control: func(target: control-target) -> result<_, capability-error>;
+
+  /// Type the person's Run-form value for `field-id`; the guest never supplies the text.
+  type-text: func(target: control-target, field-id: string) -> result<_, capability-error>;
+}
+
+/// Start an existing saved workflow by name only.
+/// Permission: workflows.run.
+interface workflows {
+  use types.{capability-error};
+
+  run-workflow: func(name: string) -> result<_, capability-error>;
+}
+
+/// Approved-folder file access only; paths are canonicalized by the host.
+/// Permissions: files.read and files.write.
+interface files {
+  use types.{capability-error, read-result};
+
+  /// Read UTF-8 text inside an approved folder; at most 20,000 bytes per call and 128 KiB per run.
+  read-file: func(path: string) -> result<read-result, capability-error>;
+
+  /// Atomically write UTF-8 text inside an approved folder after approval; at most 64 KiB.
+  write-file: func(path: string, contents: string) -> result<_, capability-error>;
+}
+
+/// The world every executable skill exports.
+world run {
+  /// Receives the JSON request `{"action": "<action-id>", "inputs": {"<input-id>": "<value>"}}`
+  /// and returns the JSON result
+  /// `{"ok": true, "message"?: {"en": "...", "fa": "..."}, "data"?: "<bounded text>"}`
+  /// or `{"ok": false, "code": "<stable code>", "message"?: {"en": "...", "fa": "..."}}`.
+  /// Output is bounded by the manifest's `output_bytes`; the host strips control sequences.
+  export run: func(input: string) -> string;
+
+  import notify;
+  import apps;
+  import accessibility;
+  import workflows;
+  import files;
+}
