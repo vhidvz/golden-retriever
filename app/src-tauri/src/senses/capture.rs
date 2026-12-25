@@ -381,7 +381,9 @@ mod focus_helper {
                     if app.chars().count() <= 200 && !app.chars().any(char::is_control) {
                         *FOCUS.lock().unwrap_or_else(|p| p.into_inner()) = Some((app, pid));
                     }
-                    let _ = conn.channel().send(msg.method_return());
+                    if !msg.get_no_reply() {
+                        let _ = conn.channel().send(msg.method_return());
+                    }
                     true
                 });
                 if registered.is_err() {
