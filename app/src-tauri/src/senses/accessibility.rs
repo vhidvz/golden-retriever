@@ -47,6 +47,20 @@ pub struct ControlOutcome {
 
 pub type AccessResult<T> = Result<T, &'static str>;
 
+/// The focused application through the accessibility tree, used as the Wayland-native focus
+/// fallback only while the accessibility sense is on. Other platforms already have a focus
+/// source, so this returns `None` there.
+pub fn focused_app() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        platform::focused_app()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 /// A control's role as the semantic vocabulary names it. OS role names vary ("push button",
 /// "text box", "check box"); the workflow steps use one plain name per kind.
 pub fn normalise_role(raw: &str) -> String {

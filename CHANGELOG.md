@@ -113,6 +113,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - On Wayland, compositors that support layer-shell now place him along the bottom of the chosen screen. @vhidvz
 - Settings checks for updates only when pressed, verifies the signed manifest and checksum, and opens the installer. @vhidvz
 - Models sets up a pinned local runtime, accepts licences, downloads models and removes them only on confirmation. @vhidvz
+- On Wayland, the focused-app sense falls back to the accessibility tree while that sense is on. @vhidvz
 - Apps connected through a local MCP server now start on Windows. @vhidvz
 - His paws and his raised tail are no longer cut off at the edge of his strip, and he finishes what he began. @vhidvz
 - His last minutes are kept when you sign out, restart or shut down without choosing Quit. @vhidvz

@@ -572,9 +572,15 @@ pub async fn focus_loop(state: Arc<AppState>, handle: AppHandle) {
         tokio::time::sleep(Duration::from_millis(1000)).await;
         let settings = state.life.settings();
         let allowed = !settings.privacy_mode && settings.senses.desktop;
+        let accessibility_fallback = settings.senses.accessibility && !settings.privacy_mode;
         let (app, fullscreen) = if allowed {
             let platform = state.senses.platform();
-            tokio::task::spawn_blocking(move || (platform.focus_app(), platform.fullscreen())).await.unwrap_or((None, None))
+            tokio::task::spawn_blocking(move || {
+                let app = platform.focus_app().or_else(|| if accessibility_fallback { super::accessibility::focused_app() } else { None });
+                (app, platform.fullscreen())
+            })
+            .await
+            .unwrap_or((None, None))
         } else {
             last_fullscreen = None;
             (None, None)

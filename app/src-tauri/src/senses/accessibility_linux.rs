@@ -299,6 +299,27 @@ fn focused_node(bus: &Bus, root: &Node, check: super::Check<'_>) -> AccessResult
     Ok(None)
 }
 
+/// The application owning the focused accessible control, found through AT-SPI alone. Used as
+/// the Wayland-native focus fallback when the desktop focus sense is on and the accessibility
+/// sense is on; sensitive applications are skipped before their name leaves this function.
+fn focused_app_in(bus: &Bus, check: super::Check<'_>) -> AccessResult<Option<String>> {
+    for (root, name) in app_roots(bus)? {
+        check()?;
+        if guard_target(&name, "").is_err() {
+            continue;
+        }
+        if focused_node(bus, &root, check)?.is_some() {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
+}
+
+/// The focused application through AT-SPI when the X11 focus source is unavailable.
+pub fn focused_app() -> Option<String> {
+    with_bus(|bus| focused_app_in(bus, &|| Ok(()))).ok().flatten()
+}
+
 pub fn available() -> bool {
     let registry = Node { dest: "org.a11y.atspi.Registry".into(), path: "/org/a11y/atspi/accessible/root".into() };
     with_bus(|bus| children(bus, &registry).map(|_| ())).is_ok()
@@ -306,20 +327,32 @@ pub fn available() -> bool {
 
 pub fn focused_control(read_text_value: bool, check: super::Check<'_>) -> AccessResult<Option<AccessibleControl>> {
     check()?;
-    let Some(foreground) = capture::foreground() else { return Ok(None) };
-    guard_target(&foreground.app, &foreground.title)?;
     let control = with_bus(|bus| {
-        let Some(root) = find_app(bus, &foreground.app)? else { return Ok(None) };
+        // X11/XWayland gives the foreground window; on a Wayland-native session the same
+        // AT-SPI tree supplies the focused application as the opt-in fallback.
+        let (app, title) = match capture::foreground() {
+            Some(foreground) => (foreground.app, foreground.title),
+            None => {
+                let Some(app) = focused_app_in(bus, check)? else { return Ok(None) };
+                (app, String::new())
+            }
+        };
+        guard_target(&app, &title)?;
+        let Some(root) = find_app(bus, &app)? else { return Ok(None) };
         let Some((node, frame)) = focused_node(bus, &root, check)? else { return Ok(None) };
-        let frame = if frame.is_empty() { foreground.title.clone() } else { frame };
-        Ok(Some(control_from(bus, &node, &foreground.app, &frame, read_text_value)))
+        let frame = if frame.is_empty() { title } else { frame };
+        Ok(Some(control_from(bus, &node, &app, &frame, read_text_value)))
     })?;
     check()?;
     // Focus may have moved while the tree was read; attribute it only while the same allowed
     // application is still in front.
-    let Some(now) = capture::foreground() else { return Ok(None) };
-    guard_target(&now.app, &now.title)?;
-    Ok(control.filter(|control| app_matches(&control.app, &now.app)))
+    let now = match capture::foreground() {
+        Some(foreground) => Some((foreground.app, foreground.title)),
+        None => focused_app().map(|app| (app, String::new())),
+    };
+    let Some((app, title)) = now else { return Ok(None) };
+    guard_target(&app, &title)?;
+    Ok(control.filter(|control| app_matches(&control.app, &app)))
 }
 
 fn foreground_check(target: &ControlTarget) -> AccessResult<()> {
