@@ -11,6 +11,7 @@ use crate::perception::{CONTEXT_TTL_SECS, ContextReport, Stimulus};
 use crate::personality::{Personality, drift};
 use crate::proto::StateMsg;
 use crate::rng::Rng;
+use crate::signals::{CoarseStep, LearnedShape, SignalAnswer, SignalPatterns};
 use crate::training::{Response, Training};
 use crate::workflow::{ActionRecording, Recording, Workflow, WorkflowStep, Workflows};
 use anyhow::{Result, bail};
@@ -178,6 +179,10 @@ pub struct Mind {
     pub water_out: bool,
     /// Recurring sequences of applications he has noticed.
     pub patterns: Patterns,
+    /// Content-free shapes learned from coarse desktop signals (OQ-32). Older minds load
+    /// with no shapes and an empty live buffer.
+    #[serde(default)]
+    pub signal_patterns: SignalPatterns,
     /// Application routines recorded explicitly by the user.
     pub workflows: Workflows,
     /// What words mean to him.
@@ -289,6 +294,7 @@ pub struct Sim {
 
     // What his senses currently tell him.
     patterns: Patterns,
+    signal_patterns: SignalPatterns,
     workflows: Workflows,
     recording: Option<Recording>,
     action_recording: Option<ActionRecording>,
@@ -370,6 +376,7 @@ impl Sim {
             loud_sounds: VecDeque::new(),
             last_glance: 0.0,
             patterns: mind.patterns,
+            signal_patterns: mind.signal_patterns,
             workflows: mind.workflows,
             recording: None,
             action_recording: None,
@@ -537,6 +544,7 @@ impl Sim {
             food_out: self.food_out,
             water_out: self.water_out,
             patterns: self.patterns.clone(),
+            signal_patterns: self.signal_patterns.clone(),
             workflows: self.workflows.clone(),
             training: self.training.clone(),
         }
@@ -572,6 +580,82 @@ impl Sim {
     /// Takes a standing answer back. True when one was there.
     pub fn clear_habit_answer(&mut self, key: &str) -> bool {
         self.patterns.clear_answer(key)
+    }
+
+    /// Observes one coarse, content-free signal step under the sense and privacy gates.
+    /// Returns a journal note when the sequence first becomes a habit (five times on two
+    /// days); a paused or refused step is dropped and clears the live buffer.
+    pub fn observe_signal(&mut self, step: CoarseStep, now: f64) -> Vec<Output> {
+        let sense = step.required_sense();
+        if self.settings.privacy_mode || self.settings.senses.get(sense) != Some(true) {
+            self.signal_patterns.pause();
+            return Vec::new();
+        }
+        if let Some(learned) = self.signal_patterns.observe(step, now) {
+            self.out.push(journal(
+                "signal_shape_noticed",
+                json!({
+                    "steps": learned.steps.len(),
+                    "times": learned.times,
+                    "days": learned.days,
+                    "safe_reversible": learned.safe_reversible,
+                }),
+            ));
+            if self.activity != Activity::Sleep {
+                self.mood.lift(0.03, 0.08);
+                self.look("screen", 2.0, now);
+            }
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// Forgets the live signal sequence when a listener stops or privacy turns on. Learned
+    /// shapes and standing answers stay.
+    pub fn pause_signals(&mut self) {
+        self.signal_patterns.pause();
+    }
+
+    /// Every content-free shape he has noticed, most frequent first.
+    pub fn signal_learned(&self) -> Vec<LearnedShape> {
+        self.signal_patterns.learned()
+    }
+
+    /// Every shape with a standing answer, for the Senses page and revocation.
+    pub fn signal_answers(&self) -> Vec<SignalAnswer> {
+        self.signal_patterns.answers()
+    }
+
+    pub fn tracked_signals(&self) -> usize {
+        self.signal_patterns.tracked()
+    }
+
+    pub fn signal_shape_exists(&self, key: &str) -> bool {
+        self.signal_patterns.shape(key).is_some()
+    }
+
+    /// Records the person's answer about a signal shape. Only safe reversible habits with a
+    /// standing yes and no refusal may run without a card.
+    pub fn answer_signal(&mut self, key: &str, answer: Answer, now: f64) -> Vec<Output> {
+        if self.signal_patterns.shape(key).is_none() {
+            return Vec::new();
+        }
+        self.signal_patterns.answer(key, answer);
+        self.out.push(journal("signal_answer_answered", json!({ "key": key, "answer": format!("{answer:?}").to_lowercase() })));
+        if matches!(answer, Answer::Yes | Answer::Always) {
+            self.look("you", 2.5, now);
+        }
+        std::mem::take(&mut self.out)
+    }
+
+    /// Takes a standing answer or "never" back. True when one was there.
+    pub fn revoke_signal_answer(&mut self, key: &str) -> bool {
+        self.signal_patterns.revoke(key)
+    }
+
+    /// Whether a standing yes covers running this learned shape without asking. The skill
+    /// policy remains final; unsafe shapes always ask.
+    pub fn signal_may_auto_run(&self, key: &str) -> bool {
+        self.signal_patterns.may_auto_run(key)
     }
 
     pub fn body(&self) -> Body {
@@ -1103,6 +1187,7 @@ impl Sim {
                     self.settings.privacy_mode = on;
                     if on {
                         self.patterns.pause();
+                        self.signal_patterns.pause();
                         // FR-SENSE-7: privacy mode clears the context note and the glance.
                         self.clear_observations();
                     }
@@ -1209,6 +1294,9 @@ impl Sim {
                 if self.settings.senses.set(&source, on) {
                     if source == "desktop" && !on {
                         self.patterns.pause();
+                    }
+                    if (source == "desktop" || source == "accessibility") && !on {
+                        self.signal_patterns.pause();
                     }
                     self.out.push(journal("sense", json!({ "source": source, "on": on })));
                 }
@@ -1683,6 +1771,7 @@ impl Sim {
         self.typing = None;
         self.context_note = None;
         self.typing_look_pending = false;
+        self.signal_patterns.pause();
     }
 
     /// Forgets the context note and the typing signal, when the context sense or the desktop
@@ -2797,5 +2886,184 @@ mod tests {
         assert!(failed.iter().any(|output| matches!(output, Output::Look { at: "down", secs } if *secs > 0.0)), "{failed:?}");
         assert!(s.mood.valence <= before, "a failure is felt slightly, never pressed");
         assert!(s.snapshot(1.2).confusion < 0.1, "a failed action is not the puzzled head tilt");
+    }
+
+    fn learn_signal_habit(s: &mut Sim, steps: &[CoarseStep], start: f64) -> String {
+        let mut learned = false;
+        for occurrence in 0..5u32 {
+            let day = if occurrence == 4 { 86_400.0 } else { 0.0 };
+            let base = start + day + f64::from(occurrence) * 300.0;
+            for (index, step) in steps.iter().enumerate() {
+                if s.observe_signal(step.clone(), base + index as f64)
+                    .iter()
+                    .any(|output| matches!(output, Output::Journal(entry) if entry.kind == "signal_shape_noticed"))
+                {
+                    learned = true;
+                }
+            }
+        }
+        assert!(learned, "the full shape becomes a habit on the fifth occurrence across two days");
+        crate::signals::shape_key(steps)
+    }
+
+    #[test]
+    fn signal_patterns_persist_with_the_mind_and_older_minds_get_defaults() {
+        let mut s = sim(0);
+        let steps = [CoarseStep::opened_app("gnome-text-editor"), CoarseStep::click(1, "3:2")];
+        let key = learn_signal_habit(&mut s, &steps, 1_000.0);
+        let mind = s.mind();
+        let json = serde_json::to_string(&mind).unwrap();
+        assert!(json.contains("signal_patterns"), "the mind carries the learned signals: {json}");
+        let restored: Mind = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.signal_patterns.learned(), mind.signal_patterns.learned());
+        assert_eq!(restored.signal_patterns.shape(&key).unwrap().steps, steps);
+        // A mind saved before signals existed loads with an empty store, not an error.
+        let mut old = serde_json::to_value(&mind).unwrap();
+        old.as_object_mut().unwrap().remove("signal_patterns");
+        let migrated: Mind = serde_json::from_value(old).unwrap();
+        assert_eq!(migrated.signal_patterns.tracked(), 0);
+        // The live buffer is never part of the saved mind.
+        s.observe_signal(CoarseStep::overview(true), 400_000.0);
+        let json = serde_json::to_string(&s.mind()).unwrap();
+        assert!(!json.contains("recent") && !json.contains("last_step"), "live signal state is memory only: {json}");
+    }
+
+    #[test]
+    fn signal_steps_are_gated_by_their_sense_and_privacy() {
+        use crate::signals::shape_key;
+        let mut s = sim(0);
+        let click = CoarseStep::click(1, "0:0");
+        let second = CoarseStep::click(2, "1:1");
+        s.apply(Command::Privacy(true), 100.0);
+        s.observe_signal(click.clone(), 101.0);
+        s.observe_signal(second.clone(), 102.0);
+        assert_eq!(s.tracked_signals(), 0, "privacy refuses every signal");
+        s.apply(Command::Privacy(false), 103.0);
+        s.apply(Command::Sense { source: "desktop".into(), on: false }, 104.0);
+        s.observe_signal(click.clone(), 105.0);
+        s.observe_signal(second.clone(), 106.0);
+        assert_eq!(s.tracked_signals(), 0, "the desktop sense off refuses pointer signals");
+        s.apply(Command::Sense { source: "desktop".into(), on: true }, 107.0);
+        s.observe_signal(click.clone(), 108.0);
+        s.observe_signal(second.clone(), 109.0);
+        assert!(s.signal_patterns.shape(&shape_key(&[click.clone(), second.clone()])).is_some());
+
+        // Accessibility activations need the accessibility sense, independent of desktop.
+        let mut s = sim(0);
+        let save = CoarseStep::accessibility_activation("editor", "button", "Save");
+        let open = CoarseStep::accessibility_activation("editor", "button", "Open");
+        s.observe_signal(save.clone(), 100.0);
+        s.observe_signal(open.clone(), 101.0);
+        assert_eq!(s.tracked_signals(), 0, "the accessibility sense starts off");
+        s.apply(Command::Sense { source: "accessibility".into(), on: true }, 102.0);
+        s.observe_signal(save.clone(), 103.0);
+        s.observe_signal(open.clone(), 104.0);
+        assert!(s.signal_patterns.shape(&shape_key(&[save.clone(), open.clone()])).is_some());
+        assert!(s.signal_patterns.shape(&shape_key(&[save, open])).unwrap().steps.iter().all(|step| step.required_sense() == "accessibility"));
+    }
+
+    #[test]
+    fn privacy_and_a_sense_switch_off_clear_the_live_signal_buffer_only() {
+        use crate::signals::shape_key;
+        let mut s = sim(0);
+        let a = CoarseStep::opened_app("gnome-text-editor");
+        let b = CoarseStep::opened_app("gnome-calculator");
+        let c = CoarseStep::click(1, "2:3");
+        let learned_key = learn_signal_habit(&mut s, &[a.clone(), b.clone()], 1_000.0);
+        assert!(s.signal_patterns.shape(&learned_key).is_some());
+
+        // A step before privacy never joins a step after it.
+        s.observe_signal(c.clone(), 300_000.0);
+        s.apply(Command::Privacy(true), 300_001.0);
+        s.apply(Command::Privacy(false), 300_002.0);
+        let overview = CoarseStep::overview(true);
+        s.observe_signal(overview.clone(), 300_003.0);
+        assert!(s.signal_patterns.shape(&shape_key(&[c.clone(), overview.clone()])).is_none(), "privacy cleared the live buffer");
+        s.observe_signal(CoarseStep::overview(false), 300_004.0);
+        assert!(s.signal_patterns.shape(&shape_key(&[overview.clone(), CoarseStep::overview(false)])).is_some());
+        assert!(s.signal_patterns.shape(&learned_key).is_some(), "learned shapes survive privacy");
+
+        // Turning the desktop sense off clears the live buffer too.
+        s.observe_signal(CoarseStep::notification("chat"), 300_005.0);
+        s.apply(Command::Sense { source: "desktop".into(), on: false }, 300_006.0);
+        s.apply(Command::Sense { source: "desktop".into(), on: true }, 300_007.0);
+        s.observe_signal(CoarseStep::shortcut("ctrl+s"), 300_008.0);
+        assert!(
+            s.signal_patterns.shape(&shape_key(&[CoarseStep::notification("chat"), CoarseStep::shortcut("ctrl+s")])).is_none(),
+            "sense off cleared the live buffer"
+        );
+        // A disallowed observation pauses the buffer as well.
+        s.observe_signal(CoarseStep::file_op("files", crate::signals::FileOpKind::Save), 300_009.0);
+        s.apply(Command::Privacy(true), 300_010.0);
+        s.observe_signal(CoarseStep::menu_item("browser", "Save"), 300_011.0);
+        s.apply(Command::Privacy(false), 300_012.0);
+        s.observe_signal(CoarseStep::shortcut("ctrl+p"), 300_013.0);
+        assert!(s.signal_patterns.shape(&shape_key(&[CoarseStep::menu_item("browser", "Save"), CoarseStep::shortcut("ctrl+p")])).is_none());
+    }
+
+    #[test]
+    fn a_signal_shape_becomes_a_habit_five_times_on_two_days_and_announces_once() {
+        let mut s = sim(0);
+        let steps = [CoarseStep::opened_app("gnome-text-editor"), CoarseStep::opened_app("gnome-calculator")];
+        let mut events = 0;
+        for occurrence in 0..4u32 {
+            let base = 1_000.0 + f64::from(occurrence) * 300.0;
+            for (index, step) in steps.iter().enumerate() {
+                let out = s.observe_signal(step.clone(), base + index as f64);
+                events += out.iter().filter(|output| matches!(output, Output::Journal(entry) if entry.kind == "signal_shape_noticed")).count();
+            }
+        }
+        assert_eq!(events, 0, "four times on one day is not a habit");
+        assert!(s.signal_learned().is_empty());
+        let base = 1_000.0 + 86_400.0 + 4.0 * 300.0;
+        s.observe_signal(steps[0].clone(), base);
+        let out = s.observe_signal(steps[1].clone(), base + 1.0);
+        assert!(out.iter().any(|o| matches!(o, Output::Journal(entry) if entry.kind == "signal_shape_noticed")));
+        assert!(out.iter().any(|o| matches!(o, Output::Look { at: "screen", .. })), "he notices the habit");
+        let learned = s.signal_learned();
+        assert_eq!(learned.len(), 1);
+        assert_eq!((learned[0].times, learned[0].days), (5, 2));
+        assert_eq!(learned[0].steps, steps);
+        assert!(learned[0].safe_reversible);
+        assert_eq!(learned[0].last_seen, 86_400.0, "timestamps are rounded to the day");
+        // A sixth occurrence does not announce the habit again.
+        let base = 2_000.0 + 86_400.0 + 5.0 * 300.0;
+        s.observe_signal(steps[0].clone(), base);
+        let out = s.observe_signal(steps[1].clone(), base + 1.0);
+        assert!(!out.iter().any(|o| matches!(o, Output::Journal(entry) if entry.kind == "signal_shape_noticed")));
+        assert_eq!(s.signal_learned()[0].times, 6);
+    }
+
+    #[test]
+    fn a_standing_yes_auto_runs_only_safe_reversible_signal_shapes_and_can_be_revoked() {
+        let mut s = sim(0);
+        let safe_steps = [CoarseStep::opened_app("gnome-text-editor"), CoarseStep::opened_app("gnome-calculator")];
+        let safe = learn_signal_habit(&mut s, &safe_steps, 1_000.0);
+        assert!(!s.signal_may_auto_run(&safe), "no standing yes yet");
+        s.answer_signal(&safe, Answer::Always, 200_000.0);
+        assert!(s.signal_may_auto_run(&safe), "a safe reversible habit may run without a card");
+        assert_eq!(s.signal_answers().len(), 1);
+        assert_eq!(s.signal_answers()[0].key, safe);
+        assert!(s.signal_answers()[0].safe_reversible && s.signal_answers()[0].standing_yes);
+        assert!(s.revoke_signal_answer(&safe));
+        assert!(!s.signal_may_auto_run(&safe), "revoking takes the automatic run back");
+        assert!(s.signal_answers().is_empty());
+
+        // A click shape or a sensitive app always asks, even with "always".
+        let click_steps = [CoarseStep::opened_app("gnome-text-editor"), CoarseStep::click(1, "0:0")];
+        let click = learn_signal_habit(&mut s, &click_steps, 500_000.0);
+        s.answer_signal(&click, Answer::Always, 700_000.0);
+        assert!(!s.signal_may_auto_run(&click), "a click is never auto-run");
+        let sensitive_steps = [CoarseStep::opened_app("gnome-text-editor"), CoarseStep::opened_app("1password")];
+        let sensitive = learn_signal_habit(&mut s, &sensitive_steps, 900_000.0);
+        assert!(!s.signal_learned().iter().find(|shape| shape.key == sensitive).unwrap().safe_reversible);
+        s.answer_signal(&sensitive, Answer::Always, 1_200_000.0);
+        assert!(!s.signal_may_auto_run(&sensitive), "a standing yes never covers a credential window");
+        assert!(s.signal_learned().iter().find(|shape| shape.key == sensitive).unwrap().standing_yes);
+        // "Never" stops automatic runs for the same shape.
+        s.answer_signal(&safe, Answer::Always, 1_300_000.0);
+        assert!(s.signal_may_auto_run(&safe));
+        s.answer_signal(&safe, Answer::Never, 1_300_001.0);
+        assert!(!s.signal_may_auto_run(&safe));
     }
 }

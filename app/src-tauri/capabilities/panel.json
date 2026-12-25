@@ -110,6 +110,7 @@
     "allow-senses-set-listen",
     "allow-senses-set-camera-vision",
     "allow-senses-clear-observations",
+    "allow-senses-signal-revoke",
     "allow-senses-look-screen",
     "allow-senses-look-camera",
     "allow-desktop-command",

@@ -16,6 +16,7 @@ pub mod input;
 pub mod plan;
 pub mod presence;
 pub mod rewind;
+pub mod signals;
 pub mod system;
 pub mod voice;
 
@@ -135,6 +136,8 @@ pub struct SensesView {
     pub pending: Option<PendingPlanView>,
     /// What the last desktop task can still rewind (D-069): counts and limits only.
     pub rewind: Option<rewind::RewindView>,
+    /// Content-free signal listeners, availability and learned shapes (OQ-32).
+    pub signals: signals::SignalsView,
     pub audio_level: f64,
     pub audio_active: bool,
     pub audio_error: Option<String>,
@@ -152,6 +155,11 @@ pub trait Platform: Send + Sync {
     /// The current pointer position in screen pixels, when the platform can read it.
     /// `None` means "cannot tell", never "did not move".
     fn pointer_position(&self) -> Option<(i32, i32)> {
+        None
+    }
+    /// One raw pointer reading for the content-free click signal (position, screen size and
+    /// button bitmask). `None` means this platform/session has no honest source.
+    fn pointer_sample(&self) -> Option<signals::PointerSample> {
         None
     }
     /// The focused application's name only, for the habit engine.
@@ -231,6 +239,9 @@ impl Platform for RealPlatform {
     }
     fn pointer_position(&self) -> Option<(i32, i32)> {
         input::pointer_position()
+    }
+    fn pointer_sample(&self) -> Option<signals::PointerSample> {
+        signals::platform_pointer_sample()
     }
     fn focus_app(&self) -> Option<String> {
         capture::focus_app()
@@ -418,6 +429,10 @@ pub struct SensesHost {
     system: Mutex<system::SystemReading>,
     presence: Mutex<Option<bool>>,
     focused_control: Mutex<Option<FocusedControlView>>,
+    /// Which content-free signal sources this session can read, and the last focused control
+    /// seen by the activation listener (memory only; never raw text or history).
+    signal_availability: Mutex<signals::SignalAvailability>,
+    activation: Mutex<signals::ActivationTracker>,
     next_task: AtomicU64,
 }
 
@@ -440,6 +455,8 @@ impl SensesHost {
             system: Mutex::new(system::SystemReading::unavailable()),
             presence: Mutex::new(None),
             focused_control: Mutex::new(None),
+            signal_availability: Mutex::new(signals::SignalAvailability::default()),
+            activation: Mutex::new(signals::ActivationTracker::new()),
             next_task: AtomicU64::new(1),
         })
     }
@@ -481,6 +498,25 @@ impl SensesHost {
 
     pub fn clear_focused_control(&self) {
         *self.focused_control.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Which content-free signal sources this session can read (pointer probe and the rest).
+    pub fn signal_availability(&self) -> signals::SignalAvailability {
+        self.signal_availability.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub fn set_pointer_click_available(&self, available: bool) {
+        self.signal_availability.lock().unwrap_or_else(|p| p.into_inner()).pointer_click = available;
+    }
+
+    /// One focused accessible control for the activation listener: a coarse step only when it
+    /// differs from the last one, keeping no raw name and no field text.
+    pub fn observe_activation(&self, control: Option<&accessibility::AccessibleControl>) -> Option<buddy_core::CoarseStep> {
+        self.activation.lock().unwrap_or_else(|p| p.into_inner()).observe(control)
+    }
+
+    pub fn reset_activation(&self) {
+        self.activation.lock().unwrap_or_else(|p| p.into_inner()).reset();
     }
 
     #[cfg(test)]
@@ -907,6 +943,7 @@ impl SensesHost {
         }
         if settings.privacy_mode || !settings.senses.desktop || !settings.senses.accessibility {
             self.clear_focused_control();
+            self.reset_activation();
         }
         if settings.privacy_mode || !settings.senses.desktop || !settings.senses.context {
             self.life.clear_context_note();

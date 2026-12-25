@@ -12,6 +12,7 @@ use anyhow::Result;
 use buddy_core::notices::{Notice, NoticeBoard, NoticeInput, Observation, OfferInput, Proposal, WorkflowOfferInput};
 use buddy_core::patterns::{HabitAnswer, LearnedHabit};
 use buddy_core::reflection::Reflection;
+use buddy_core::signals::{CoarseStep, LearnedShape, SignalAnswer};
 use buddy_core::sim::Answer;
 use buddy_core::training::Training;
 use buddy_core::workflow::{Workflow, WorkflowStep};
@@ -484,6 +485,89 @@ impl Life {
         changed
     }
 
+    /// Takes one coarse, content-free desktop signal step into the simulation (OQ-32). The
+    /// simulation applies its sense and privacy gates; learned shapes and counts persist with
+    /// the mind, while the live sequence stays in memory only.
+    pub(crate) fn observe_signal(&self, step: CoarseStep) -> Vec<RendererEvent> {
+        self.observe_signal_at(step, now())
+    }
+
+    fn observe_signal_at(&self, step: CoarseStep, at: f64) -> Vec<RendererEvent> {
+        let mut inner = self.lock();
+        let before = inner.sim.tracked_signals();
+        let outputs = inner.sim.observe_signal(step, at);
+        let learned = !outputs.is_empty();
+        let grew = inner.sim.tracked_signals() != before;
+        let events = absorb(&mut inner, outputs, at);
+        if learned {
+            refresh_notices(&mut inner, at);
+        }
+        if learned || grew {
+            save_mind(&inner);
+        }
+        events
+    }
+
+    /// Forgets the live signal sequence now; called when privacy or a sense switch turns off.
+    /// Learned shapes and standing answers stay.
+    pub(crate) fn pause_signals(&self) {
+        self.lock().sim.pause_signals();
+    }
+
+    /// Every content-free shape he has noticed, for the Senses page.
+    pub fn signal_learned(&self) -> Vec<LearnedShape> {
+        self.lock().sim.signal_learned()
+    }
+
+    /// Every shape with a standing answer or "never".
+    pub fn signal_answers(&self) -> Vec<SignalAnswer> {
+        self.lock().sim.signal_answers()
+    }
+
+    /// Whether a standing yes lets the shell run this shape without a card. Unsafe shapes
+    /// always ask; the skill policy remains final.
+    pub fn signal_may_auto_run(&self, key: &str) -> bool {
+        self.lock().sim.signal_may_auto_run(key)
+    }
+
+    /// Records the person's answer about a learned signal shape and saves the mind. True when
+    /// the shape existed.
+    pub fn answer_signal(&self, key: &str, answer: Answer) -> bool {
+        let mut inner = self.lock();
+        if !inner.sim.signal_shape_exists(key) {
+            return false;
+        }
+        let at = now();
+        let outputs = inner.sim.answer_signal(key, answer, at);
+        let _ = absorb(&mut inner, outputs, at);
+        refresh_notices(&mut inner, at);
+        save_mind(&inner);
+        true
+    }
+
+    /// Takes a standing signal answer back and saves the mind.
+    pub fn revoke_signal_answer(&self, key: &str) -> bool {
+        let mut inner = self.lock();
+        let changed = inner.sim.revoke_signal_answer(key);
+        if changed {
+            save_mind(&inner);
+            if let Err(e) = inner.store.journal(now() as i64, "signal_answer_revoked", &json!({ "key": key })) {
+                warning!("could not journal the revoked signal answer: {e:#}");
+            }
+        }
+        changed
+    }
+
+    #[cfg(test)]
+    pub(crate) fn observe_signal_at_for_test(&self, step: CoarseStep, at: f64) -> Vec<RendererEvent> {
+        self.observe_signal_at(step, at)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_signals_for_test(&self) -> usize {
+        self.lock().sim.tracked_signals()
+    }
+
     /// Records that a skill ran, and whether it worked. Never its arguments or output.
     pub fn journal_skill(&self, skill: &str, ok: bool) {
         if let Err(e) = self.lock().store.journal(now() as i64, "skill_ran", &json!({ "skill": skill, "ok": ok })) {
@@ -701,7 +785,13 @@ impl Life {
     /// under the life lock; a save failure is returned for the caller to report.
     pub fn update_settings(&self, change: impl FnOnce(&mut Settings)) -> Result<Settings> {
         let mut inner = self.lock();
+        let (privacy, desktop, accessibility) =
+            (inner.sim.settings.privacy_mode, inner.sim.settings.senses.desktop, inner.sim.settings.senses.accessibility);
         change(&mut inner.sim.settings);
+        let after = &inner.sim.settings;
+        if (!privacy && after.privacy_mode) || (desktop && !after.senses.desktop) || (accessibility && !after.senses.accessibility) {
+            inner.sim.pause_signals();
+        }
         inner.store.save("settings", &inner.sim.settings, now() as i64)?;
         Ok(inner.sim.settings.clone())
     }

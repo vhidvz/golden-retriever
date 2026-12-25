@@ -16,6 +16,7 @@ const apiMock = vi.hoisted(() => ({
   sensesSetControl: vi.fn(),
   sensesSetCameraVision: vi.fn(),
   sensesClearObservations: vi.fn(),
+  sensesSignalRevoke: vi.fn(),
   sensesLookScreen: vi.fn(),
   sensesLookCamera: vi.fn(),
   desktopCommand: vi.fn(),
@@ -82,6 +83,21 @@ const BASE: SensesView = {
   last_actions: [],
   pending: null,
   rewind: null,
+  signals: {
+    desktop_on: true,
+    accessibility_on: false,
+    availability: {
+      pointer_click: true,
+      accessibility_activation: false,
+      shortcuts: false,
+      menu: false,
+      file_ops: false,
+      notifications: false,
+      overview: false,
+    },
+    learned: [],
+    answers: [],
+  },
   audio_level: 0,
   audio_active: false,
   audio_error: null,
@@ -140,6 +156,7 @@ beforeEach(() => {
   apiMock.sensesSetControl.mockResolvedValue({ ...BASE, desktop_control: true });
   apiMock.sensesSetCameraVision.mockResolvedValue({ ...BASE, camera_vision: true });
   apiMock.sensesClearObservations.mockResolvedValue({ ...BASE, last_glance: null });
+  apiMock.sensesSignalRevoke.mockResolvedValue(BASE);
   apiMock.sensesLookScreen.mockResolvedValue({ summary: "A notes window with a list." });
   apiMock.sensesLookCamera.mockResolvedValue({ summary: "Someone is sitting at the desk." });
   apiMock.desktopCommand.mockResolvedValue(PENDING);
@@ -359,6 +376,7 @@ describe("Senses", () => {
     const wrapper = await mountSuspended(App, { route: "/senses" });
     await flushPromises();
     expect(wrapper.text()).toContain("حس‌ها و کنترل");
+    expect(wrapper.text()).toContain("سیگنال‌ها و الگوهای دسکتاپ");
     expect(wrapper.text()).toContain("کلیک چپ در ۱۰، ۲۰");
     expect(wrapper.text()).toContain("نوشتن: hello");
     wrapper.unmount();
@@ -392,6 +410,101 @@ describe("Senses", () => {
     expect(offCard.text()).toContain("Not reporting while the sense or privacy is off.");
     expect(off.text()).not.toContain("Not built yet");
     off.unmount();
+  });
+
+  it("shows learned content-free signal patterns, honest availability and revokes a standing answer", async () => {
+    const shape = {
+      key: "k1",
+      steps: [
+        { step: "opened_app" as const, app: "gnome-text-editor" },
+        { step: "click" as const, button: 1, region: "3:2" },
+      ],
+      times: 6,
+      days: 3,
+      accepted: 2,
+      declined: 0,
+      standing_yes: true,
+      never: false,
+      safe_reversible: false,
+      auto_run: false,
+    };
+    const learnedState: SensesView = {
+      ...BASE,
+      signals: {
+        desktop_on: true,
+        accessibility_on: true,
+        availability: {
+          pointer_click: true,
+          accessibility_activation: true,
+          shortcuts: false,
+          menu: false,
+          file_ops: false,
+          notifications: false,
+          overview: false,
+        },
+        learned: [shape],
+        answers: [{ key: "k1", steps: shape.steps, standing_yes: true, never: false, safe_reversible: false, auto_run: false }],
+      },
+    };
+    apiMock.sensesState.mockResolvedValue(learnedState);
+    apiMock.sensesSignalRevoke.mockResolvedValue({
+      ...learnedState,
+      signals: { ...learnedState.signals, learned: [{ ...shape, standing_yes: false }], answers: [] },
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const section = card(wrapper, "Desktop signals and patterns");
+    expect(section.text()).toContain("Listening while the desktop sense is on");
+    expect(section.text()).toContain("Accessible control activations are on.");
+    expect(section.text()).toContain("Pointer and clicks");
+    expect(section.text()).toContain("Available");
+    expect(section.text()).toContain("Shortcuts");
+    expect(section.text()).toContain("Unavailable");
+    expect(section.text()).toContain("Opened");
+    expect(section.text()).toContain("gnome-text-editor");
+    expect(section.text()).toContain("Clicked left in cell");
+    expect(section.text()).toContain("3:2");
+    expect(section.text()).toContain("seen 6 times on 3 days");
+    expect(section.text()).toContain("Always asks first; a standing yes never covers this.");
+    expect(section.text()).toContain("You told him to always do this.");
+    const revoke = section.findAll("button").find((button) => button.text() === "Revoke")!;
+    expect(revoke).toBeDefined();
+    await revoke.trigger("click");
+    await flushPromises();
+    expect(apiMock.sensesSignalRevoke).toHaveBeenCalledWith("k1");
+    const after = card(wrapper, "Desktop signals and patterns");
+    expect(after.findAll("button").filter((button) => button.text() === "Revoke")).toHaveLength(0);
+    expect(after.text()).toContain("No standing answers yet.");
+    wrapper.unmount();
+  });
+
+  it("shows signal off and unavailable states honestly", async () => {
+    apiMock.sensesState.mockResolvedValue({
+      ...BASE,
+      signals: {
+        ...BASE.signals,
+        desktop_on: false,
+        accessibility_on: false,
+        availability: {
+          pointer_click: false,
+          accessibility_activation: false,
+          shortcuts: false,
+          menu: false,
+          file_ops: false,
+          notifications: false,
+          overview: false,
+        },
+      },
+    });
+    const wrapper = await mountSuspended(App, { route: "/senses" });
+    await flushPromises();
+    const section = card(wrapper, "Desktop signals and patterns");
+    expect(section.text()).toContain("Not listening while privacy or the desktop sense is off.");
+    expect(section.text()).toContain("Accessible control activations are off while the accessibility sense or privacy is off.");
+    expect(section.text()).toContain("No pattern learned yet.");
+    expect(section.text()).toContain("No standing answers yet.");
+    expect(section.text()).not.toContain("Available");
+    wrapper.unmount();
   });
 
   it("shows movement-only camera presence while the camera sense is on", async () => {

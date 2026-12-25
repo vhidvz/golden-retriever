@@ -3,6 +3,7 @@ import { computed, onMounted, onUnmounted, ref } from "vue";
 import {
   api,
   errorCode,
+  type CoarseStep,
   type ContextNoteView,
   type DesktopAction,
   type SenseModelChoice,
@@ -29,6 +30,15 @@ let pollTimer: number | undefined;
 let lastEscape = 0;
 
 const sources: SenseSource[] = ["system", "desktop", "window_titles", "screen", "camera", "microphone", "accessibility", "context", "glances"];
+const signalSources = [
+  "pointer_click",
+  "accessibility_activation",
+  "shortcuts",
+  "menu",
+  "file_ops",
+  "notifications",
+  "overview",
+] as const;
 const activeStates = ["thinking", "awaiting_approval", "executing"] as const;
 
 const working = computed(() => !!view.value && (activeStates as readonly string[]).includes(view.value.state));
@@ -96,6 +106,54 @@ function contextLine(note: ContextNoteView): string {
       ? fill(t.value.common.secondsAgo, { n: formatNumber(lang.value, note.age_secs) })
       : fill(t.value.common.minutesAgo, { n: formatNumber(lang.value, Math.floor(note.age_secs / 60)) }),
   });
+}
+
+/** One coarse signal step in plain words: summaries only, never a name hash or raw text. */
+function stepText(step: CoarseStep): string {
+  const words = t.value.senses.signals;
+  switch (step.step) {
+    case "opened_app":
+      return fill(words.steps.opened_app ?? "", { app: isolate(step.app) });
+    case "click": {
+      const key = step.button === 1 ? "left" : step.button === 2 ? "middle" : step.button === 3 ? "right" : String(step.button);
+      const button = words.buttons[key] ?? key;
+      return fill(words.steps.click ?? "", { button, region: isolate(step.region) });
+    }
+    case "shortcut":
+      return fill(words.steps.shortcut ?? "", { class: isolate(step.class) });
+    case "menu_item":
+      return fill(words.steps.menu_item ?? "", { app: isolate(step.app) });
+    case "file_op":
+      return fill(words.steps.file_op ?? "", { app: isolate(step.app), kind: words.fileKinds[step.kind] ?? step.kind });
+    case "notification":
+      return fill(words.steps.notification ?? "", { app: isolate(step.app) });
+    case "overview":
+      return step.open ? (words.steps.overview_open ?? "") : (words.steps.overview_closed ?? "");
+    case "accessibility_activation":
+      return fill(words.steps.accessibility_activation ?? "", { role: isolate(step.role), app: isolate(step.app) });
+  }
+}
+
+function shapeSummary(steps: CoarseStep[]): string {
+  return steps.map(stepText).join(" → ");
+}
+
+/** How the person answered one learned signal shape, in one plain sentence. */
+function shapeAnswer(shape: { standing_yes: boolean; never: boolean; accepted: number; declined: number }): string {
+  const words = t.value.senses.signals;
+  if (shape.standing_yes) return words.answerStandingYes;
+  if (shape.never) return words.answerNever;
+  if (shape.accepted > 0 || shape.declined > 0) {
+    return fill(words.answerCounts, {
+      yes: formatNumber(lang.value, shape.accepted),
+      no: formatNumber(lang.value, shape.declined),
+    });
+  }
+  return words.answerNone;
+}
+
+function revokeSignal(key: string): void {
+  void apply(api.sensesSignalRevoke(key));
 }
 
 function modelLabel(choice: SenseModelChoice): string {
@@ -423,6 +481,75 @@ onUnmounted(() => {
       <p v-else-if="view.context_note">{{ contextLine(view.context_note) }}</p>
       <p v-else class="muted">{{ t.senses.accessibilityContext.contextNone }}</p>
       <button :disabled="busy" @click="clearObservations">{{ t.senses.accessibilityContext.clear }}</button>
+    </section>
+
+    <section class="card signals">
+      <h2>{{ t.senses.signals.title }}</h2>
+      <p class="muted small">{{ t.senses.signals.intro }}</p>
+      <p class="small muted">{{ view.signals.desktop_on ? t.senses.signals.listeningOn : t.senses.signals.listeningOff }}</p>
+      <p class="small muted">{{ view.signals.accessibility_on ? t.senses.signals.accessibilityOn : t.senses.signals.accessibilityOff }}</p>
+      <h3>{{ t.senses.signals.availabilityTitle }}</h3>
+      <dl class="facts">
+        <template v-for="source in signalSources" :key="source">
+          <dt>{{ t.senses.signals.sources[source] }}</dt>
+          <dd>
+            {{
+              view.signals.availability[source]
+                ? t.senses.signals.available
+                : t.senses.signals.unavailable
+            }}
+          </dd>
+        </template>
+      </dl>
+      <h3>{{ t.senses.signals.learnedTitle }}</h3>
+      <p v-if="view.signals.learned.length === 0" class="muted">{{ t.senses.signals.learnedEmpty }}</p>
+      <ul v-else class="known">
+        <li v-for="shape in view.signals.learned" :key="shape.key">
+          <span class="grow">
+            <span class="cue" dir="auto">{{ shapeSummary(shape.steps) }}</span>
+            <span class="muted small">
+              {{
+                fill(t.senses.signals.seen, {
+                  times: formatNumber(lang, shape.times),
+                  days: formatNumber(lang, shape.days),
+                })
+              }}
+            </span>
+            <span class="muted small">{{ shape.auto_run ? t.senses.signals.autoRun : t.senses.signals.alwaysAsks }}</span>
+            <span class="muted small">{{ shapeAnswer(shape) }}</span>
+          </span>
+          <button
+            v-if="shape.standing_yes || shape.never"
+            type="button"
+            class="link"
+            :disabled="busy"
+            :aria-label="`${t.senses.signals.revoke}: ${shapeSummary(shape.steps)}`"
+            @click="revokeSignal(shape.key)"
+          >
+            {{ t.senses.signals.revoke }}
+          </button>
+        </li>
+      </ul>
+      <h3>{{ t.senses.signals.answersTitle }}</h3>
+      <p v-if="view.signals.answers.length === 0" class="muted">{{ t.senses.signals.answersEmpty }}</p>
+      <ul v-else class="known">
+        <li v-for="answer in view.signals.answers" :key="`answer-${answer.key}`">
+          <span class="grow" dir="auto">{{ shapeSummary(answer.steps) }}</span>
+          <span class="muted small">
+            {{ answer.standing_yes ? t.senses.signals.answerStandingYes : t.senses.signals.answerNever }} ·
+            {{ answer.auto_run ? t.senses.signals.autoRun : t.senses.signals.alwaysAsks }}
+          </span>
+          <button
+            type="button"
+            class="link"
+            :disabled="busy"
+            :aria-label="`${t.senses.signals.revoke}: ${shapeSummary(answer.steps)}`"
+            @click="revokeSignal(answer.key)"
+          >
+            {{ t.senses.signals.revoke }}
+          </button>
+        </li>
+      </ul>
     </section>
 
     <section class="card">

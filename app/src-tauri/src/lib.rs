@@ -406,6 +406,7 @@ fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     tauri::async_runtime::spawn(senses::commands::supervisor(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::voice_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::focus_loop(Arc::clone(&state), handle.clone()));
+    tauri::async_runtime::spawn(senses::commands::signals_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::system_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::glance_loop(Arc::clone(&state), handle.clone()));
     tauri::async_runtime::spawn(senses::commands::presence_loop(Arc::clone(&state), handle.clone()));
@@ -613,6 +614,7 @@ pub fn run() {
             senses::commands::senses_set_listen,
             senses::commands::senses_set_camera_vision,
             senses::commands::senses_clear_observations,
+            senses::commands::senses_signal_revoke,
             senses::commands::senses_look_screen,
             senses::commands::senses_look_camera,
             senses::commands::desktop_command,

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Senses shows content-free learned desktop patterns, standing answers and safe auto-run eligibility. @vhidvz
 - The Skills page shows the marketplace catalog with free/paid and official/unofficial badges and details. @vhidvz
 - Paid marketplace skills buy through server checkout and show their entitlement, refund and update state. @vhidvz
 - The Skills page fetches an entitled encrypted skill into a verified encrypted cache without exposing plaintext. @vhidvz

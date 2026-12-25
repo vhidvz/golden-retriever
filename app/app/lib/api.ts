@@ -327,6 +327,61 @@ export interface FocusedControlView {
   name: string;
 }
 
+/** One coarse, content-free desktop step (OQ-32): never text, paths, clipboard or raw history. */
+export type CoarseStep =
+  | { step: "opened_app"; app: string }
+  | { step: "click"; button: number; region: string }
+  | { step: "shortcut"; class: string }
+  | { step: "menu_item"; app: string; item: string }
+  | { step: "file_op"; app: string; kind: string }
+  | { step: "notification"; app: string }
+  | { step: "overview"; open: boolean }
+  | { step: "accessibility_activation"; app: string; role: string; name_hash: string };
+
+/** Which content-free signal sources this session can actually read. Unavailable stays false. */
+export interface SignalAvailability {
+  pointer_click: boolean;
+  accessibility_activation: boolean;
+  shortcuts: boolean;
+  menu: boolean;
+  file_ops: boolean;
+  notifications: boolean;
+  overview: boolean;
+}
+
+/** One learned signal shape: coarse steps, counts and the person's answer only. */
+export interface SignalShapeView {
+  key: string;
+  steps: CoarseStep[];
+  times: number;
+  days: number;
+  accepted: number;
+  declined: number;
+  standing_yes: boolean;
+  never: boolean;
+  safe_reversible: boolean;
+  auto_run: boolean;
+}
+
+/** One standing answer on a learned signal shape, with its revocation key. */
+export interface SignalAnswerView {
+  key: string;
+  steps: CoarseStep[];
+  standing_yes: boolean;
+  never: boolean;
+  safe_reversible: boolean;
+  auto_run: boolean;
+}
+
+/** Content-free desktop signals as the Senses page shows them (OQ-32). */
+export interface SignalsView {
+  desktop_on: boolean;
+  accessibility_on: boolean;
+  availability: SignalAvailability;
+  learned: SignalShapeView[];
+  answers: SignalAnswerView[];
+}
+
 /** The memory-only typing context note: app, kind and counts only, never the text. */
 export interface ContextNoteView {
   app: string;
@@ -375,6 +430,8 @@ export interface SensesView {
   pending: PendingPlanView | null;
   /** What the last desktop task can still rewind, memory only (D-069). */
   rewind: RewindView | null;
+  /** Content-free signal listeners, availability and learned shapes (OQ-32). */
+  signals: SignalsView;
   audio_level: number;
   audio_active: boolean;
   audio_error: string | null;
@@ -1212,6 +1269,7 @@ export const api = {
   sensesSetListen: (on: boolean) => invoke<SensesView>("senses_set_listen", { on }),
   sensesSetCameraVision: (on: boolean) => invoke<SensesView>("senses_set_camera_vision", { on }),
   sensesClearObservations: () => invoke<SensesView>("senses_clear_observations"),
+  sensesSignalRevoke: (key: string) => invoke<SensesView>("senses_signal_revoke", { key }),
   sensesLookScreen: () => invoke<LookResult>("senses_look_screen"),
   sensesLookCamera: () => invoke<LookResult>("senses_look_camera"),
   desktopCommand: (text: string) => invoke<SensesView>("desktop_command", { text }),

@@ -129,6 +129,7 @@ fn build_view(state: &AppState) -> SensesView {
     }
     let accessibility_on = !settings.privacy_mode && settings.senses.desktop && settings.senses.accessibility;
     let context_on = !settings.privacy_mode && settings.senses.desktop && settings.senses.context;
+    let signals = build_signals_view(state, &settings, accessibility_on);
     SensesView {
         senses: settings.senses.clone(),
         system: SystemView::from(&state.senses.system_reading()),
@@ -153,6 +154,7 @@ fn build_view(state: &AppState) -> SensesView {
         last_actions: runtime.last_actions,
         pending: runtime.pending,
         rewind: state.senses.rewind_view(),
+        signals,
         audio_level: runtime.audio_level,
         audio_active: runtime.audio_active,
         audio_error: runtime.audio_error,
@@ -160,6 +162,37 @@ fn build_view(state: &AppState) -> SensesView {
         vision_models,
         audio_models,
     }
+}
+
+fn build_signals_view(state: &AppState, settings: &buddy_core::Settings, accessibility_on: bool) -> super::signals::SignalsView {
+    let desktop_on = !settings.privacy_mode && settings.senses.desktop;
+    let mut availability = state.senses.signal_availability();
+    availability.accessibility_activation = state.senses.hardware_caps(false).accessibility;
+    // The sources without an honest listener on this build stay false.
+    availability.shortcuts = false;
+    availability.menu = false;
+    availability.file_ops = false;
+    availability.notifications = false;
+    availability.overview = false;
+    let learned = state
+        .life
+        .signal_learned()
+        .into_iter()
+        .map(|shape| {
+            let auto_run = state.life.signal_may_auto_run(&shape.key);
+            super::signals::SignalShapeView::from_core(&shape, auto_run)
+        })
+        .collect();
+    let answers = state
+        .life
+        .signal_answers()
+        .into_iter()
+        .map(|answer| {
+            let auto_run = state.life.signal_may_auto_run(&answer.key);
+            super::signals::SignalAnswerView::from_core(&answer, auto_run)
+        })
+        .collect();
+    super::signals::SignalsView { desktop_on, accessibility_on, availability, learned, answers }
 }
 
 async fn vision_target(state: &AppState) -> Result<(Route, String), CmdError> {
@@ -197,6 +230,7 @@ pub fn senses_set(state: State<'_, Arc<AppState>>, source: String, on: bool) -> 
     }
     if !on && (source == "accessibility" || source == "desktop") {
         state.senses.clear_focused_control();
+        state.senses.reset_activation();
     }
     state.senses.sync();
     Ok(build_view(&state))
@@ -261,6 +295,18 @@ pub fn senses_set_camera_vision(state: State<'_, Arc<AppState>>, on: bool) -> Re
 #[tauri::command]
 pub fn senses_clear_observations(state: State<'_, Arc<AppState>>) -> Result<SensesView, CmdError> {
     state.life.clear_observations();
+    state.senses.reset_activation();
+    Ok(build_view(&state))
+}
+
+/// Takes a standing answer or "never" off a learned signal shape (OQ-32). The shape and its
+/// counts stay; only the automatic-run eligibility goes away.
+#[tauri::command]
+pub fn senses_signal_revoke(state: State<'_, Arc<AppState>>, key: String) -> Result<SensesView, CmdError> {
+    if key.is_empty() || key.chars().count() > 4096 {
+        return Err(CmdError::new("invalid_request"));
+    }
+    state.life.revoke_signal_answer(&key);
     Ok(build_view(&state))
 }
 
@@ -460,6 +506,7 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
     let want_context = allowed && settings.senses.context;
     if !want_focus && !want_context {
         state.senses.clear_focused_control();
+        state.senses.reset_activation();
         state.life.clear_context_note();
         state.watch.lock().unwrap_or_else(|p| p.into_inner()).reset();
         *last_note = None;
@@ -512,11 +559,15 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
     }
     let Some(control) = control else {
         state.senses.clear_focused_control();
+        state.senses.reset_activation();
         state.life.clear_context_note();
         *last_note = None;
         return;
     };
     if want_focus {
+        if let Some(step) = state.senses.observe_activation(Some(control)) {
+            state.life.observe_signal(step);
+        }
         state.senses.set_focused_control(Some(FocusedControlView {
             app: control.app.clone(),
             role: control.role.clone(),
@@ -524,6 +575,7 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
         }));
     } else {
         state.senses.clear_focused_control();
+        state.senses.reset_activation();
     }
     if want_context && let Some((kind, words, chars)) = accessibility::context_sample(control) {
         let mut hasher = DefaultHasher::new();
@@ -538,6 +590,66 @@ async fn accessibility_tick(state: &Arc<AppState>, last_note: &mut Option<u64>) 
     } else {
         state.life.clear_context_note();
         *last_note = None;
+    }
+}
+
+/// What one pointer signal tick produced.
+pub(crate) enum SignalsTick {
+    /// Privacy is on or the desktop sense is off: nothing was read and the live buffer was cleared.
+    Off,
+    /// The desktop sense is on but this session has no pointer source; the signal is unavailable.
+    Unavailable,
+    /// A sample was read; the events are for the renderer (usually empty).
+    Sampled(Vec<crate::life::RendererEvent>),
+}
+
+/// One tick of the pointer/click signal listener: reads only while the desktop sense is on and
+/// privacy is off, turns a newly pressed button into a coarse click step and never keeps
+/// coordinates or a click history. Split out so tests drive fake platforms without a display.
+pub(crate) async fn signals_tick(state: &Arc<AppState>, sensor: &mut super::signals::ClickSensor) -> SignalsTick {
+    let settings = state.life.settings();
+    if settings.privacy_mode || !settings.senses.desktop {
+        sensor.reset();
+        state.senses.set_pointer_click_available(false);
+        state.life.pause_signals();
+        return SignalsTick::Off;
+    }
+    let platform = state.senses.platform();
+    let sample = tokio::task::spawn_blocking(move || platform.pointer_sample()).await.ok().flatten();
+    let Some(sample) = sample else {
+        sensor.reset();
+        state.senses.set_pointer_click_available(false);
+        return SignalsTick::Unavailable;
+    };
+    state.senses.set_pointer_click_available(true);
+    match sensor.observe(&sample) {
+        Some(step) => SignalsTick::Sampled(state.life.observe_signal(step)),
+        None => SignalsTick::Sampled(Vec::new()),
+    }
+}
+
+/// Polls the pointer for coarse clicks while the desktop sense is on and privacy is off.
+/// Linux X11/XWayland reads QueryPointer on the root window; a session with no source reports
+/// the signal unavailable once instead of guessing. Accessibility activations are fed from the
+/// existing AT-SPI sample in [`accessibility_tick`].
+pub async fn signals_loop(state: Arc<AppState>, handle: AppHandle) {
+    let mut sensor = super::signals::ClickSensor::new();
+    let mut warned_unavailable = false;
+    loop {
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        match signals_tick(&state, &mut sensor).await {
+            SignalsTick::Off => warned_unavailable = false,
+            SignalsTick::Unavailable => {
+                if !warned_unavailable {
+                    warning!("pointer and click signals are unavailable on this session");
+                    warned_unavailable = true;
+                }
+            }
+            SignalsTick::Sampled(events) => {
+                warned_unavailable = false;
+                crate::life::emit_all(&handle, events);
+            }
+        }
     }
 }
 
@@ -1347,5 +1459,272 @@ mod tests {
         assert!(waiter.await.unwrap());
         assert!(!state.senses.approve(), "the pending plan is consumed");
         assert!(state.senses.is_approved(task_id));
+    }
+
+    struct SignalPlatform {
+        pointer: std::sync::Mutex<Option<crate::senses::signals::PointerSample>>,
+        control: std::sync::Mutex<Option<crate::senses::accessibility::AccessibleControl>>,
+        pointer_reads: std::sync::atomic::AtomicUsize,
+        control_reads: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SignalPlatform {
+        fn new() -> Arc<SignalPlatform> {
+            Arc::new(SignalPlatform {
+                pointer: std::sync::Mutex::new(None),
+                control: std::sync::Mutex::new(None),
+                pointer_reads: std::sync::atomic::AtomicUsize::new(0),
+                control_reads: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+        fn set_pointer(&self, sample: Option<crate::senses::signals::PointerSample>) {
+            *self.pointer.lock().unwrap_or_else(|p| p.into_inner()) = sample;
+        }
+        fn set_control(&self, control: Option<crate::senses::accessibility::AccessibleControl>) {
+            *self.control.lock().unwrap_or_else(|p| p.into_inner()) = control;
+        }
+        fn pointer_reads(&self) -> usize {
+            self.pointer_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+        fn control_reads(&self) -> usize {
+            self.control_reads.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    fn control(app: &str, role: &str, name: &str, secure: bool) -> crate::senses::accessibility::AccessibleControl {
+        crate::senses::accessibility::AccessibleControl {
+            app: app.into(),
+            frame: "Notes".into(),
+            role: role.into(),
+            name: name.into(),
+            editable: role.contains("text"),
+            secure,
+            text: Some("secret field text".into()),
+        }
+    }
+
+    impl Platform for SignalPlatform {
+        fn capture_screen(&self) -> Result<ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<Foreground> {
+            Some(Foreground { app: "editor".into(), title: "Notes".into() })
+        }
+        fn focus_app(&self) -> Option<String> {
+            Some("editor".into())
+        }
+        fn pointer_sample(&self) -> Option<crate::senses::signals::PointerSample> {
+            self.pointer_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            *self.pointer.lock().unwrap_or_else(|p| p.into_inner())
+        }
+        fn execute(&self, _action: &DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+        fn accessibility_available(&self) -> bool {
+            true
+        }
+        fn focused_control(
+            &self,
+            read_text: bool,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            check()?;
+            self.control_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let control = self.control.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            if read_text {
+                Ok(control)
+            } else {
+                Ok(control.map(|mut control| {
+                    control.text = None;
+                    control
+                }))
+            }
+        }
+    }
+
+    fn pointer_sample(x: i32, y: i32, buttons: u8) -> crate::senses::signals::PointerSample {
+        crate::senses::signals::PointerSample { x, y, width: 1600, height: 900, buttons }
+    }
+
+    #[tokio::test]
+    async fn pointer_clicks_are_gated_coarse_and_report_unavailable_honestly() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        let platform = SignalPlatform::new();
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        let mut sensor = crate::senses::signals::ClickSensor::new();
+
+        // No pointer source: the signal is reported unavailable, never guessed at.
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Unavailable));
+        let view = build_view(&state);
+        assert!(view.signals.desktop_on);
+        assert!(!view.signals.availability.pointer_click);
+        assert!(!view.signals.availability.shortcuts && !view.signals.availability.menu);
+        assert!(!view.signals.availability.file_ops && !view.signals.availability.notifications && !view.signals.availability.overview);
+
+        // A source exists: the first sample is the baseline, the next press becomes one coarse click.
+        platform.set_pointer(Some(pointer_sample(1234, 567, 0)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        assert!(build_view(&state).signals.availability.pointer_click);
+        platform.set_pointer(Some(pointer_sample(1234, 567, 1)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        assert_eq!(state.life.tracked_signals_for_test(), 0, "one step is not a shape yet");
+
+        // Privacy stops the read at once and clears the live buffer.
+        let before = platform.pointer_reads();
+        state.life.apply_for_test(buddy_core::Command::Privacy(true));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Off));
+        assert_eq!(platform.pointer_reads(), before, "privacy never touches the pointer");
+        assert!(!build_view(&state).signals.desktop_on);
+
+        // Re-enabling starts a fresh sequence: the pre-privacy step never joins the next one.
+        state.life.apply_for_test(buddy_core::Command::Privacy(false));
+        platform.set_pointer(Some(pointer_sample(0, 0, 0)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        platform.set_pointer(Some(pointer_sample(1599, 899, 4)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        assert_eq!(state.life.tracked_signals_for_test(), 0, "privacy cleared the live buffer");
+
+        // A second click after release records the first shape.
+        platform.set_pointer(Some(pointer_sample(0, 0, 0)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        platform.set_pointer(Some(pointer_sample(10, 10, 1)));
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
+        assert_eq!(state.life.tracked_signals_for_test(), 1);
+        let export = state.life.export(state.now_unix()).unwrap().to_string();
+        assert!(
+            !export.contains("1599") && !export.contains("899") && !export.contains("1234"),
+            "raw pointer coordinates are never stored: {export}"
+        );
+        assert!(export.contains("15:8") && export.contains("0:0"), "only the coarse cells are kept: {export}");
+
+        // The desktop sense off stops the read too, with the off state shown.
+        let before = platform.pointer_reads();
+        save_settings(&state, |settings| settings.senses.desktop = false).unwrap();
+        assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Off));
+        assert_eq!(platform.pointer_reads(), before, "the desktop sense off never reads the pointer");
+        let view = build_view(&state);
+        assert!(!view.signals.desktop_on && !view.signals.availability.pointer_click);
+    }
+
+    #[tokio::test]
+    async fn accessibility_activations_feed_content_free_shapes_only_while_enabled() {
+        let dir = TempDir::new();
+        let state = Arc::new(AppState::new(dir.paths(), None).unwrap());
+        let platform = SignalPlatform::new();
+        state.senses.set_platform(Arc::clone(&platform) as Arc<dyn Platform>);
+        save_settings(&state, |settings| settings.senses.accessibility = true).unwrap();
+
+        platform.set_control(Some(control("editor", "push button", "Save Document", false)));
+        let mut last_note = None;
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.life.tracked_signals_for_test(), 0, "one activation is not a shape yet");
+        platform.set_control(Some(control("editor", "button", "Open Document", false)));
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.life.tracked_signals_for_test(), 1);
+        let view = build_view(&state);
+        assert!(view.signals.desktop_on && view.signals.accessibility_on);
+        assert!(view.signals.availability.accessibility_activation);
+        let export = state.life.export(state.now_unix()).unwrap().to_string();
+        assert!(
+            !export.contains("Save Document") && !export.contains("Open Document") && !export.contains("secret field text"),
+            "no raw accessible name or field text is stored: {export}"
+        );
+        assert!(export.contains("accessibility_activation"), "the shape keeps only app, role and name hash: {export}");
+
+        // A secure control never becomes an activation shape.
+        platform.set_control(Some(control("editor", "password text", "Password", true)));
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.life.tracked_signals_for_test(), 1, "password controls are skipped");
+
+        // Privacy turns the listener off and never reads the control.
+        let reads = platform.control_reads();
+        state.life.apply_for_test(buddy_core::Command::Privacy(true));
+        platform.set_control(Some(control("editor", "button", "Delete Document", false)));
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(platform.control_reads(), reads, "privacy never reads the control");
+        assert_eq!(state.life.tracked_signals_for_test(), 1);
+        let view = build_view(&state);
+        assert!(!view.signals.desktop_on && !view.signals.accessibility_on);
+
+        // With the accessibility sense off, a changed control feeds nothing.
+        save_settings(&state, |settings| {
+            settings.privacy_mode = false;
+            settings.senses.accessibility = false;
+        })
+        .unwrap();
+        platform.set_control(Some(control("editor", "button", "Delete Document", false)));
+        accessibility_tick(&state, &mut last_note).await;
+        assert_eq!(state.life.tracked_signals_for_test(), 1);
+        assert!(!build_view(&state).signals.accessibility_on);
+    }
+
+    #[test]
+    fn learned_signal_shapes_persist_and_only_safe_standing_answers_auto_run() {
+        let dir = TempDir::new();
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let safe_steps = [buddy_core::CoarseStep::opened_app("gnome-text-editor"), buddy_core::CoarseStep::opened_app("gnome-calculator")];
+        let base = 1_000_000.0;
+        for occurrence in 0..5u32 {
+            let day = if occurrence == 4 { 86_400.0 } else { 0.0 };
+            let at = base + day + f64::from(occurrence) * 300.0;
+            for (index, step) in safe_steps.iter().enumerate() {
+                state.life.observe_signal_at_for_test(step.clone(), at + index as f64);
+            }
+        }
+        let safe = state.life.signal_learned().into_iter().find(|shape| shape.steps == safe_steps).expect("the safe shape is a habit");
+        assert_eq!((safe.times, safe.days), (5, 2));
+        assert!(state.life.answer_signal(&safe.key, buddy_core::Answer::Always));
+        assert!(state.life.signal_may_auto_run(&safe.key));
+        let view = build_view(&state);
+        assert_eq!(view.signals.learned.len(), 1);
+        assert!(view.signals.learned[0].auto_run && view.signals.learned[0].safe_reversible);
+        assert_eq!(view.signals.answers.len(), 1);
+        assert!(view.signals.answers[0].auto_run);
+
+        // The learned shape and its standing answer survive reopening the computer.
+        let key = safe.key.clone();
+        drop(state);
+        let state = AppState::new(dir.paths(), None).unwrap();
+        let persisted = state.life.signal_learned().into_iter().find(|shape| shape.key == key).expect("persisted shape");
+        assert_eq!((persisted.times, persisted.days), (5, 2));
+        assert!(persisted.standing_yes);
+        assert!(state.life.signal_may_auto_run(&key));
+
+        // An unsafe click shape always asks, even with a standing yes.
+        let unsafe_steps = [buddy_core::CoarseStep::opened_app("gnome-text-editor"), buddy_core::CoarseStep::click(1, "0:0")];
+        let unsafe_base = base + 200_000.0;
+        for occurrence in 0..5u32 {
+            let day = if occurrence == 4 { 86_400.0 } else { 0.0 };
+            let at = unsafe_base + day + f64::from(occurrence) * 300.0;
+            for (index, step) in unsafe_steps.iter().enumerate() {
+                state.life.observe_signal_at_for_test(step.clone(), at + index as f64);
+            }
+        }
+        let unsafe_shape = state.life.signal_learned().into_iter().find(|shape| shape.steps == unsafe_steps).expect("the click shape is a habit");
+        assert!(!unsafe_shape.safe_reversible);
+        assert!(state.life.answer_signal(&unsafe_shape.key, buddy_core::Answer::Always));
+        assert!(!state.life.signal_may_auto_run(&unsafe_shape.key), "a standing yes never covers a click shape");
+        let view = build_view(&state);
+        assert!(!view.signals.learned.iter().find(|shape| shape.key == unsafe_shape.key).unwrap().auto_run);
+
+        // Revoking takes the standing answer away; the shape and its counts stay.
+        assert!(state.life.revoke_signal_answer(&key));
+        assert!(!state.life.signal_may_auto_run(&key));
+        assert!(state.life.signal_learned().iter().any(|shape| shape.key == key && !shape.standing_yes));
+        assert!(state.life.signal_answers().iter().all(|answer| answer.key != key));
+        let view = build_view(&state);
+        assert!(!view.signals.learned.iter().find(|shape| shape.key == key).unwrap().auto_run);
+        assert!(!state.life.answer_signal("missing-shape", buddy_core::Answer::Always));
     }
 }

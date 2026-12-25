@@ -129,6 +129,15 @@ pub enum CoarseStep {
 }
 
 impl CoarseStep {
+    /// The sense whose switch gates this step: accessibility activations need the
+    /// accessibility sense, every other coarse desktop signal needs the desktop sense.
+    pub fn required_sense(&self) -> &'static str {
+        match self {
+            Self::AccessibilityActivation { .. } => "accessibility",
+            _ => "desktop",
+        }
+    }
+
     pub fn opened_app(app: impl Into<String>) -> Self {
         Self::OpenedApp { app: trimmed(app) }
     }
