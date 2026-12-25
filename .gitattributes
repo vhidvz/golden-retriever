@@ -1,0 +1,15 @@
+# Text files are normalized to LF in the repository and checked out as LF on Windows and Linux,
+# so shell scripts, Node tools and Rust sources read the same bytes on both platforms.
+* text=auto eol=lf
+*.sh text eol=lf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.exe binary

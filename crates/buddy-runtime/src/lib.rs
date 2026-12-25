@@ -276,6 +276,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_linux_unit_is_user_level_loopback_and_uses_the_managed_store() {
         let unit =

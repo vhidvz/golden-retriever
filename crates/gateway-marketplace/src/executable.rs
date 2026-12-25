@@ -343,10 +343,7 @@ fn exact_keys(map: &Map<String, Value>, allowed: &[&str]) -> Result<(), Executab
 
 fn valid_text(raw: &str, max: usize, allow_empty: bool) -> bool {
     let trimmed = raw.trim();
-    if (!allow_empty && trimmed.is_empty()) || raw.chars().count() > max || raw.chars().any(|ch| ch == '\0' || ch.is_control()) {
-        return false;
-    }
-    true
+    !((!allow_empty && trimmed.is_empty()) || raw.chars().count() > max || raw.chars().any(|ch| ch == '\0' || ch.is_control()))
 }
 
 fn text_field(map: &Map<String, Value>, key: &str, max: usize) -> Result<String, ExecutableError> {

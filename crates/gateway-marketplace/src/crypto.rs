@@ -478,9 +478,9 @@ fn hex_decode(text: &str) -> Result<Vec<u8>, CryptoError> {
         return Err(CryptoError::InvalidEncoding);
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
-    for pair in bytes.chunks_exact(2) {
-        let high = hex_nibble(pair[0]).ok_or(CryptoError::InvalidEncoding)?;
-        let low = hex_nibble(pair[1]).ok_or(CryptoError::InvalidEncoding)?;
+    for &[high, low] in bytes.as_chunks::<2>().0 {
+        let high = hex_nibble(high).ok_or(CryptoError::InvalidEncoding)?;
+        let low = hex_nibble(low).ok_or(CryptoError::InvalidEncoding)?;
         out.push((high << 4) | low);
     }
     Ok(out)

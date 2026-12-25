@@ -1608,12 +1608,27 @@ mod tests {
         platform.set_pointer(Some(pointer_sample(10, 10, 1)));
         assert!(matches!(signals_tick(&state, &mut sensor).await, SignalsTick::Sampled(_)));
         assert_eq!(state.life.tracked_signals_for_test(), 1);
-        let export = state.life.export(state.now_unix()).unwrap().to_string();
-        assert!(
-            !export.contains("1599") && !export.contains("899") && !export.contains("1234"),
-            "raw pointer coordinates are never stored: {export}"
-        );
-        assert!(export.contains("15:8") && export.contains("0:0"), "only the coarse cells are kept: {export}");
+        let mut export = state.life.export(state.now_unix()).unwrap();
+        // Timestamps and random personality floats can contain any short digit string by chance;
+        // remove those volatile fields, then scan everything else so a leak anywhere still fails.
+        fn strip_volatile(value: &mut serde_json::Value) {
+            if let Some(map) = value.as_object_mut() {
+                for key in ["exported_at", "ts", "born_at", "last_seen", "last_day", "personality"] {
+                    map.remove(key);
+                }
+                for child in map.values_mut() {
+                    strip_volatile(child);
+                }
+            } else if let Some(list) = value.as_array_mut() {
+                for child in list {
+                    strip_volatile(child);
+                }
+            }
+        }
+        strip_volatile(&mut export);
+        let text = export.to_string();
+        assert!(!text.contains("1599") && !text.contains("899") && !text.contains("1234"), "raw pointer coordinates are never stored: {text}");
+        assert!(text.contains("15:8") && text.contains("0:0"), "only the coarse cells are kept: {text}");
 
         // The desktop sense off stops the read too, with the off state shown.
         let before = platform.pointer_reads();

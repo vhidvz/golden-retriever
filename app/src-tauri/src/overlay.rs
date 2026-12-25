@@ -311,6 +311,7 @@ struct Screen {
 /// How far the work area sits inside the monitor output: left, right and bottom insets. A
 /// layer-shell surface anchored to the output edges uses these as margins to stay above a
 /// taskbar or beside a dock.
+#[cfg(any(target_os = "linux", test))]
 fn layer_margins(screen: &Screen) -> (i32, i32, i32) {
     let left = (screen.position.x - screen.output_position.x).max(0);
     let right = (screen.output_position.x + i32::try_from(screen.output_size.width).unwrap_or(i32::MAX)

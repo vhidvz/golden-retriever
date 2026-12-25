@@ -9,8 +9,8 @@ use crate::models;
 use crate::paths::replace_with_retry;
 use buddy_ai::LocalError;
 use buddy_runtime::{
-    ArchiveKind, DEFAULT_PORT, HOST_ENV, MODELS_ENV, PinnedRuntime, RuntimeState, SERVICE_NAME, current_platform, entry_is_safe, linux_user_unit,
-    pick_port, pinned_for, safe_join,
+    ArchiveKind, DEFAULT_PORT, HOST_ENV, MODELS_ENV, PinnedRuntime, RuntimeState, SERVICE_NAME, current_platform, entry_is_safe, pick_port,
+    pinned_for, safe_join,
 };
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -378,7 +378,7 @@ fn start_service(state: &AppState, install_dir: &Path, port: u16) -> Result<(), 
         let unit_dir = config_home.ok_or("service_failed")?.join("systemd").join("user");
         std::fs::create_dir_all(&unit_dir).map_err(|_| "service_failed")?;
         let unit_path = unit_dir.join(format!("{SERVICE_NAME}.service"));
-        std::fs::write(&unit_path, linux_user_unit(install_dir, &models_dir, port)).map_err(|_| "service_failed")?;
+        std::fs::write(&unit_path, buddy_runtime::linux_user_unit(install_dir, &models_dir, port)).map_err(|_| "service_failed")?;
         let reload = std::process::Command::new("systemctl")
             .args(["--user", "daemon-reload"])
             .stdin(std::process::Stdio::null())
