@@ -211,23 +211,173 @@ pub fn fullscreen() -> Option<bool> {
     Some(false)
 }
 
+/// Compositor-specific active-window readers for Wayland-native Linux sessions (OQ-31).
+///
+/// Only the compositor's own IPC socket is read, never an external command, a title or window
+/// content. Sway/wlroots speaks i3-ipc (`GET_TREE`); Hyprland answers `activewindow` on its
+/// instance socket. KDE/KWin and GNOME expose no small, standard active-window API without a
+/// separate extension or helper tool, so they return `None` and the AT-SPI fallback remains.
+#[cfg(target_os = "linux")]
+mod compositor {
+    use std::io::{Read, Write};
+    use std::net::Shutdown;
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    /// A slow or wedged compositor socket must never stall the focus loop.
+    const IO_TIMEOUT: Duration = Duration::from_millis(250);
+    /// Bound what one socket reply can allocate; a tree is far smaller than this.
+    const MAX_REPLY: usize = 8 * 1024 * 1024;
+
+    /// i3-ipc `GET_TREE` message type.
+    const I3_GET_TREE: u32 = 4;
+
+    fn with_timeouts(stream: UnixStream) -> Option<UnixStream> {
+        stream.set_read_timeout(Some(IO_TIMEOUT)).ok()?;
+        stream.set_write_timeout(Some(IO_TIMEOUT)).ok()?;
+        Some(stream)
+    }
+
+    /// Reads the focused node from a Sway i3-ipc `GET_TREE` reply. The focused window's
+    /// `app_id` wins; an XWayland window has a null `app_id`, so `window_properties.class` is
+    /// the fallback. Node `name` is the window title and is deliberately never read.
+    pub(super) fn parse_sway_focus(payload: &str) -> Option<(String, u32)> {
+        let tree: serde_json::Value = serde_json::from_str(payload).ok()?;
+        focused_node(&tree)
+    }
+
+    fn focused_node(node: &serde_json::Value) -> Option<(String, u32)> {
+        if node.get("focused").and_then(serde_json::Value::as_bool) == Some(true) {
+            let app_id = node.get("app_id").and_then(serde_json::Value::as_str).map(str::trim).filter(|app| !app.is_empty());
+            let class = node
+                .get("window_properties")
+                .and_then(|properties| properties.get("class"))
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|class| !class.is_empty());
+            if let Some(app) = app_id.or(class) {
+                let pid = node.get("pid").and_then(serde_json::Value::as_u64).and_then(|pid| u32::try_from(pid).ok()).unwrap_or(0);
+                return Some((app.to_string(), pid));
+            }
+        }
+        for key in ["nodes", "floating_nodes"] {
+            if let Some(children) = node.get(key).and_then(serde_json::Value::as_array) {
+                for child in children {
+                    if let Some(found) = focused_node(child) {
+                        return Some(found);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn read_i3_reply(stream: &mut UnixStream) -> Option<String> {
+        let mut header = [0u8; 14];
+        stream.read_exact(&mut header).ok()?;
+        if &header[..6] != b"i3-ipc" {
+            return None;
+        }
+        let length = u32::from_le_bytes(header[6..10].try_into().ok()?) as usize;
+        let kind = u32::from_le_bytes(header[10..14].try_into().ok()?);
+        if kind != I3_GET_TREE || length == 0 || length > MAX_REPLY {
+            return None;
+        }
+        let mut payload = vec![0u8; length];
+        stream.read_exact(&mut payload).ok()?;
+        String::from_utf8(payload).ok()
+    }
+
+    pub(super) fn sway_focus_app() -> Option<(String, u32)> {
+        let path = std::env::var_os("SWAYSOCK")?;
+        if path.is_empty() {
+            return None;
+        }
+        let mut stream = with_timeouts(UnixStream::connect(path).ok()?)?;
+        let mut request = Vec::with_capacity(14);
+        request.extend_from_slice(b"i3-ipc");
+        request.extend_from_slice(&0u32.to_le_bytes());
+        request.extend_from_slice(&I3_GET_TREE.to_le_bytes());
+        stream.write_all(&request).ok()?;
+        let payload = read_i3_reply(&mut stream)?;
+        parse_sway_focus(&payload)
+    }
+
+    /// Parses the line-oriented `activewindow` reply from Hyprland's IPC socket. The window
+    /// `title` and `initialTitle` lines are ignored; only the application's class and pid are
+    /// read. `class` is preferred and `initialClass` is the fallback.
+    pub(super) fn parse_hyprland_activewindow(reply: &str) -> Option<(String, u32)> {
+        let mut class: Option<&str> = None;
+        let mut initial_class: Option<&str> = None;
+        let mut pid = 0u32;
+        for line in reply.lines() {
+            let Some((key, value)) = line.split_once(':') else { continue };
+            let value = value.trim();
+            match key.trim() {
+                "class" if !value.is_empty() => class = Some(value),
+                "initialClass" if !value.is_empty() => initial_class = Some(value),
+                "pid" => pid = value.parse().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Some((class.or(initial_class)?.to_string(), pid))
+    }
+
+    pub(super) fn hyprland_focus_app() -> Option<(String, u32)> {
+        let signature = std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok()?;
+        let runtime = std::env::var_os("XDG_RUNTIME_DIR")?;
+        if signature.trim().is_empty() || runtime.is_empty() {
+            return None;
+        }
+        let path = std::path::PathBuf::from(runtime).join("hypr").join(&signature).join(".socket.sock");
+        let mut stream = with_timeouts(UnixStream::connect(path).ok()?)?;
+        stream.write_all(b"activewindow\n").ok()?;
+        let _ = stream.shutdown(Shutdown::Write);
+        let mut reply = Vec::new();
+        stream.take((MAX_REPLY + 1) as u64).read_to_end(&mut reply).ok()?;
+        if reply.len() > MAX_REPLY {
+            return None;
+        }
+        parse_hyprland_activewindow(&String::from_utf8_lossy(&reply))
+    }
+}
+
+/// The focused application's name from the Wayland compositor's IPC socket, when the session
+/// exposes one (Sway/wlroots, then Hyprland). Returns `None` on other platforms, when the
+/// compositor is unknown (KDE/KWin has no small standard API; GNOME needs an extension), and
+/// when the socket or protocol is unavailable. Own-process windows and blank names are
+/// filtered exactly like the xcap path; titles and contents are never read.
+pub fn compositor_focus_app() -> Option<String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let (app, pid) = compositor::sway_focus_app().or_else(compositor::hyprland_focus_app)?;
+        pick_focused(&app, pid, std::process::id())
+    }
+}
+
 /// The focused application's name, never its title or contents.
 ///
-/// On Linux this reads the X11 `_NET_ACTIVE_WINDOW` and the window's `WM_CLASS` through
-/// `xcap`; a Wayland-native session with no X11 active window reports `None`.
+/// On Linux this first reads the X11 `_NET_ACTIVE_WINDOW` and window's `WM_CLASS` through
+/// `xcap`; when no X11/XWayland window is focused it falls back to the compositor's own IPC
+/// socket (Sway, then Hyprland). A session with neither reports `None`.
 pub fn focus_app() -> Option<String> {
-    let windows = xcap::Window::all().ok()?;
-    for window in windows {
-        if !window.is_focused().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
-            continue;
-        }
-        let pid = window.pid().unwrap_or(0);
-        let app = window.app_name().unwrap_or_default();
-        if let Some(app) = pick_focused(&app, pid, std::process::id()) {
-            return Some(app);
+    if let Ok(windows) = xcap::Window::all() {
+        for window in windows {
+            if !window.is_focused().unwrap_or(false) || window.is_minimized().unwrap_or(false) {
+                continue;
+            }
+            let pid = window.pid().unwrap_or(0);
+            let app = window.app_name().unwrap_or_default();
+            if let Some(app) = pick_focused(&app, pid, std::process::id()) {
+                return Some(app);
+            }
         }
     }
-    None
+    compositor_focus_app()
 }
 
 /// The focused window's application and title, or `None` when it cannot be determined.
@@ -444,5 +594,87 @@ mod tests {
         assert_eq!(pick_focused("  Firefox ", 42, 7), Some("Firefox".into()));
         assert_eq!(pick_focused("Golden Retriever", 7, 7), None, "our own windows are not a user app");
         assert_eq!(pick_focused("   ", 42, 7), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    const SWAY_TREE: &str = r#"{
+        "type": "root",
+        "name": "root",
+        "focused": false,
+        "nodes": [
+            {
+                "type": "output",
+                "name": "eDP-1",
+                "focused": false,
+                "nodes": [
+                    {
+                        "type": "workspace",
+                        "name": "1",
+                        "focused": false,
+                        "nodes": [
+                            {
+                                "type": "con",
+                                "name": "Secret document title",
+                                "app_id": null,
+                                "pid": 1234,
+                                "focused": false,
+                                "window_properties": { "class": "firefox", "instance": "Navigator" },
+                                "nodes": []
+                            },
+                            {
+                                "type": "con",
+                                "name": "Terminal title",
+                                "app_id": "Alacritty",
+                                "pid": 4242,
+                                "focused": true,
+                                "window_properties": null,
+                                "nodes": []
+                            }
+                        ],
+                        "floating_nodes": []
+                    }
+                ]
+            }
+        ],
+        "floating_nodes": []
+    }"#;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sway_tree_parser_reads_the_focused_nodes_app_id_or_xwayland_class() {
+        let (app, pid) = compositor::parse_sway_focus(SWAY_TREE).expect("a focused node");
+        assert_eq!((app.as_str(), pid), ("Alacritty", 4242), "app_id wins and the title is ignored");
+
+        let mut tree: serde_json::Value = serde_json::from_str(SWAY_TREE).unwrap();
+        let workspace = &mut tree["nodes"][0]["nodes"][0]["nodes"];
+        workspace[0]["focused"] = serde_json::Value::Bool(true);
+        workspace[1]["focused"] = serde_json::Value::Bool(false);
+        let (app, pid) = compositor::parse_sway_focus(&tree.to_string()).expect("the xwayland node");
+        assert_eq!((app.as_str(), pid), ("firefox", 1234), "window_properties.class is the fallback");
+
+        let none = r#"{"type":"root","focused":false,"nodes":[{"type":"con","app_id":"x","focused":false,"nodes":[]}]}"#;
+        assert_eq!(compositor::parse_sway_focus(none), None);
+        assert_eq!(compositor::parse_sway_focus("not json"), None);
+        let blank = r#"{"type":"con","app_id":"   ","focused":true,"window_properties":{"class":""},"nodes":[]}"#;
+        assert_eq!(compositor::parse_sway_focus(blank), None);
+        let own = pick_focused("Alacritty", 4242, 4242);
+        assert_eq!(own, None, "the compositor pid filters our own window");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn hyprland_activewindow_parser_reads_class_and_initial_class_never_the_title() {
+        let reply = "window address: 0x55d0\n at: 10,20\n size: 800,600\n workspace: 1 (1)\n\
+class: kitty\ntitle: Hidden title\ninitialClass: kitty-origin\ninitialTitle: Origin\npid: 4242\nxwayland: 0\n";
+        let (app, pid) = compositor::parse_hyprland_activewindow(reply).expect("an active window");
+        assert_eq!((app.as_str(), pid), ("kitty", 4242));
+        assert!(!app.contains("Hidden"), "the title is never read");
+
+        let fallback = "class: \ninitialClass: org.gnome.Calculator\npid: 99\ntitle: Private\n";
+        let (app, pid) = compositor::parse_hyprland_activewindow(fallback).expect("the initial class");
+        assert_eq!((app.as_str(), pid), ("org.gnome.Calculator", 99));
+
+        assert_eq!(compositor::parse_hyprland_activewindow("Invalid"), None);
+        assert_eq!(compositor::parse_hyprland_activewindow("class:   \ninitialClass:  \npid: 1\n"), None);
     }
 }
