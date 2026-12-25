@@ -11,6 +11,7 @@ import {
   type MarketplaceEntitlement,
   type MarketplaceListing,
   type MarketplacePayout,
+  type MarketplacePrepared,
   type MarketplaceRow,
   type MarketplaceStateView,
   type PrivateSkill,
@@ -63,6 +64,11 @@ const selectedListing = ref<MarketplaceListing | null>(null);
 const detailLoading = ref<string | null>(null);
 const detailError = ref<string | null>(null);
 const granting = ref<string | null>(null);
+// Explicit Prepare action state per listing/version. The prepare view holds verified encrypted
+// metadata only; no plaintext, body preview or key material is ever stored or shown here.
+const prepared = ref<Record<string, MarketplacePrepared>>({});
+const preparingKey = ref<string | null>(null);
+const prepareErrors = ref<Record<string, string>>({});
 
 // Publication requests and creator earnings. The server owns review, KYC and the figures; the
 // page shows its answers untouched and never invents a reason, age, split or balance.
@@ -174,6 +180,14 @@ function marketplaceErrorText(code: string): string {
 
 function actionErrorText(code: string): string {
   return code === "grant_failed" ? t.value.skills.marketplace.grantFailed : marketplaceErrorText(code);
+}
+
+function marketplaceKey(row: MarketplaceRow): string {
+  return `${row.id}:${row.version}`;
+}
+
+function preparedText(): string {
+  return t.value.skills.marketplace.prepared;
 }
 
 function moneyText(micro: number, currency: string): string {
@@ -419,6 +433,9 @@ async function loadMarketplace(): Promise<void> {
   earningsError.value = null;
   publishError.value = null;
   selectedListing.value = null;
+  prepared.value = {};
+  preparingKey.value = null;
+  prepareErrors.value = {};
   try {
     const snapshot = await api.marketplaceState();
     marketplace.value = snapshot;
@@ -543,6 +560,31 @@ async function grantFree(row: MarketplaceRow): Promise<void> {
     marketplaceActionError.value = code;
   } finally {
     granting.value = null;
+  }
+}
+
+async function prepareSkill(row: MarketplaceRow): Promise<void> {
+  const key = marketplaceKey(row);
+  if (preparingKey.value) return;
+  preparingKey.value = key;
+  const nextErrors = { ...prepareErrors.value };
+  delete nextErrors[key];
+  prepareErrors.value = nextErrors;
+  try {
+    const result = await api.marketplacePrepare(row.id, row.version);
+    if (result.verified && result.state === "encrypted_cached" && result.encrypted_only) {
+      prepared.value = { ...prepared.value, [key]: result };
+    } else {
+      prepareErrors.value = { ...prepareErrors.value, [key]: "invalid" };
+    }
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    prepareErrors.value = { ...prepareErrors.value, [key]: code };
+  } finally {
+    preparingKey.value = null;
   }
 }
 
@@ -881,6 +923,13 @@ async function confirmHelper(): Promise<void> {
                     <template v-if="row.pricing === 'free'">
                       <template v-if="entitlementStatus(row) === 'granted'">
                         <span class="small muted">{{ t.skills.marketplace.badges.included }}</span>
+                        <template v-if="marketplace.signed_in">
+                          <span v-if="prepared[marketplaceKey(row)]" role="status" class="small ok">{{ preparedText() }}</span>
+                          <button v-else :disabled="preparingKey === marketplaceKey(row)" @click="prepareSkill(row)">
+                            {{ preparingKey === marketplaceKey(row) ? t.skills.marketplace.preparing : t.skills.marketplace.prepare }}
+                          </button>
+                        </template>
+                        <NuxtLink v-else to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
                       </template>
                       <template v-else-if="!marketplace.signed_in">
                         <NuxtLink to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
@@ -891,7 +940,15 @@ async function confirmHelper(): Promise<void> {
                     </template>
                     <template v-else-if="row.pricing === 'paid'">
                       <span class="small muted">{{ fill(t.skills.marketplace.priceLabel, { price: priceText(row) }) }}</span>
-                      <button v-if="entitlementStatus(row) === 'granted'" disabled>{{ t.skills.marketplace.useSoon }}</button>
+                      <template v-if="entitlementStatus(row) === 'granted'">
+                        <template v-if="marketplace.signed_in">
+                          <span v-if="prepared[marketplaceKey(row)]" role="status" class="small ok">{{ preparedText() }}</span>
+                          <button v-else :disabled="preparingKey === marketplaceKey(row)" @click="prepareSkill(row)">
+                            {{ preparingKey === marketplaceKey(row) ? t.skills.marketplace.preparing : t.skills.marketplace.prepare }}
+                          </button>
+                        </template>
+                        <NuxtLink v-else to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
+                      </template>
                       <template v-else>
                         <button disabled>{{ fill(t.skills.marketplace.buy, { price: priceText(row) }) }}</button>
                         <span class="small muted">{{ t.skills.marketplace.buyUnavailable }}</span>
@@ -901,6 +958,9 @@ async function confirmHelper(): Promise<void> {
                       <button disabled>{{ t.skills.marketplace.useSoon }}</button>
                     </template>
                   </div>
+                  <p v-if="prepareErrors[marketplaceKey(row)]" role="alert" class="warn">
+                    {{ marketplaceErrorText(prepareErrors[marketplaceKey(row)] ?? "") }}
+                  </p>
                 </div>
               </li>
             </ul>

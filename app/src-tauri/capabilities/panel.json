@@ -75,6 +75,7 @@
     "allow-marketplace-publish-apply",
     "allow-marketplace-publisher-applications",
     "allow-marketplace-publisher-earnings",
+    "allow-marketplace-prepare",
     "allow-workflows-state",
     "allow-workflow-record-start",
     "allow-workflow-record-stop",

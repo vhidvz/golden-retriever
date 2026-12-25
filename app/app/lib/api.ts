@@ -612,6 +612,20 @@ export interface MarketplaceEarnings {
   payouts: MarketplacePayout[];
 }
 
+/** Verified encrypted metadata from an explicit Prepare action; there is no plaintext or key field. */
+export interface MarketplacePrepared {
+  listing_id: string;
+  skill_id: string;
+  version: number;
+  /** Always `encrypted_cached`: the copy on disk is verified and encrypted. */
+  state: "encrypted_cached";
+  verified: boolean;
+  encrypted_only: boolean;
+  artifact_size: number;
+  artifact_hash: string;
+  key_id: string;
+}
+
 /** One typed step of a routine; the Rust enum is adjacently tagged by `kind`. */
 export type WorkflowStep =
   | { kind: "open_app"; app: string }
@@ -1155,6 +1169,8 @@ export const api = {
     invoke<MarketplaceApplication>("marketplace_publish_apply", { request }),
   marketplacePublisherApplications: () => invoke<MarketplaceApplication[]>("marketplace_publisher_applications"),
   marketplacePublisherEarnings: () => invoke<MarketplaceEarnings>("marketplace_publisher_earnings"),
+  marketplacePrepare: (listingId: string, version: number) =>
+    invoke<MarketplacePrepared>("marketplace_prepare", { listingId, version }),
   workflowsState: () => invoke<WorkflowsView>("workflows_state"),
   workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
   workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),

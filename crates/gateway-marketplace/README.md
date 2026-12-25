@@ -28,6 +28,12 @@ Dependencies:
   Tests pin it to the RFC 7748 Alice/Bob shared secret and the server's fixture vectors.
   Replacing it with a raw-key-capable vetted crate is possible when one is in the dependency
   graph.
+- Device key pair generation (`DeviceKeyPair::generate`, 2026-12-25): 32 random bytes from
+  `ring::rand::SystemRandom` via `SecureRandom::fill` (ring 0.17.14 local crate source), with
+  the public key derived from the private key through the RFC 7748 base point. Tests prove two
+  draws differ, the RFC 7748 fixture key derives the server's public key, and base64 round-trips
+  through the credential-store representation. `Debug` redacts both keys and the private key
+  zeroizes on drop.
 
 ## Wire protocol
 
@@ -96,11 +102,12 @@ signature/manifest/version/skill/hash, malformed input, canonical Unicode JSON a
 
 ## Remaining
 
-- **T8.2b/T8.4**: manifest/action vocabulary and local execution/permission checks, encrypted
-  artifact + wrapped-key cache tied to `granted` entitlement state, OS credential store for the
-  device private key, app commands/setup wiring (shared `model_gateway.base_url` and session
-  token), localized error sentences and interface views. Checkout (`/v1/checkout/sessions`) is
-  outside this crate; the payment gateway client owns the payment flow.
+- **T8.2b/T8.4**: manifest/action vocabulary and local execution/permission checks (T8.4).
+  The app layer now owns the OS credential store for the device private key, device
+  registration, the encrypted artifact + wrapped-key cache tied to `granted` entitlement state,
+  localized error sentences and the minimal Skills interface view; checkout
+  (`/v1/checkout/sessions`) is outside this crate and the payment gateway client owns the
+  payment flow.
 - **Server contract gaps confirmed in the code**: the apply request has no free/paid field and
   approving always creates a paid listing; applications expose no rejection reason; payout rows
   omit `created_at`/`paid_at` and skill/listing identity; catalog rows carry no `review_status`

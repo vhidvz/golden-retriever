@@ -4,7 +4,7 @@
 
 use anyhow::{Context, Result};
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -73,6 +73,16 @@ impl Paths {
         self.data_dir.join("updates")
     }
 
+    /// The marketplace's encrypted cache: only encrypted artifact bytes, wrapped keys and public
+    /// version metadata live here; decrypted skill text is never written under this folder.
+    pub fn marketplace_dir(&self) -> PathBuf {
+        self.data_dir.join("marketplace")
+    }
+
+    pub fn marketplace_cache_dir(&self) -> PathBuf {
+        self.marketplace_dir().join("cache")
+    }
+
     /// The managed local runtime's own folder, its model store and its small state files.
     pub fn runtime_dir(&self) -> PathBuf {
         self.data_dir.join("runtime")
@@ -116,6 +126,56 @@ pub fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> Result<()> {
     }
     replace_with_retry(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
     Ok(())
+}
+
+/// Creates a directory only the current user can open: mode 0700 on Unix, the account's
+/// default profile ACL on Windows.
+pub fn ensure_private_dir(path: &Path) -> Result<()> {
+    std::fs::create_dir_all(path).with_context(|| format!("creating {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).with_context(|| format!("restricting {}", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes a private file atomically: mode 0600 on Unix from the first open, flushed and
+/// renamed so a crash leaves either the old or the new bytes and a failed write leaves no
+/// temporary file behind.
+pub fn write_private_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_extension("tmp");
+    let write = || -> Result<()> {
+        #[cfg(unix)]
+        let options = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true).mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            options
+        };
+        let mut file = options.open(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        replace_with_retry(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    };
+    let outcome = write();
+    if outcome.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    outcome
 }
 
 const LOCK_RETRY_MS: u64 = 50;

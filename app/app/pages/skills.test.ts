@@ -31,6 +31,7 @@ const apiMock = vi.hoisted(() => ({
   marketplacePublishApply: vi.fn(),
   marketplacePublisherApplications: vi.fn(),
   marketplacePublisherEarnings: vi.fn(),
+  marketplacePrepare: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -61,6 +62,7 @@ vi.mock("~/lib/api", () => ({
     marketplacePublishApply: apiMock.marketplacePublishApply,
     marketplacePublisherApplications: apiMock.marketplacePublisherApplications,
     marketplacePublisherEarnings: apiMock.marketplacePublisherEarnings,
+    marketplacePrepare: apiMock.marketplacePrepare,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -249,6 +251,18 @@ const EMPTY_EARNINGS = {
   payouts: [],
 };
 
+const PREPARED = {
+  listing_id: FREE_ROW.id,
+  skill_id: FREE_ROW.skill_id,
+  version: 1,
+  state: "encrypted_cached",
+  verified: true,
+  encrypted_only: true,
+  artifact_size: 150,
+  artifact_hash: "48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2",
+  key_id: "33333333-3333-4333-8333-333333333333",
+};
+
 const EARNINGS = {
   publisher: {
     id: "77777777-7777-4777-8777-777777777777",
@@ -342,6 +356,7 @@ beforeEach(() => {
   apiMock.marketplacePublishApply.mockResolvedValue(PENDING_APPLICATION);
   apiMock.marketplacePublisherApplications.mockResolvedValue([]);
   apiMock.marketplacePublisherEarnings.mockResolvedValue(EMPTY_EARNINGS);
+  apiMock.marketplacePrepare.mockResolvedValue(PREPARED);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -864,6 +879,78 @@ describe("Skills", () => {
     expect(row.text()).toContain("Included");
     expect(row.findAll("button").some((button) => button.text() === "Get")).toBe(false);
     wrapper.unmount();
+  });
+
+  it("prepares an entitled skill, shows the verified encrypted cache state and never renders plaintext", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    apiMock.marketplacePrepare.mockResolvedValue({
+      ...PREPARED,
+      // Hostile extra fields must never reach the view: the page only reads verified metadata.
+      plaintext: "secret skill plaintext must not render",
+      body: "secret body must not render",
+      wrapped_key: "secret wrapped key must not render",
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    const prepare = row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!;
+    expect(prepare).toBeDefined();
+    await prepare.trigger("click");
+    await flushPromises();
+
+    expect(apiMock.marketplacePrepare).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version);
+    expect(row.text()).toContain("Included");
+    expect(row.text()).toContain("Encrypted copy verified and saved");
+    expect(row.text()).not.toContain("secret skill plaintext");
+    expect(row.text()).not.toContain("secret body");
+    expect(row.text()).not.toContain("secret wrapped key");
+    expect(row.text()).not.toContain("48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2");
+    expect(row.findAll("button").some((button) => button.text() === "Fetch encrypted skill")).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("offers the fetch action for a paid entitled version instead of the unavailable stub", async () => {
+    const paidEntitlement = { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: PAID_ROW.version };
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([paidEntitlement]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    const prepare = row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!;
+    expect(prepare).toBeDefined();
+    expect((prepare.element as HTMLButtonElement).disabled).toBe(false);
+    expect(row.text()).not.toContain("Using marketplace skills is not available yet.");
+    await prepare.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplacePrepare).toHaveBeenCalledWith(PAID_ROW.id, PAID_ROW.version);
+    wrapper.unmount();
+  });
+
+  it("words prepare errors for entitlement, tampering, offline and signed-out states without a cache claim", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    const cases = [
+      ["entitlement_required", "You need this skill before its copy can be fetched."],
+      ["artifact_verification_failed", "This skill failed its security check and was not saved."],
+      ["unreachable", "The skill marketplace can't be reached right now."],
+      ["not_signed_in", "Sign in to see your skills."],
+    ] as const;
+    for (const [code, sentence] of cases) {
+      apiMock.marketplacePrepare.mockRejectedValueOnce({ code });
+      const wrapper = await mountSuspended(App, { route: "/skills" });
+      await flushPromises();
+      const row = marketplaceCard(wrapper).find(".marketplace-row");
+      const prepare = row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!;
+      expect(prepare, code).toBeDefined();
+      await prepare.trigger("click");
+      await flushPromises();
+      expect(row.text()).toContain(sentence);
+      expect(row.text()).not.toContain("Encrypted copy verified and saved");
+      wrapper.unmount();
+    }
   });
 
   it("shows an unknown entitlement honestly when the personal read fails", async () => {

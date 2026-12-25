@@ -2233,6 +2233,7 @@ dependencies = [
  "gtk",
  "http-stub",
  "image",
+ "keyring",
  "minisign-verify",
  "nokhwa",
  "reqwest",

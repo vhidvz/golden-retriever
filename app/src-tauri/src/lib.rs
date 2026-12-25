@@ -115,6 +115,19 @@ impl AppState {
         clock: Arc<dyn Clock>,
         store: Arc<dyn RefreshStore>,
     ) -> anyhow::Result<AppState> {
+        Self::with_stores(paths, session, ai, clock, store, Arc::new(marketplace::KeyringDeviceStore))
+    }
+
+    /// The same with both credential stores injected: the refresh token's and the marketplace
+    /// device private key's. Tests pass in-memory stores so no real keyring is touched.
+    pub(crate) fn with_stores(
+        paths: Paths,
+        session: Option<AccountSession>,
+        ai: models::Ai,
+        clock: Arc<dyn Clock>,
+        store: Arc<dyn RefreshStore>,
+        device_store: Arc<dyn marketplace::DeviceKeyStore>,
+    ) -> anyhow::Result<AppState> {
         let developer = session.is_some();
         let update_file = paths.update_file();
         let update_download_dir = paths.update_download_dir();
@@ -143,7 +156,7 @@ impl AppState {
             mcp,
             usage,
             skills,
-            marketplace: marketplace::MarketplaceHost::default(),
+            marketplace: marketplace::MarketplaceHost::new(device_store),
             senses,
             workflows: workflows::WorkflowsHost::new(),
             reflection: reflection::ReflectionHost::default(),
@@ -565,6 +578,7 @@ pub fn run() {
             marketplace::marketplace_publish_apply,
             marketplace::marketplace_publisher_applications,
             marketplace::marketplace_publisher_earnings,
+            marketplace::marketplace_prepare,
             workflows::workflows_state,
             workflows::workflow_record_start,
             workflows::workflow_record_stop,

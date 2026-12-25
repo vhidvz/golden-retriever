@@ -14,15 +14,19 @@
 //! Sources read on 2026-12-25: `server/marketplace/crypto.py`,
 //! `server/marketplace/services.py`, `server/marketplace/tests/test_marketplace.py` and
 //! `docs/golden-retriever/contracts/marketplace.md`. Ed25519 verification uses `ring` 0.17.14
-//! (local crates.io source; `ring::signature::ED25519`). HMAC-SHA256 uses `hmac` 0.13.0 and
-//! `sha2` 0.11.3 (RustCrypto; local crate sources). Ring 0.17.14's agreement API only accepts
-//! generated ephemeral private keys, not a raw device key from the credential store, so the
-//! RFC 7748 X25519 ladder is implemented locally against the server's `x25519` and RFC 7748
-//! vectors (see the crate README). Secrets are zeroized on drop and redacted from `Debug`.
+//! (local crates.io source; `ring::signature::ED25519`). Device key generation draws 32 bytes
+//! from the operating system's secure random source through `ring::rand::SystemRandom` and
+//! `SecureRandom::fill` (ring 0.17.14 local crate source); the public key is derived with the
+//! RFC 7748 base point. HMAC-SHA256 uses `hmac` 0.13.0 and `sha2` 0.11.3 (RustCrypto; local
+//! crate sources). Ring 0.17.14's agreement API only accepts generated ephemeral private keys,
+//! not a raw device key from the credential store, so the RFC 7748 X25519 ladder is implemented
+//! locally against the server's `x25519` and RFC 7748 vectors (see the crate README). Secrets
+//! are zeroized on drop and redacted from `Debug`.
 
 use crate::wire::{VersionPublic, WrappedKey};
 use base64::Engine as _;
 use hmac::{Hmac, KeyInit, Mac};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::signature::UnparsedPublicKey;
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -52,6 +56,8 @@ pub enum CryptoError {
     InvalidWrap,
     #[error("the manifest contains a number that cannot be canonicalized")]
     UnsupportedManifestNumber,
+    #[error("the operating system's random source could not be read")]
+    RandomnessUnavailable,
 }
 
 /// A 32-byte content key. Redacted from `Debug` and zeroized on drop.
@@ -76,6 +82,80 @@ impl fmt::Debug for ContentKey {
 impl Drop for ContentKey {
     fn drop(&mut self) {
         self.0.zeroize();
+    }
+}
+
+/// A device's X25519 key pair. The private key is zeroized on drop and both keys are redacted
+/// from `Debug`; only the credential store or the crypto calls inside this crate see the
+/// private bytes.
+#[derive(Clone)]
+pub struct DeviceKeyPair {
+    private: [u8; 32],
+    public: [u8; 32],
+}
+
+const X25519_BASEPOINT: [u8; 32] = {
+    let mut point = [0u8; 32];
+    point[0] = 9;
+    point
+};
+
+impl DeviceKeyPair {
+    /// Generates a fresh device key pair from the operating system's secure random source
+    /// (`ring::rand::SystemRandom`, ring 0.17.14), never from a pseudo-random or fixed value.
+    pub fn generate() -> Result<Self, CryptoError> {
+        let random = SystemRandom::new();
+        let mut private = [0u8; 32];
+        random.fill(&mut private).map_err(|_| CryptoError::RandomnessUnavailable)?;
+        Ok(Self::from_private_bytes(private))
+    }
+
+    /// Rebuilds a key pair from the 32 private bytes kept in the credential store. The public
+    /// key is derived from the private key with RFC 7748's base point.
+    pub fn from_private_bytes(private: [u8; 32]) -> Self {
+        let public = x25519(&private, &X25519_BASEPOINT);
+        Self { private, public }
+    }
+
+    /// Rebuilds a key pair from the base64 private key stored in the OS credential store.
+    pub fn from_private_base64(text: &str) -> Result<Self, CryptoError> {
+        let mut bytes = base64::engine::general_purpose::STANDARD.decode(text.trim().as_bytes()).map_err(|_| CryptoError::InvalidEncoding)?;
+        let private: [u8; 32] = bytes.as_slice().try_into().map_err(|_| CryptoError::InvalidEncoding)?;
+        bytes.zeroize();
+        Ok(Self::from_private_bytes(private))
+    }
+
+    /// The base64 private key for the credential store. Never write this to a file, log or view.
+    pub fn private_key_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.private)
+    }
+
+    /// The base64 public key sent to `POST /v1/marketplace/devices`.
+    pub fn public_key_base64(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(self.public)
+    }
+
+    /// The 32 private bytes for the crate's unwrap/decrypt calls.
+    pub fn private_bytes(&self) -> &[u8; 32] {
+        &self.private
+    }
+
+    /// The 32 public bytes for the crate's unwrap/decrypt calls.
+    pub fn public_bytes(&self) -> &[u8; 32] {
+        &self.public
+    }
+}
+
+impl fmt::Debug for DeviceKeyPair {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DeviceKeyPair").field("private", &"<redacted>").field("public", &"<redacted>").finish()
+    }
+}
+
+impl Drop for DeviceKeyPair {
+    fn drop(&mut self) {
+        self.private.zeroize();
+        self.public.zeroize();
     }
 }
 
@@ -885,6 +965,40 @@ mod tests {
         assert_eq!(format_python_float(0.0001).unwrap(), "0.0001");
         assert_eq!(format_python_float(0.00001).unwrap(), "1e-05");
         assert_eq!(format_python_float(1e20).unwrap(), "1e+20");
+    }
+
+    #[test]
+    fn generated_device_keypairs_use_real_randomness_and_derive_rfc7748_public_keys() {
+        let first = DeviceKeyPair::generate().unwrap();
+        let second = DeviceKeyPair::generate().unwrap();
+        assert_ne!(first.private_bytes(), second.private_bytes(), "two generated keys differ");
+        assert_ne!(first.public_bytes(), second.public_bytes());
+
+        let vectors = Vectors::load();
+        let from_fixture = DeviceKeyPair::from_private_bytes(vectors.array32("device_private"));
+        assert_eq!(from_fixture.public_bytes(), &vectors.array32("device_public"));
+        let public_b64 = from_fixture.public_key_base64();
+        assert_eq!(base64::engine::general_purpose::STANDARD.decode(public_b64.as_bytes()).unwrap(), vectors.array32("device_public"));
+        assert_eq!(from_fixture.private_key_base64(), base64::engine::general_purpose::STANDARD.encode(vectors.array32("device_private")));
+
+        let restored = DeviceKeyPair::from_private_base64(&from_fixture.private_key_base64()).unwrap();
+        assert_eq!(restored.private_bytes(), from_fixture.private_bytes());
+        assert_eq!(restored.public_bytes(), from_fixture.public_bytes());
+
+        // The same fixture wraps and unwraps with the pair rebuilt from the credential store.
+        let wrapped = vectors.bytes("wrapped_key");
+        let key = unwrap_content_key(&wrapped, restored.private_bytes(), restored.public_bytes()).unwrap();
+        let blob = vectors.bytes("artifact_blob");
+        let plain = decrypt_artifact(&key, &blob).unwrap();
+        assert_eq!(plain.as_bytes(), vectors.str("plaintext").as_bytes());
+
+        let debug = format!("{from_fixture:?}");
+        assert!(!debug.contains(&from_fixture.private_key_base64()));
+        assert!(!debug.contains(&public_b64));
+        assert!(!debug.contains(vectors.str("device_private")));
+
+        assert_eq!(DeviceKeyPair::from_private_base64("not base64!").unwrap_err(), CryptoError::InvalidEncoding);
+        assert_eq!(DeviceKeyPair::from_private_base64("AAAA").unwrap_err(), CryptoError::InvalidEncoding);
     }
 
     #[test]

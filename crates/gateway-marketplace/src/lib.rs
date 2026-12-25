@@ -19,8 +19,8 @@ pub mod wire;
 pub use client::{BUDDY_SLUG, CatalogFilter, MarketplaceClient};
 pub use config::{ConfigError, MarketplaceConfig, Setup, SharedSection, setup_from_json, setup_from_section};
 pub use crypto::{
-    ARTIFACT_ALGORITHM, ContentKey, CryptoError, KEY_ALGORITHM, Plaintext, artifact_hash, canonical_signing_bytes, decrypt_artifact, decrypt_version,
-    unwrap_content_key, unwrap_wrapped_key, verify_artifact, verify_version, verify_version_signature,
+    ARTIFACT_ALGORITHM, ContentKey, CryptoError, DeviceKeyPair, KEY_ALGORITHM, Plaintext, artifact_hash, canonical_signing_bytes, decrypt_artifact,
+    decrypt_version, unwrap_content_key, unwrap_wrapped_key, verify_artifact, verify_version, verify_version_signature,
 };
 pub use error::{ErrorKind, MarketplaceError};
 pub use wire::{
