@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, type VueWrapper } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
-import { formatAmount, formatNumber } from "~/lib/i18n";
+import { formatAmount, formatDate, formatNumber } from "~/lib/i18n";
 import App from "~/app.vue";
 
 // The page reaches the shell only through `~/lib/api`; this mock stands in for the IPC bridge,
@@ -36,6 +36,8 @@ const apiMock = vi.hoisted(() => ({
   marketplacePublisherApplications: vi.fn(),
   marketplacePublisherEarnings: vi.fn(),
   marketplacePrepare: vi.fn(),
+  marketplaceRunPlan: vi.fn(),
+  marketplaceRun: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -71,6 +73,8 @@ vi.mock("~/lib/api", () => ({
     marketplacePublisherApplications: apiMock.marketplacePublisherApplications,
     marketplacePublisherEarnings: apiMock.marketplacePublisherEarnings,
     marketplacePrepare: apiMock.marketplacePrepare,
+    marketplaceRunPlan: apiMock.marketplaceRunPlan,
+    marketplaceRun: apiMock.marketplaceRun,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -208,12 +212,14 @@ const GRANTED = {
   kind: "free",
   state: "granted",
   granted_at: "2026-12-25T10:00:00+00:00",
+  expires_at: null,
 };
 
 const LISTING_DETAIL = {
   listing: { ...FREE_ROW, review_status: "approved" },
   versions: [
     {
+      id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
       version: 1,
       permissions: ["storage.read", "net.local"],
       review_status: "approved",
@@ -223,6 +229,73 @@ const LISTING_DETAIL = {
       artifact_size: 142,
     },
   ],
+};
+
+const PAID_DETAIL = {
+  listing: { ...PAID_ROW, review_status: "approved" },
+  versions: [
+    {
+      id: "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+      version: 2,
+      permissions: ["storage.read"],
+      review_status: "approved",
+      changelog: "Second version",
+      min_buddy_version: "",
+      published_at: "2026-12-25T10:00:00+00:00",
+      artifact_size: 142,
+    },
+  ],
+};
+
+const RUN_PLAN = {
+  listing_id: FREE_ROW.id,
+  version: 1,
+  skill_id: FREE_ROW.skill_id,
+  entry: "open-notes",
+  permissions: ["apps.open", "notify"],
+  actions: [
+    {
+      id: "open-notes",
+      label: { en: "Open notes", fa: "بازکردن یادداشت‌ها" },
+      permissions: ["apps.open", "notify"],
+      type_text: [],
+      // Hostile fields must never be rendered by the Run form.
+      plaintext: "secret artifact body must not render",
+      command: "rm -rf /",
+    },
+    {
+      id: "type-note",
+      label: { en: "Type a note", fa: "نوشتن یادداشت" },
+      permissions: ["accessibility.activate", "accessibility.type"],
+      type_text: [
+        {
+          step: 1,
+          app: "editor",
+          frame: "Notes",
+          role: "text",
+          name: "Title",
+          value: "stale-from-disk",
+        },
+      ],
+    },
+  ],
+};
+
+const RUN_RESULT = {
+  listing_id: FREE_ROW.id,
+  version: 1,
+  action_id: "open-notes",
+  ok: true,
+  code: "run_done",
+  steps: [
+    { index: 0, kind: "open_app", ok: true, code: null },
+    { index: 1, kind: "notify", ok: true, code: null },
+    { index: 2, kind: "done", ok: true, code: null },
+  ],
+  notices: [{ en: "Notes is open.", fa: "یادداشت‌ها باز شد." }],
+  done: { en: "Notes opened.", fa: "یادداشت‌ها باز شد." },
+  plaintext: "secret artifact body must not render",
+  command: "rm -rf /",
 };
 
 const PRIVATE_SKILL = {
@@ -241,14 +314,15 @@ const PENDING_APPLICATION = {
   display_name: "Independent Author",
   status: "pending",
   kyc_status: "pending",
+  pricing: "paid",
   currency: "EUR",
   proposed_price_min_micro: 2_000_000,
   proposed_price_max_micro: 4_000_000,
   approved_price_min_micro: null,
   approved_price_max_micro: null,
+  decision_reason: null,
   created_at: "2026-12-25T10:00:00+00:00",
   reviewed_at: null,
-  reason: null,
 };
 
 const EMPTY_EARNINGS = {
@@ -303,6 +377,8 @@ const EARNINGS = {
     {
       id: "88888888-8888-4888-8888-888888888888",
       sale_ref: "99999999-9999-4999-8999-999999999999",
+      listing_id: PAID_ROW.id,
+      skill_id: PAID_ROW.skill_id,
       gross_micro: 2_000_000,
       vat_micro: 250_000,
       net_micro: 1_750_000,
@@ -376,7 +452,7 @@ beforeEach(() => {
   apiMock.helperRun.mockResolvedValue({ state: "done", result: { ...NOTED, skill: "run_helper", code: "helper_ran", can_undo: false } });
   apiMock.marketplaceState.mockResolvedValue(MARKETPLACE_STATE);
   apiMock.marketplaceCatalog.mockResolvedValue([]);
-  apiMock.marketplaceListing.mockResolvedValue(LISTING_DETAIL);
+  apiMock.marketplaceListing.mockImplementation((id: string) => Promise.resolve(id === PAID_ROW.id ? PAID_DETAIL : LISTING_DETAIL));
   apiMock.marketplaceEntitlements.mockResolvedValue([]);
   apiMock.marketplaceGrantFree.mockResolvedValue(GRANTED);
   apiMock.marketplaceBuy.mockResolvedValue(SKILL_AWAITING);
@@ -387,6 +463,8 @@ beforeEach(() => {
   apiMock.marketplacePublisherApplications.mockResolvedValue([]);
   apiMock.marketplacePublisherEarnings.mockResolvedValue(EMPTY_EARNINGS);
   apiMock.marketplacePrepare.mockResolvedValue(PREPARED);
+  apiMock.marketplaceRunPlan.mockResolvedValue(RUN_PLAN);
+  apiMock.marketplaceRun.mockResolvedValue({ state: "done", result: RUN_RESULT });
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -1029,7 +1107,7 @@ describe("Skills", () => {
     const buy = row.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!;
     await buy.trigger("click");
     await flushPromises();
-    expect(apiMock.marketplaceBuy).toHaveBeenCalledWith(PAID_ROW.id, null);
+    expect(apiMock.marketplaceBuy).toHaveBeenCalledWith(PAID_ROW.id, "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb");
     expect(row.text()).toContain("Waiting for payment in your browser");
     const reopen = row.findAll("button").find((button) => button.text() === "Open payment page again")!;
     expect(reopen).toBeDefined();
@@ -1234,6 +1312,7 @@ describe("Skills", () => {
       title: "Morning notes",
       description: "A checklist",
       skill_id: "private-skill-1",
+      pricing: "paid",
       price_min_micro: 2_000_000,
       price_max_micro: 4_000_000,
       currency: "EUR",
@@ -1271,8 +1350,14 @@ describe("Skills", () => {
     wrapper.unmount();
   });
 
-  it("disables submit and explains when Free is chosen", async () => {
+  it("lets the person publish for free with zero prices and no price range", async () => {
     apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    apiMock.marketplacePublishApply.mockResolvedValue({
+      ...PENDING_APPLICATION,
+      pricing: "free",
+      proposed_price_min_micro: 0,
+      proposed_price_max_micro: 0,
+    });
     const wrapper = await mountSuspended(App, { route: "/skills" });
     await flushPromises();
 
@@ -1281,17 +1366,28 @@ describe("Skills", () => {
     await flushPromises();
     const form = card(wrapper, "Private skills").find("form.publish-form");
     await form.find("input[name='publisher_name']").setValue("Independent Author");
-    await form.find("input[name='price_min']").setValue("2");
-    await form.find("input[name='publish_terms']").setValue(true);
     await form.find("select[name='publish_pricing']").setValue("free");
+    await form.find("input[name='publish_terms']").setValue(true);
     await flushPromises();
 
-    expect(form.text()).toContain("The server currently publishes paid skills only. Choose Paid to submit a request.");
+    expect(form.text()).toContain("A free listing has no price range; the server reviews it as free.");
+    expect(form.find("input[name='price_min']").exists()).toBe(false);
     const submit = form.find("button[type='submit']");
-    expect((submit.element as HTMLButtonElement).disabled).toBe(true);
+    expect((submit.element as HTMLButtonElement).disabled).toBe(false);
     await form.trigger("submit");
     await flushPromises();
-    expect(apiMock.marketplacePublishApply).not.toHaveBeenCalled();
+    expect(apiMock.marketplacePublishApply).toHaveBeenCalledWith({
+      display_name: "Independent Author",
+      title: "Morning notes",
+      description: "A checklist",
+      skill_id: "private-skill-1",
+      pricing: "free",
+      price_min_micro: 0,
+      price_max_micro: 0,
+      currency: "EUR",
+      terms: "accepted",
+      manifest: { permissions: [], entry: "main.js" },
+    });
     wrapper.unmount();
   });
 
@@ -1310,8 +1406,10 @@ describe("Skills", () => {
         title: "Approved skill",
         status: "approved",
         kyc_status: "approved",
+        pricing: "paid",
         approved_price_min_micro: 1_500_000,
         approved_price_max_micro: 4_000_000,
+        decision_reason: "Looks good",
         reviewed_at: "2026-12-25T11:00:00+00:00",
       },
       {
@@ -1321,6 +1419,8 @@ describe("Skills", () => {
         title: "Rejected skill",
         status: "rejected",
         kyc_status: "none",
+        pricing: "paid",
+        decision_reason: null,
         reviewed_at: "2026-12-25T12:00:00+00:00",
       },
     ];
@@ -1343,8 +1443,10 @@ describe("Skills", () => {
     expect(privateCard.text()).toContain("Status: Rejected");
     expect(privateCard.text()).toContain("Identity check: Approved");
     expect(privateCard.text()).toContain("Identity check: Not started");
+    expect(privateCard.text()).toContain("Pricing: Paid");
     expect(privateCard.text()).toContain("Approved price: 1.50 EUR – 4.00 EUR");
-    expect(privateCard.text()).toContain("Rejection reason: No reason was given.");
+    expect(privateCard.text()).toContain("Decision reason: Looks good");
+    expect(privateCard.text()).toContain("Decision reason: No reason was given.");
     expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
     wrapper.unmount();
   });
@@ -1391,6 +1493,8 @@ describe("Skills", () => {
     expect(earningsCard.text()).not.toContain("75%");
     expect(earningsCard.text()).not.toContain("25%");
     expect(earningsCard.text()).toContain("Age unknown");
+    expect(earningsCard.text()).toContain(`Listing: ${PAID_ROW.id}`);
+    expect(earningsCard.text()).toContain(`Skill: ${PAID_ROW.skill_id}`);
     expect(earningsCard.text()).toContain("Paid");
     expect(earningsCard.text()).toContain("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
     wrapper.unmount();
@@ -1411,8 +1515,10 @@ describe("Skills", () => {
         title: "Published skill",
         status: "approved",
         kyc_status: "approved",
+        pricing: "paid",
         approved_price_min_micro: 1_500_000,
         approved_price_max_micro: 1_500_000,
+        decision_reason: "تأیید شد",
       },
     ]);
     apiMock.marketplacePublisherEarnings.mockResolvedValue(EARNINGS);
@@ -1437,6 +1543,243 @@ describe("Skills", () => {
     expect(earningsCard.text()).toMatch(/[۰-۹]/);
     wrapper.unmount();
 
+    await setLanguage("English");
+  });
+
+  it("runs a verified prepared skill from the Run form and never renders plaintext or commands", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!.trigger("click");
+    await flushPromises();
+    const run = row.findAll("button").find((button) => button.text() === "Run")!;
+    expect(run).toBeDefined();
+    await run.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceRunPlan).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version);
+    const form = row.find("form");
+    expect(form.exists()).toBe(true);
+    const actionSelect = form.find("select");
+    expect((actionSelect.element as HTMLSelectElement).value).toBe("open-notes");
+    expect(row.text()).toContain("Permissions: Opens applications, Shows notices");
+    expect(row.text()).not.toContain("secret artifact body must not render");
+    expect(row.text()).not.toContain("rm -rf /");
+
+    expect((form.find("button[type='submit']").element as HTMLButtonElement).disabled).toBe(false);
+    await form.trigger("submit");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version, "open-notes", {}, false);
+    expect(row.text()).toContain("The skill finished.");
+    expect(row.text()).toContain("Notes is open.");
+    expect(row.text()).toContain("Notes opened.");
+    expect(row.text()).not.toContain("secret artifact body must not render");
+    expect(row.text()).not.toContain("rm -rf /");
+
+    await row.find("form select").setValue("type-note");
+    await flushPromises();
+    const valueInput = row.find("form input");
+    expect(valueInput.exists()).toBe(true);
+    expect((valueInput.element as HTMLInputElement).value).toBe("");
+    expect(row.text()).not.toContain("stale-from-disk");
+    expect(row.text()).toContain("You type this value here for this run; it is not saved.");
+    await valueInput.setValue("hello from the form");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenLastCalledWith(FREE_ROW.id, FREE_ROW.version, "type-note", { "1": "hello from the form" }, false);
+    wrapper.unmount();
+  });
+
+  it("asks for approval in the Run form, confirms with the same values and shows denied results", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    const arguments_ = { listing_id: FREE_ROW.id, version: 1, action_id: "type-note", artifact_hash: "hash", values_fingerprint: "fingerprint" };
+    apiMock.marketplaceRun.mockResolvedValueOnce({
+      state: "needs_approval",
+      skill: "marketplace_run",
+      arguments: arguments_,
+      code: "would_marketplace_run",
+      details: {
+        listing_id: FREE_ROW.id,
+        version: 1,
+        action_id: "type-note",
+        label: { en: "Type a note", fa: "نوشتن یادداشت" },
+        permissions: ["accessibility.activate", "accessibility.type"],
+        reasons: ["sensitive_target", "policy_ask"],
+      },
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!.trigger("click");
+    await flushPromises();
+    await row.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+    await row.find("form select").setValue("type-note");
+    await flushPromises();
+    await row.find("form input").setValue("value for approval");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenCalledWith(FREE_ROW.id, 1, "type-note", { "1": "value for approval" }, false);
+    expect(row.text()).toContain("Allow this skill to run?");
+    expect(row.text()).toContain("Type a note");
+    expect(row.text()).toContain("Activates controls in apps, Types in approved fields");
+    expect(row.text()).toContain("This action targets a sensitive or destructive screen, so it always asks.");
+    expect(row.text()).toContain("Your skill policy asks before this action.");
+    expect(row.text()).not.toContain("value for approval");
+
+    await row.findAll("button").find((button) => button.text() === "Yes, run it")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenLastCalledWith(FREE_ROW.id, 1, "type-note", { "1": "value for approval" }, true);
+    expect(row.text()).toContain("The skill finished.");
+
+    // Cancelling withdraws the matching approval in the shell.
+    apiMock.marketplaceRun.mockResolvedValueOnce({
+      state: "needs_approval",
+      skill: "marketplace_run",
+      arguments: arguments_,
+      code: "would_marketplace_run",
+      details: {
+        listing_id: FREE_ROW.id,
+        version: 1,
+        action_id: "type-note",
+        label: { en: "Type a note", fa: "نوشتن یادداشت" },
+        permissions: ["accessibility.type"],
+        reasons: ["policy_ask"],
+      },
+      can_remember: false,
+    });
+    await row.find("form select").setValue("type-note");
+    await flushPromises();
+    await row.find("form input").setValue("again");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    const approvalCard = row.find(".marketplace-run .confirm");
+    await approvalCard.findAll("button").find((button) => button.text() === "Cancel")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.skillApprovalRevoke).toHaveBeenCalledWith("marketplace_run", arguments_);
+
+    apiMock.marketplaceRun.mockRejectedValueOnce({ code: "blocked_target" });
+    await row.find("form select").setValue("type-note");
+    await flushPromises();
+    await row.find("form input").setValue("denied value");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(row.text()).toContain("This action targets a window this computer refuses to control.");
+    wrapper.unmount();
+  });
+
+  it("prefers a granted entitlement row and shows its expiry", async () => {
+    const expires = "2027-01-01T00:00:00+00:00";
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([
+      { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: 1, kind: "paid", state: "revoked", expires_at: null },
+      {
+        ...GRANTED,
+        listing_id: PAID_ROW.id,
+        skill_id: PAID_ROW.skill_id,
+        version: 2,
+        kind: "paid",
+        state: "granted",
+        expires_at: expires,
+      },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Included");
+    expect(row.text()).toContain("Access expires");
+    expect(row.text()).toContain(formatDate("en", Math.floor(Date.parse(expires) / 1000)));
+    expect(row.text()).not.toContain("Revoked or refunded");
+    expect(row.findAll("button").some((button) => button.text() === "Fetch encrypted skill")).toBe(true);
+    wrapper.unmount();
+  });
+
+  it("shows payout identity and age from the server timestamps and unknown only when absent", async () => {
+    const created = "2026-12-25T10:00:00+00:00";
+    const paid = "2026-12-26T10:00:00+00:00";
+    apiMock.marketplacePublisherEarnings.mockResolvedValueOnce({
+      ...EARNINGS,
+      payouts: [{ ...EARNINGS.payouts[0], created_at: created, paid_at: paid }],
+    });
+    let wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    let text = card(wrapper, "Creator earnings").text();
+    expect(text).toContain(`Listing: ${PAID_ROW.id}`);
+    expect(text).toContain(`Skill: ${PAID_ROW.skill_id}`);
+    expect(text).toContain(`Age: ${formatDate("en", Math.floor(Date.parse(paid) / 1000))}`);
+    expect(text).toContain(`Created: ${formatDate("en", Math.floor(Date.parse(created) / 1000))}`);
+    expect(text).toContain(`Paid on: ${formatDate("en", Math.floor(Date.parse(paid) / 1000))}`);
+    wrapper.unmount();
+
+    apiMock.marketplacePublisherEarnings.mockResolvedValueOnce({
+      ...EARNINGS,
+      payouts: [{ ...EARNINGS.payouts[0], listing_id: null, skill_id: null, created_at: null, paid_at: null }],
+    });
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    text = card(wrapper, "Creator earnings").text();
+    expect(text).toContain("Listing: Unknown");
+    expect(text).toContain("Skill: Unknown");
+    expect(text).toContain("Age unknown");
+    wrapper.unmount();
+  });
+
+  it("shows an approved free application as Free with its decision reason", async () => {
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [PRIVATE_SKILL] });
+    apiMock.marketplacePublisherApplications.mockResolvedValue([
+      {
+        ...PENDING_APPLICATION,
+        skill_id: "private-skill-1",
+        status: "approved",
+        kyc_status: "approved",
+        pricing: "free",
+        proposed_price_min_micro: 0,
+        proposed_price_max_micro: 0,
+        approved_price_min_micro: 0,
+        approved_price_max_micro: 0,
+        decision_reason: "Approved as free",
+      },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const text = card(wrapper, "Private skills").text();
+    expect(text).toContain("Pricing: Free");
+    expect(text).toContain("Approved price: Free");
+    expect(text).toContain("Decision reason: Approved as free");
+    expect(text).toContain("Published · Unofficial");
+    wrapper.unmount();
+  });
+
+  it("renders the Run form in Persian with right-to-left layout", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    expect(document.documentElement.dir).toBe("rtl");
+    const row = card(wrapper, "بازارگاه مهارت‌ها").find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "دریافت مهارت رمزگذاری‌شده")!.trigger("click");
+    await flushPromises();
+    await row.findAll("button").find((button) => button.text() === "اجرا")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceRunPlan).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version);
+    const form = row.find("form");
+    expect(form.text()).toContain("کنش");
+    expect(form.text()).toContain("دسترسی‌ها");
+    expect(form.text()).toContain("دسترسی‌ها: برنامه‌ها را باز می‌کند, پیام نشان می‌دهد");
+    const options = form.find("select").findAll("option").map((option) => option.text());
+    expect(options).toContain("بازکردن یادداشت‌ها");
+    await form.find("select").setValue("type-note");
+    await flushPromises();
+    expect(row.find("form").text()).toContain("مقدار برای");
+    expect(row.find("form").text()).toContain("Title");
+    expect(row.find("form").text()).toContain("این مقدار را برای همین اجرا اینجا می‌نویسید؛ ذخیره نمی‌شود.");
+    wrapper.unmount();
     await setLanguage("English");
   });
 });

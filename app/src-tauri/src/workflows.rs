@@ -118,7 +118,7 @@ impl WorkflowsHost {
         *self.launcher.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::new(launcher));
     }
 
-    fn launch(&self, app: &str) -> Result<(), String> {
+    pub(crate) fn launch(&self, app: &str) -> Result<(), String> {
         let injected = self.launcher.lock().unwrap_or_else(|p| p.into_inner()).clone();
         if let Some(launcher) = injected {
             return launcher(app);
@@ -308,7 +308,7 @@ async fn locate_accessible(state: &Arc<AppState>, target: &ControlTarget, deadli
 /// Waits for one accessible control, then performs its semantic action (activate or text
 /// replacement) within the step timeout. The platform confirms the semantic event; no names
 /// or text are logged.
-async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
+pub(crate) async fn run_accessible(state: &Arc<AppState>, target: &ControlTarget, text: Option<&str>) -> Result<(), &'static str> {
     let deadline = Instant::now() + STEP_TIMEOUT;
     locate_accessible(state, target, deadline).await?;
     step_allowed(state, deadline, true)?;

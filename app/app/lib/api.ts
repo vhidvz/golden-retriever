@@ -561,6 +561,8 @@ export interface MarketplaceRow {
 }
 
 export interface MarketplaceVersion {
+  /** The version UUID used to pin metadata[version_id] on a paid checkout. */
+  id: string;
   version: number;
   permissions: string[];
   review_status: string | null;
@@ -584,6 +586,7 @@ export interface MarketplaceEntitlement {
   kind: "free" | "paid" | "other";
   state: "granted" | "revoked" | "expired" | "other";
   granted_at: string | null;
+  expires_at: string | null;
 }
 
 export interface MarketplaceFilter {
@@ -599,6 +602,7 @@ export interface MarketplacePublishApply {
   title: string;
   description: string;
   skill_id: string;
+  pricing: "free" | "paid";
   price_min_micro: number;
   price_max_micro: number;
   currency: string;
@@ -615,6 +619,8 @@ export interface MarketplaceApplication {
   status: "pending" | "approved" | "rejected" | "other";
   /** `none`, `pending`, `approved`, `rejected` or `other`. */
   kyc_status: "none" | "pending" | "approved" | "rejected" | "other";
+  /** `free`, `paid` or `other`. */
+  pricing: "free" | "paid" | "other";
   currency: string;
   proposed_price_min_micro: number;
   proposed_price_max_micro: number;
@@ -622,8 +628,8 @@ export interface MarketplaceApplication {
   approved_price_max_micro: number | null;
   created_at: string;
   reviewed_at: string | null;
-  /** Null when the server supplies no rejection reason; never invented locally. */
-  reason: string | null;
+  /** The server's review note; null when blank, never invented locally. */
+  decision_reason: string | null;
 }
 
 export interface MarketplaceEarningsPublisher {
@@ -637,6 +643,8 @@ export interface MarketplaceEarningsPublisher {
 export interface MarketplacePayout {
   id: string;
   sale_ref: string;
+  listing_id: string | null;
+  skill_id: string | null;
   gross_micro: number;
   vat_micro: number;
   net_micro: number;
@@ -668,6 +676,75 @@ export interface MarketplaceEarnings {
   paid_micro: number;
   payouts: MarketplacePayout[];
 }
+
+export interface MarketplaceLocalizedText {
+  en: string;
+  fa: string;
+}
+
+export interface MarketplaceTypeTextField {
+  /** Zero-based step index; the Run form sends its value under this key. */
+  step: number;
+  app: string;
+  frame: string;
+  role: string;
+  name: string;
+}
+
+export interface MarketplaceRunAction {
+  id: string;
+  label: MarketplaceLocalizedText;
+  permissions: string[];
+  /** Only locators of type_text steps; never a value. */
+  type_text: MarketplaceTypeTextField[];
+}
+
+export interface MarketplaceRunPlan {
+  listing_id: string;
+  version: number;
+  skill_id: string;
+  entry: string;
+  permissions: string[];
+  actions: MarketplaceRunAction[];
+}
+
+export interface MarketplaceRunStep {
+  index: number;
+  kind: string;
+  ok: boolean;
+  code: string | null;
+}
+
+export interface MarketplaceRunResult {
+  listing_id: string;
+  version: number;
+  action_id: string;
+  ok: boolean;
+  code: string;
+  steps: MarketplaceRunStep[];
+  notices: MarketplaceLocalizedText[];
+  done: MarketplaceLocalizedText | null;
+}
+
+export interface MarketplaceRunApproval {
+  listing_id: string;
+  version: number;
+  action_id: string;
+  label: MarketplaceLocalizedText;
+  permissions: string[];
+  reasons: string[];
+}
+
+export type MarketplaceRunOutcome =
+  | { state: "done"; result: MarketplaceRunResult }
+  | {
+      state: "needs_approval";
+      skill: string;
+      arguments: Record<string, unknown>;
+      code: string;
+      details: MarketplaceRunApproval;
+      can_remember: boolean;
+    };
 
 /** Verified encrypted metadata from an explicit Prepare action; there is no plaintext or key field. */
 export interface MarketplacePrepared {
@@ -1236,6 +1313,12 @@ export const api = {
   marketplacePublisherEarnings: () => invoke<MarketplaceEarnings>("marketplace_publisher_earnings"),
   marketplacePrepare: (listingId: string, version: number) =>
     invoke<MarketplacePrepared>("marketplace_prepare", { listingId, version }),
+  /** Reads the validated artifact's actions and permission summary; no body or values. */
+  marketplaceRunPlan: (listingId: string, version: number) =>
+    invoke<MarketplaceRunPlan>("marketplace_run_plan", { listingId, version }),
+  /** One explicit Run action; values only carry type_text inputs from the Run form. */
+  marketplaceRun: (listingId: string, version: number, actionId: string, values: Record<string, string>, confirmed: boolean) =>
+    invoke<MarketplaceRunOutcome>("marketplace_run", { listingId, version, actionId, values, confirmed }),
   workflowsState: () => invoke<WorkflowsView>("workflows_state"),
   workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
   workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),

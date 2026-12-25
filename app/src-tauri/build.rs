@@ -81,6 +81,8 @@ const COMMANDS: &[&str] = &[
     "marketplace_publisher_applications",
     "marketplace_publisher_earnings",
     "marketplace_prepare",
+    "marketplace_run_plan",
+    "marketplace_run",
     "workflows_state",
     "workflow_record_start",
     "workflow_record_stop",

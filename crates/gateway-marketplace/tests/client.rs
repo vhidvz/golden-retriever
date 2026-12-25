@@ -29,6 +29,7 @@ const ROW: &str = r#"{
 }"#;
 
 const VERSION: &str = r#"{
+    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
     "version": 1,
     "manifest": {"permissions": ["storage.read", "net.local"], "entry": "main.js"},
     "artifact_hash": "48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2",
@@ -121,6 +122,7 @@ async fn personal_endpoints_send_nothing_without_a_session_token() {
         title: "Skill".into(),
         description: "d".into(),
         skill_id: "s".into(),
+        pricing: Pricing::Paid,
         price_min_micro: 1,
         price_max_micro: 2,
         currency: "EUR".into(),
@@ -267,6 +269,7 @@ async fn publisher_apply_list_and_earnings_use_the_contract_shapes() {
         title: "Author Skill".into(),
         description: "Public description only".into(),
         skill_id: "author-skill".into(),
+        pricing: Pricing::Paid,
         price_min_micro: 1_000_000,
         price_max_micro: 5_000_000,
         currency: "EUR".into(),
@@ -297,6 +300,7 @@ async fn publisher_apply_list_and_earnings_use_the_contract_shapes() {
             "title": "Author Skill",
             "description": "Public description only",
             "skill_id": "author-skill",
+            "pricing": "paid",
             "price_min_micro": 1_000_000,
             "price_max_micro": 5_000_000,
             "currency": "EUR",
@@ -343,6 +347,7 @@ async fn errors_map_to_stable_codes_without_raw_server_messages() {
             title: "B".into(),
             description: "C".into(),
             skill_id: "s".into(),
+            pricing: Pricing::Paid,
             price_min_micro: 1,
             price_max_micro: 2,
             currency: "EUR".into(),

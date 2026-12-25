@@ -582,6 +582,8 @@ pub fn run() {
             marketplace::marketplace_publisher_applications,
             marketplace::marketplace_publisher_earnings,
             marketplace::marketplace_prepare,
+            marketplace::marketplace_run_plan,
+            marketplace::marketplace_run,
             workflows::workflows_state,
             workflows::workflow_record_start,
             workflows::workflow_record_stop,

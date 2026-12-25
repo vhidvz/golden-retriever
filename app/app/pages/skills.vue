@@ -12,8 +12,12 @@ import {
   type MarketplaceEntitlement,
   type MarketplaceListing,
   type MarketplacePayout,
+  type MarketplaceLocalizedText,
   type MarketplacePrepared,
   type MarketplaceRow,
+  type MarketplaceRunOutcome,
+  type MarketplaceRunPlan,
+  type MarketplaceRunResult,
   type MarketplaceStateView,
   type PrivateSkill,
   type SkillOutcome,
@@ -79,6 +83,24 @@ const granting = ref<string | null>(null);
 const prepared = ref<Record<string, MarketplacePrepared>>({});
 const preparingKey = ref<string | null>(null);
 const prepareErrors = ref<Record<string, string>>({});
+
+// The explicit Run form for a verified prepared artifact. It holds only action metadata and
+// values the person types for this run; nothing is prefilled from disk or persisted.
+type RunApproval = Extract<MarketplaceRunOutcome, { state: "needs_approval" }>;
+interface MarketplaceRunForm {
+  listing_id: string;
+  version: number;
+  plan: MarketplaceRunPlan;
+  actionId: string;
+  values: Record<string, string>;
+  busy: boolean;
+  approval: RunApproval | null;
+  result: MarketplaceRunResult | null;
+  error: string | null;
+}
+const runForms = ref<Record<string, MarketplaceRunForm>>({});
+const runLoading = ref<string | null>(null);
+const runErrors = ref<Record<string, string>>({});
 
 // Publication requests and creator earnings. The server owns review, KYC and the figures; the
 // page shows its answers untouched and never invents a reason, age, split or balance.
@@ -200,6 +222,175 @@ function preparedText(): string {
   return t.value.skills.marketplace.prepared;
 }
 
+function pickLocalized(text: MarketplaceLocalizedText | null | undefined): string {
+  if (!text) return "";
+  return lang.value === "fa" ? text.fa : text.en;
+}
+
+function runFormKey(row: MarketplaceRow): string {
+  return marketplaceKey(row);
+}
+
+function selectedRunAction(form: MarketplaceRunForm) {
+  return form.plan.actions.find((action) => action.id === form.actionId) ?? form.plan.actions[0] ?? null;
+}
+
+function runReady(form: MarketplaceRunForm): boolean {
+  const action = selectedRunAction(form);
+  if (!action) return false;
+  return action.type_text.every((field) => (form.values[String(field.step)] ?? "").trim().length > 0);
+}
+
+function runValues(form: MarketplaceRunForm): Record<string, string> {
+  const action = selectedRunAction(form);
+  const values: Record<string, string> = {};
+  for (const field of action?.type_text ?? []) {
+    values[String(field.step)] = form.values[String(field.step)] ?? "";
+  }
+  return values;
+}
+
+function runActionPermissions(form: MarketplaceRunForm): string[] {
+  return selectedRunAction(form)?.permissions ?? [];
+}
+
+function runTypeTextFields(form: MarketplaceRunForm) {
+  return selectedRunAction(form)?.type_text ?? [];
+}
+
+function runFormsFor(row: MarketplaceRow): MarketplaceRunForm[] {
+  const form = runForms.value[marketplaceKey(row)];
+  return form ? [form] : [];
+}
+
+function runApprovalReasonText(code: string): string {
+  return t.value.skills.marketplace.run.reasons[code] ?? marketplaceErrorText(code);
+}
+
+function setRunValue(form: MarketplaceRunForm, step: number, event: Event): void {
+  form.values = { ...form.values, [String(step)]: (event.target as HTMLInputElement).value };
+}
+
+function selectRunAction(form: MarketplaceRunForm, event: Event): void {
+  form.actionId = (event.target as HTMLSelectElement).value;
+  form.values = {};
+  form.approval = null;
+  form.result = null;
+  form.error = null;
+}
+
+async function openRun(row: MarketplaceRow): Promise<void> {
+  const key = runFormKey(row);
+  if (runLoading.value) return;
+  if (runForms.value[key]) {
+    await closeRun(key);
+    return;
+  }
+  runLoading.value = key;
+  const nextErrors = { ...runErrors.value };
+  delete nextErrors[key];
+  runErrors.value = nextErrors;
+  try {
+    const plan = await api.marketplaceRunPlan(row.id, row.version);
+    const first = plan.actions.find((action) => action.id === plan.entry) ?? plan.actions[0];
+    runForms.value = {
+      ...runForms.value,
+      [key]: {
+        listing_id: row.id,
+        version: row.version,
+        plan,
+        actionId: first?.id ?? "",
+        values: {},
+        busy: false,
+        approval: null,
+        result: null,
+        error: null,
+      },
+    };
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    if (code === "entitlement_required") await refreshEntitlements();
+    runErrors.value = { ...runErrors.value, [key]: code };
+  } finally {
+    runLoading.value = null;
+  }
+}
+
+async function closeRun(key: string): Promise<void> {
+  const form = runForms.value[key];
+  if (form?.approval) {
+    try {
+      await api.skillApprovalRevoke("marketplace_run", form.approval.arguments);
+    } catch {
+      // The approval expires on its own; hiding the form is still the person's answer.
+    }
+  }
+  const next = { ...runForms.value };
+  delete next[key];
+  runForms.value = next;
+}
+
+async function cancelRunApproval(form: MarketplaceRunForm): Promise<void> {
+  const approval = form.approval;
+  if (!approval) return;
+  try {
+    await api.skillApprovalRevoke("marketplace_run", approval.arguments);
+    form.approval = null;
+  } catch (e) {
+    form.error = errorCode(e);
+  }
+}
+
+async function runMarketplace(form: MarketplaceRunForm): Promise<void> {
+  if (form.busy || !runReady(form)) return;
+  form.busy = true;
+  form.error = null;
+  form.result = null;
+  try {
+    const outcome = await api.marketplaceRun(form.listing_id, form.version, form.actionId, runValues(form), false);
+    if (outcome.state === "needs_approval") {
+      form.approval = outcome;
+    } else {
+      form.approval = null;
+      form.result = outcome.result;
+      form.values = {};
+    }
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    if (code === "entitlement_required") await refreshEntitlements();
+    form.error = code;
+  } finally {
+    form.busy = false;
+  }
+}
+
+async function confirmMarketplaceRun(form: MarketplaceRunForm): Promise<void> {
+  const approval = form.approval;
+  if (!approval || form.busy) return;
+  form.busy = true;
+  form.error = null;
+  try {
+    const outcome = await api.marketplaceRun(form.listing_id, form.version, form.actionId, runValues(form), true);
+    form.approval = null;
+    if (outcome.state === "done") {
+      form.result = outcome.result;
+      form.values = {};
+    }
+  } catch (e) {
+    const code = errorCode(e);
+    form.approval = null;
+    form.error = code;
+  } finally {
+    form.busy = false;
+  }
+}
+
 function moneyText(micro: number, currency: string): string {
   const amount = formatAmount(lang.value, micro);
   const code = currency.trim().toUpperCase();
@@ -277,14 +468,12 @@ const publishPriceError = computed(() => {
 });
 const publishReady = computed(
   () =>
-    publishForm.pricing === "paid" &&
     publishForm.display_name.trim().length > 0 &&
     publishForm.title.trim().length > 0 &&
     publishForm.description.trim().length > 0 &&
     publishForm.terms &&
-    publishPriceMin.value !== null &&
-    publishPriceMax.value !== null &&
-    publishPriceMin.value <= publishPriceMax.value,
+    (publishForm.pricing === "free" ||
+      (publishPriceMin.value !== null && publishPriceMax.value !== null && publishPriceMin.value <= publishPriceMax.value)),
 );
 
 function priceRangeText(minMicro: number, maxMicro: number | null | undefined, currency: string): string {
@@ -297,10 +486,21 @@ function priceRangeText(minMicro: number, maxMicro: number | null | undefined, c
 }
 
 function approvedPriceText(application: MarketplaceApplication): string {
-  if (application.status !== "approved" || application.approved_price_min_micro === null) {
-    return t.value.skills.marketplace.publish.notApprovedYet;
-  }
+  if (application.status !== "approved") return t.value.skills.marketplace.publish.notApprovedYet;
+  if (application.pricing === "free") return t.value.skills.marketplace.publish.free;
+  if (application.approved_price_min_micro === null) return t.value.skills.marketplace.publish.notApprovedYet;
   return priceRangeText(application.approved_price_min_micro, application.approved_price_max_micro, application.currency);
+}
+
+function applicationPricingText(application: MarketplaceApplication): string {
+  if (application.pricing === "free") return t.value.skills.marketplace.publish.free;
+  if (application.pricing === "paid") return t.value.skills.marketplace.publish.paid;
+  return t.value.common.unknown;
+}
+
+function applicationDecisionReason(application: MarketplaceApplication): string {
+  const reason = (application.decision_reason ?? "").trim();
+  return reason ? reason : t.value.skills.marketplace.publish.reasonNotStated;
 }
 
 function dateText(raw: string | null | undefined): string {
@@ -366,8 +566,9 @@ async function submitPublish(): Promise<void> {
       title: publishForm.title.trim(),
       description: publishForm.description.trim(),
       skill_id: skillIdFor(skill),
-      price_min_micro: publishPriceMin.value!,
-      price_max_micro: publishPriceMax.value!,
+      pricing: publishForm.pricing,
+      price_min_micro: publishForm.pricing === "free" ? 0 : publishPriceMin.value!,
+      price_max_micro: publishForm.pricing === "free" ? 0 : publishPriceMax.value!,
       currency: "EUR",
       terms: "accepted",
       // The server's apply request takes a public manifest object; the private copy is never deleted.
@@ -419,11 +620,13 @@ function reviewText(raw: string | null | undefined): string {
 type EntitlementStatus = "granted" | "revoked" | "expired" | "unknown" | "signed_out" | "none";
 
 function entitlementRecord(row: MarketplaceRow): MarketplaceEntitlement | undefined {
-  return entitlements.value.find((item) => item.listing_id === row.id);
+  const rows = entitlements.value.filter((item) => item.listing_id === row.id);
+  // A listing can carry a historical revoked row beside a current grant; only an explicit
+  // granted row is access.
+  return rows.find((item) => item.state === "granted") ?? rows[0];
 }
 
 function entitlementStatus(row: MarketplaceRow): EntitlementStatus {
-  if (grantedLocally.value[row.id]) return "granted";
   const record = entitlementRecord(row);
   if (record) {
     if (record.state === "granted") return "granted";
@@ -481,6 +684,10 @@ function entitlementNote(row: MarketplaceRow): string {
   if (updateAvailable(row)) {
     notes.push(fill(purchase.updateAvailable, { n: formatNumber(lang.value, row.version) }));
   }
+  const record = entitlementRecord(row);
+  if (record?.expires_at) {
+    notes.push(fill(purchase.expiresLabel, { date: dateText(record.expires_at) }));
+  }
   if (notes.length > 0) return notes.join(" ");
   if (owned !== null) return fill(purchase.versionLabel, { n: formatNumber(lang.value, owned) });
   return "";
@@ -527,6 +734,16 @@ function applyEntitlements(items: MarketplaceEntitlement[]): void {
   knownGranted.value = nextKnown;
   entitlements.value = items;
   entitlementsLoaded.value = true;
+  const nextLocal = { ...grantedLocally.value };
+  for (const listingId of Object.keys(nextLocal)) {
+    if (!items.some((item) => item.listing_id === listingId && item.state === "granted")) delete nextLocal[listingId];
+  }
+  grantedLocally.value = nextLocal;
+  const remaining: Record<string, MarketplaceRunForm> = {};
+  for (const [key, form] of Object.entries(runForms.value)) {
+    if (items.some((item) => item.listing_id === form.listing_id && item.state === "granted")) remaining[key] = form;
+  }
+  runForms.value = remaining;
 }
 
 /** Reads the server's entitlement list. A failure is unknown, never free or revoked. */
@@ -612,6 +829,9 @@ async function loadMarketplace(): Promise<void> {
   prepared.value = {};
   preparingKey.value = null;
   prepareErrors.value = {};
+  runForms.value = {};
+  runLoading.value = null;
+  runErrors.value = {};
   stopSkillPolling();
   try {
     const snapshot = await api.marketplaceState();
@@ -717,7 +937,9 @@ async function buySkill(row: MarketplaceRow): Promise<void> {
   delete nextErrors[row.id];
   purchaseErrors.value = nextErrors;
   try {
-    const attempt = await api.marketplaceBuy(row.id, null);
+    const detail = selectedListing.value?.listing.id === row.id ? selectedListing.value : await api.marketplaceListing(row.id);
+    const versionId = detail.versions.find((version) => version.version === row.version)?.id ?? null;
+    const attempt = await api.marketplaceBuy(row.id, versionId);
     rememberAttempt(row, attempt);
     if (attempt.state === "confirmed") await refreshEntitlements();
   } catch (e) {
@@ -830,6 +1052,7 @@ async function prepareSkill(row: MarketplaceRow): Promise<void> {
     const result = await api.marketplacePrepare(row.id, row.version);
     if (result.verified && result.state === "encrypted_cached" && result.encrypted_only) {
       prepared.value = { ...prepared.value, [key]: result };
+      delete runErrors.value[key];
     } else {
       prepareErrors.value = { ...prepareErrors.value, [key]: "invalid" };
     }
@@ -1183,7 +1406,12 @@ async function confirmHelper(): Promise<void> {
                       <template v-if="entitlementStatus(row) === 'granted'">
                         <span class="small muted">{{ t.skills.marketplace.badges.included }}</span>
                         <template v-if="marketplace.signed_in">
-                          <span v-if="prepared[marketplaceKey(row)]" role="status" class="small ok">{{ preparedText() }}</span>
+                          <template v-if="prepared[marketplaceKey(row)]">
+                            <span role="status" class="small ok">{{ preparedText() }}</span>
+                            <button :disabled="busy || runLoading === marketplaceKey(row)" @click="openRun(row)">
+                              {{ t.skills.marketplace.run.open }}
+                            </button>
+                          </template>
                           <button v-else :disabled="preparingKey === marketplaceKey(row)" @click="prepareSkill(row)">
                             {{ preparingKey === marketplaceKey(row) ? t.skills.marketplace.preparing : t.skills.marketplace.prepare }}
                           </button>
@@ -1201,7 +1429,12 @@ async function confirmHelper(): Promise<void> {
                       <span class="small muted">{{ fill(t.skills.marketplace.priceLabel, { price: priceText(row) }) }}</span>
                       <template v-if="entitlementStatus(row) === 'granted'">
                         <template v-if="marketplace.signed_in">
-                          <span v-if="prepared[marketplaceKey(row)]" role="status" class="small ok">{{ preparedText() }}</span>
+                          <template v-if="prepared[marketplaceKey(row)]">
+                            <span role="status" class="small ok">{{ preparedText() }}</span>
+                            <button :disabled="busy || runLoading === marketplaceKey(row)" @click="openRun(row)">
+                              {{ t.skills.marketplace.run.open }}
+                            </button>
+                          </template>
                           <button v-else :disabled="preparingKey === marketplaceKey(row)" @click="prepareSkill(row)">
                             {{ preparingKey === marketplaceKey(row) ? t.skills.marketplace.preparing : t.skills.marketplace.prepare }}
                           </button>
@@ -1245,6 +1478,84 @@ async function confirmHelper(): Promise<void> {
                     </template>
                   </div>
                   <p v-if="entitlementNote(row)" class="small muted">{{ entitlementNote(row) }}</p>
+                  <p v-if="runLoading === marketplaceKey(row)" class="small muted">{{ t.skills.marketplace.run.loading }}</p>
+                  <p v-if="runErrors[marketplaceKey(row)]" role="alert" class="warn">{{ marketplaceErrorText(runErrors[marketplaceKey(row)] ?? "") }}</p>
+                  <div v-if="runFormsFor(row).length > 0" class="confirm marketplace-run">
+                    <template v-for="form in runFormsFor(row)" :key="marketplaceKey(row)">
+                      <form @submit.prevent="runMarketplace(form)">
+                        <label class="arg-field">
+                          <span>{{ t.skills.marketplace.run.action }}</span>
+                          <select :value="form.actionId" @change="selectRunAction(form, $event)">
+                            <option v-for="action in form.plan.actions" :key="action.id" :value="action.id">
+                              {{ pickLocalized(action.label) }}
+                            </option>
+                          </select>
+                        </label>
+                        <p v-if="form.plan.actions.length === 0" class="muted">{{ t.skills.marketplace.run.noActions }}</p>
+                        <p v-if="selectedRunAction(form)" class="small muted">
+                          {{ t.skills.marketplace.run.permissions }}:
+                          <template v-if="runActionPermissions(form).length === 0">{{ t.skills.marketplace.permissionsNone }}</template>
+                          <template v-for="(permission, index) in runActionPermissions(form)" :key="permission">
+                            <span v-if="index > 0">, </span>{{ permissionText(permission) }}
+                          </template>
+                        </p>
+                        <template v-for="field in runTypeTextFields(form)" :key="field.step">
+                          <label class="arg-field">
+                            <span>{{ fill(t.skills.marketplace.run.valueFor, { field: isolate(field.name) }) }}</span>
+                            <input
+                              :value="form.values[String(field.step)] ?? ''"
+                              dir="auto"
+                              autocomplete="off"
+                              @input="setRunValue(form, field.step, $event)"
+                            />
+                          </label>
+                        </template>
+                        <p v-if="runTypeTextFields(form).length > 0" class="small muted">
+                          {{ t.skills.marketplace.run.valueHint }}
+                        </p>
+                        <p v-if="form.error" role="alert" class="warn">{{ marketplaceErrorText(form.error) }}</p>
+                        <div class="actions">
+                          <button type="submit" :disabled="form.busy || !runReady(form)">
+                            {{ form.busy ? t.skills.marketplace.run.running : t.skills.marketplace.run.run }}
+                          </button>
+                          <button type="button" class="link" :disabled="form.busy" @click="closeRun(marketplaceKey(row))">
+                            {{ t.skills.marketplace.run.cancel }}
+                          </button>
+                        </div>
+                      </form>
+                      <div v-if="form.approval" class="confirm">
+                        <h4>{{ t.skills.marketplace.run.confirmTitle }}</h4>
+                        <p><bdi>{{ pickLocalized(form.approval.details.label) }}</bdi></p>
+                        <p class="small muted">
+                          {{ t.skills.marketplace.run.permissions }}:
+                          <template v-for="(permission, index) in form.approval.details.permissions" :key="permission">
+                            <span v-if="index > 0">, </span>{{ permissionText(permission) }}
+                          </template>
+                        </p>
+                        <ul v-if="form.approval.details.reasons.length > 0" class="known">
+                          <li v-for="reason in form.approval.details.reasons" :key="reason">
+                            <span class="grow small muted">{{ runApprovalReasonText(reason) }}</span>
+                          </li>
+                        </ul>
+                        <div class="actions">
+                          <button :disabled="form.busy" @click="confirmMarketplaceRun(form)">
+                            {{ t.skills.marketplace.run.confirmRun }}
+                          </button>
+                          <button class="link" :disabled="form.busy" @click="cancelRunApproval(form)">
+                            {{ t.skills.marketplace.run.cancel }}
+                          </button>
+                        </div>
+                      </div>
+                      <div v-if="form.result" role="status">
+                        <p :class="form.result.ok ? 'ok' : 'warn'">
+                          {{ form.result.ok ? t.skills.marketplace.run.resultDone : t.skills.marketplace.run.resultFailed }}
+                        </p>
+                        <p v-if="!form.result.ok" class="warn">{{ marketplaceErrorText(form.result.code) }}</p>
+                        <p v-if="form.result.done"><bdi>{{ pickLocalized(form.result.done) }}</bdi></p>
+                        <p v-for="(notice, index) in form.result.notices" :key="index"><bdi>{{ pickLocalized(notice) }}</bdi></p>
+                      </div>
+                    </template>
+                  </div>
                   <p v-if="purchaseErrors[row.id]" role="alert" class="warn">{{ marketplaceErrorText(purchaseErrors[row.id] ?? "") }}</p>
                   <p v-if="prepareErrors[marketplaceKey(row)]" role="alert" class="warn">
                     {{ marketplaceErrorText(prepareErrors[marketplaceKey(row)] ?? "") }}
@@ -1304,7 +1615,13 @@ async function confirmHelper(): Promise<void> {
                 · {{ payoutStatusText(payout.status) }}
               </p>
               <p class="small muted">
+                {{ t.skills.marketplace.earnings.listingLabel }}: <bdi>{{ payout.listing_id || t.skills.marketplace.earnings.identityUnknown }}</bdi>
+                · {{ t.skills.marketplace.earnings.skillLabel }}: <bdi>{{ payout.skill_id || t.skills.marketplace.earnings.identityUnknown }}</bdi>
+              </p>
+              <p class="small muted">
                 {{ t.skills.marketplace.earnings.ageLabel }}: {{ payoutAgeText(payout) }}
+                <template v-if="payout.created_at"> · {{ t.skills.marketplace.earnings.createdLabel }}: {{ dateText(payout.created_at) }}</template>
+                <template v-if="payout.paid_at"> · {{ t.skills.marketplace.earnings.paidAtLabel }}: {{ dateText(payout.paid_at) }}</template>
               </p>
               <p class="small">
                 {{ t.skills.marketplace.earnings.grossLabel }}: {{ payoutMoney(payout, payout.gross_micro) }}
@@ -1405,8 +1722,8 @@ async function confirmHelper(): Promise<void> {
             <option value="free">{{ t.skills.marketplace.publish.free }}</option>
           </select>
         </label>
-        <p v-if="publishForm.pricing === 'free'" role="status" class="muted">
-          {{ t.skills.marketplace.publish.freeUnavailable }}
+        <p v-if="publishForm.pricing === 'free'" class="small muted">
+          {{ t.skills.marketplace.publish.freeHint }}
         </p>
         <template v-if="publishForm.pricing === 'paid'">
           <label class="arg-field">
@@ -1450,14 +1767,14 @@ async function confirmHelper(): Promise<void> {
               <p class="small">
                 {{ t.skills.marketplace.publish.statusLabel }}: {{ applicationStatusText(application.status) }}
                 · {{ t.skills.marketplace.publish.kycLabel }}: {{ kycStatusText(application.kyc_status) }}
+                · {{ t.skills.marketplace.publish.pricingLabelShort }}: {{ applicationPricingText(application) }}
                 <template v-if="application.status === 'approved'">
                   · {{ t.skills.marketplace.publish.approvedPriceLabel }}: {{ approvedPriceText(application) }}
                   · {{ t.skills.marketplace.badges.unofficial }}
                 </template>
               </p>
-              <p v-if="application.status === 'rejected'" class="small muted">
-                {{ t.skills.marketplace.publish.reasonLabel }}:
-                {{ application.reason && application.reason.trim() ? application.reason : t.skills.marketplace.publish.reasonNotStated }}
+              <p v-if="application.decision_reason || application.status !== 'pending'" class="small muted">
+                {{ t.skills.marketplace.publish.reasonLabel }}: {{ applicationDecisionReason(application) }}
               </p>
               <p class="small muted">
                 {{ t.skills.marketplace.publish.proposedPriceLabel }}:

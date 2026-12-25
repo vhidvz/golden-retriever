@@ -142,7 +142,7 @@ impl Skills {
     }
 
     /// Stores a shell-routed skill's approval exactly as the person will see it.
-    fn offer_pending(&self, name: &str, arguments: &Value) -> SkillOutcome {
+    pub(crate) fn offer_pending(&self, name: &str, arguments: &Value) -> SkillOutcome {
         *self.pending.lock().unwrap_or_else(|p| p.into_inner()) =
             Some(Pending { skill: name.to_string(), arguments: arguments.clone(), expires: crate::life::now() + PENDING_SECS });
         SkillOutcome::NeedsApproval {
@@ -156,7 +156,7 @@ impl Skills {
     }
 
     /// Consumes an approval bound to these exact arguments, once.
-    fn take_pending(&self, name: &str, arguments: &Value) -> Result<(), SkillFailure> {
+    pub(crate) fn take_pending(&self, name: &str, arguments: &Value) -> Result<(), SkillFailure> {
         let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
         let matched = pending.as_ref().is_some_and(|p| p.skill == name && p.arguments == *arguments && crate::life::now() <= p.expires);
         if !matched {

@@ -26,10 +26,11 @@ pub enum PublisherKind {
     Other,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Pricing {
     Free,
+    #[default]
     Paid,
     #[serde(other)]
     Other,
@@ -79,6 +80,8 @@ pub struct EncryptionInfo {
 /// One published version's public metadata.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VersionPublic {
+    /// The version's server UUID; used to pin `metadata[version_id]` on a paid checkout.
+    pub id: String,
     pub version: u32,
     /// Kept as raw JSON: the signature covers the exact manifest, including fields a typed
     /// struct would drop.
@@ -144,6 +147,8 @@ pub struct Entitlement {
     pub state: EntitlementState,
     #[serde(default)]
     pub granted_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,6 +238,7 @@ pub struct PublisherApply {
     pub title: String,
     pub description: String,
     pub skill_id: String,
+    pub pricing: Pricing,
     pub price_min_micro: i64,
     pub price_max_micro: i64,
     pub currency: String,
@@ -251,6 +257,8 @@ pub struct PublisherApplication {
     pub display_name: String,
     pub status: ApplicationStatus,
     pub kyc_status: KycStatus,
+    #[serde(default)]
+    pub pricing: Pricing,
     pub currency: String,
     pub proposed_price_min_micro: i64,
     pub proposed_price_max_micro: i64,
@@ -258,6 +266,8 @@ pub struct PublisherApplication {
     pub approved_price_min_micro: Option<i64>,
     #[serde(default)]
     pub approved_price_max_micro: Option<i64>,
+    #[serde(default)]
+    pub decision_reason: String,
     pub created_at: String,
     #[serde(default)]
     pub reviewed_at: Option<String>,
@@ -277,6 +287,10 @@ pub struct EarningsPublisher {
 pub struct Payout {
     pub id: String,
     pub sale_ref: String,
+    #[serde(default)]
+    pub listing_id: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
     pub gross_micro: i64,
     pub vat_micro: i64,
     pub net_micro: i64,
@@ -294,6 +308,10 @@ pub struct Payout {
     pub withholding_tax_record_id: Option<String>,
     pub currency: String,
     pub status: PayoutStatus,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub paid_at: Option<String>,
 }
 
 /// `GET /v1/marketplace/publisher/earnings`: the server's figures, unmodified.
@@ -379,6 +397,7 @@ mod tests {
             "official": false,
             "versions": [
                 {
+                    "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                     "version": 2,
                     "manifest": {"permissions": ["storage.read"], "entry": "main.js", "custom": [1, true, null]},
                     "artifact_hash": "48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2",
@@ -399,6 +418,7 @@ mod tests {
         assert_eq!(detail.listing.price_micro, 2_000_000);
         assert_eq!(detail.versions.len(), 1);
         let version = &detail.versions[0];
+        assert_eq!(version.id, "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa");
         assert_eq!(version.encryption.algorithm, "hmac-ctr-v1");
         assert_eq!(version.manifest["permissions"][0], "storage.read");
         assert_eq!(version.manifest["custom"], serde_json::json!([1, true, null]));
@@ -415,7 +435,8 @@ mod tests {
             "version":1,
             "kind":"free",
             "state":"granted",
-            "granted_at":"2026-12-25T10:00:00+00:00"
+            "granted_at":"2026-12-25T10:00:00+00:00",
+            "expires_at":null
         }]}"#;
         #[derive(Deserialize)]
         struct ListEnvelope {
@@ -428,6 +449,7 @@ mod tests {
         let env: ListEnvelope = serde_json::from_str(list).unwrap();
         assert_eq!(env.data[0].skill_id.as_deref(), Some("free-skill"));
         assert_eq!(env.data[0].state, EntitlementState::Granted);
+        assert_eq!(env.data[0].expires_at, None);
         assert!(env.data[0].state.is_granted());
 
         let grant = r#"{"data":{"id":"44444444-4444-4444-8444-444444444444","listing_id":"11111111-1111-4111-8111-111111111111","kind":"free","state":"granted"}}"#;
@@ -467,11 +489,13 @@ mod tests {
             "display_name":"Independent Author",
             "status":"pending",
             "kyc_status":"pending",
+            "pricing":"paid",
             "currency":"EUR",
             "proposed_price_min_micro":1000000,
             "proposed_price_max_micro":5000000,
             "approved_price_min_micro":null,
             "approved_price_max_micro":null,
+            "decision_reason":"",
             "created_at":"2026-12-25T10:00:00+00:00",
             "reviewed_at":null
         }"#,
@@ -479,6 +503,8 @@ mod tests {
         .unwrap();
         assert_eq!(app.status, ApplicationStatus::Pending);
         assert_eq!(app.kyc_status, KycStatus::Pending);
+        assert_eq!(app.pricing, Pricing::Paid);
+        assert_eq!(app.decision_reason, "");
         assert_eq!(app.approved_price_min_micro, None);
 
         let earnings: Earnings = serde_json::from_str(
@@ -490,6 +516,8 @@ mod tests {
             "payouts":[{
                 "id":"88888888-8888-4888-8888-888888888888",
                 "sale_ref":"99999999-9999-4999-8999-999999999999",
+                "listing_id":"11111111-1111-4111-8111-111111111111",
+                "skill_id":"catalog-skill",
                 "gross_micro":2000000,
                 "vat_micro":0,
                 "net_micro":2000000,
@@ -505,7 +533,9 @@ mod tests {
                 "unpaid_micro":0,
                 "withholding_tax_record_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
                 "currency":"EUR",
-                "status":"paid"
+                "status":"paid",
+                "created_at":"2026-12-25T10:00:00+00:00",
+                "paid_at":"2026-12-26T10:00:00+00:00"
             }]
         }"#,
         )
@@ -515,6 +545,10 @@ mod tests {
         assert_eq!(publisher.kyc_status, KycStatus::Approved);
         assert_eq!(earnings.payouts[0].share_bp, 7500);
         assert_eq!(earnings.payouts[0].status, PayoutStatus::Paid);
+        assert_eq!(earnings.payouts[0].listing_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+        assert_eq!(earnings.payouts[0].skill_id.as_deref(), Some("catalog-skill"));
+        assert_eq!(earnings.payouts[0].created_at.as_deref(), Some("2026-12-25T10:00:00+00:00"));
+        assert_eq!(earnings.payouts[0].paid_at.as_deref(), Some("2026-12-26T10:00:00+00:00"));
         assert_eq!(earnings.payouts[0].withholding_tax_record_id.as_deref(), Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
 
         let empty: Earnings = serde_json::from_str(r#"{"publisher":null,"accrued_micro":0,"withheld_micro":0,"paid_micro":0,"payouts":[]}"#).unwrap();
@@ -558,6 +592,7 @@ mod tests {
 
         let version: VersionPublic = serde_json::from_str(
             r#"{
+            "id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "version":1,
             "manifest":{"permissions":[],"entry":"x"},
             "artifact_hash":"aa","artifact_size":0,
@@ -583,6 +618,8 @@ mod tests {
         .unwrap();
         assert_eq!(app.status, ApplicationStatus::Other);
         assert_eq!(app.kyc_status, KycStatus::Other);
+        assert_eq!(app.pricing, Pricing::Paid);
+        assert_eq!(app.decision_reason, "");
         assert_eq!(app.approved_price_max_micro, None);
         assert_eq!(app.reviewed_at, None);
     }

@@ -33,6 +33,14 @@ struct ErrorObject {
     kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
+    #[serde(default)]
+    metadata: ErrorMetadata,
+}
+
+#[derive(Default, Deserialize)]
+struct ErrorMetadata {
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 impl PaymentGateway {
@@ -177,8 +185,9 @@ impl PaymentGateway {
         if !(200..300).contains(&status) {
             let env: Option<ErrorEnvelope> = serde_json::from_str(&text).ok();
             let kind = env.as_ref().and_then(|e| e.error.kind.clone());
+            let reason = env.as_ref().and_then(|e| e.error.metadata.reason.clone());
             let detail = env.and_then(|e| e.error.message).unwrap_or_else(|| text.chars().take(300).collect());
-            return Err(PaymentError::from_status(status, kind.as_deref(), retry_after, detail));
+            return Err(PaymentError::from_status(status, kind.as_deref(), reason.as_deref(), retry_after, detail));
         }
         serde_json::from_str(&text).map_err(|e| PaymentError::new(PaymentErrorKind::Protocol, format!("unexpected response: {e}")))
     }

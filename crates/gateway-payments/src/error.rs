@@ -28,6 +28,8 @@ pub enum PaymentErrorKind {
 pub struct PaymentError {
     pub kind: PaymentErrorKind,
     pub status: Option<u16>,
+    /// `error.metadata.reason` from the server's error envelope, kept as a stable code.
+    pub reason: Option<String>,
     pub retry_after: Option<Duration>,
     /// For logs only; may name the payment vendor.
     pub detail: String,
@@ -35,7 +37,7 @@ pub struct PaymentError {
 
 impl PaymentError {
     pub(crate) fn new(kind: PaymentErrorKind, detail: impl Into<String>) -> Self {
-        PaymentError { kind, status: None, retry_after: None, detail: detail.into() }
+        PaymentError { kind, status: None, reason: None, retry_after: None, detail: detail.into() }
     }
 
     pub(crate) fn from_transport(err: &reqwest::Error) -> Self {
@@ -43,7 +45,7 @@ impl PaymentError {
         PaymentError::new(kind, err.to_string())
     }
 
-    pub(crate) fn from_status(status: u16, error_type: Option<&str>, retry_after: Option<Duration>, detail: String) -> Self {
+    pub(crate) fn from_status(status: u16, error_type: Option<&str>, reason: Option<&str>, retry_after: Option<Duration>, detail: String) -> Self {
         let kind = match (status, error_type) {
             (_, Some("idempotency_error")) => PaymentErrorKind::IdempotencyConflict,
             (400, _) => PaymentErrorKind::InvalidRequest,
@@ -55,14 +57,15 @@ impl PaymentError {
             (500..=599, _) => PaymentErrorKind::Unavailable,
             _ => PaymentErrorKind::Protocol,
         };
-        PaymentError { kind, status: Some(status), retry_after, detail }
+        PaymentError { kind, status: Some(status), reason: reason.map(str::to_owned), retry_after, detail }
     }
 
     /// A skill checkout refused because the account already holds a granted entitlement.
-    /// The server currently reports this as a 400 with that sentence and no stable code, so
-    /// the app maps it to its own `already_owned` wording without showing the raw message.
+    /// The server reports a 400 with `metadata.reason = "already_owned"`; an older server sent
+    /// only the sentence, which is still recognized without showing the raw message.
     pub fn is_already_owned(&self) -> bool {
-        self.kind == PaymentErrorKind::InvalidRequest && self.detail.to_ascii_lowercase().contains("already owns")
+        self.kind == PaymentErrorKind::InvalidRequest
+            && (self.reason.as_deref() == Some("already_owned") || self.detail.to_ascii_lowercase().contains("already owns"))
     }
 
     /// Whether retrying the same call (with the same idempotency key) can succeed. A

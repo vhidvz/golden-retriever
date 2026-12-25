@@ -78,6 +78,8 @@
     "allow-marketplace-publisher-applications",
     "allow-marketplace-publisher-earnings",
     "allow-marketplace-prepare",
+    "allow-marketplace-run-plan",
+    "allow-marketplace-run",
     "allow-workflows-state",
     "allow-workflow-record-start",
     "allow-workflow-record-stop",

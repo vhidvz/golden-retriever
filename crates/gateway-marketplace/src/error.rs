@@ -108,6 +108,10 @@ impl MarketplaceError {
         self.kind == ErrorKind::Unavailable && self.reason.as_deref() == Some("artifact_verification_failed")
     }
 
+    pub fn is_already_owned(&self) -> bool {
+        self.kind == ErrorKind::InvalidRequest && self.reason.as_deref() == Some("already_owned")
+    }
+
     /// Whether trying the same request later can succeed without the person changing
     /// anything. A tampered-artifact refusal is not transient; a general 503 is.
     pub fn is_transient(&self) -> bool {
@@ -154,6 +158,9 @@ mod tests {
 
         assert_eq!(MarketplaceError::from_status(404, Some("not_found"), None, "404").code(), "not_found");
         assert_eq!(MarketplaceError::from_status(400, Some("invalid_request"), None, "400").code(), "invalid_request");
+        let owned = MarketplaceError::from_status(400, Some("invalid_request"), Some("already_owned"), "400");
+        assert!(owned.is_already_owned(), "the server's stable already_owned reason is kept");
+        assert!(!MarketplaceError::from_status(400, Some("invalid_request"), None, "400").is_already_owned());
         assert_eq!(MarketplaceError::from_status(409, Some("idempotency_conflict"), None, "409").code(), "idempotency_conflict");
         assert_eq!(MarketplaceError::from_status(409, Some("invalid_request"), None, "409").code(), "invalid_request");
         assert_eq!(MarketplaceError::from_status(502, None, None, "502").code(), "unavailable");

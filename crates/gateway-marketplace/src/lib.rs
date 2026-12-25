@@ -10,12 +10,17 @@
 //! inside redacted, zeroizing types here; mapping results to words or persistence belongs to
 //! the app layer (T8.2b/T8.4).
 
+pub mod artifact;
 pub mod client;
 pub mod config;
 pub mod crypto;
 pub mod error;
 pub mod wire;
 
+pub use artifact::{
+    ARTIFACT_MANIFEST_VERSION, ArtifactAction, ArtifactError, ArtifactStep, ControlLocator, DeclarativeArtifact, LocalizedText, PERMISSION_ALLOWLIST,
+    parse_artifact,
+};
 pub use client::{BUDDY_SLUG, CatalogFilter, MarketplaceClient};
 pub use config::{ConfigError, MarketplaceConfig, Setup, SharedSection, setup_from_json, setup_from_section};
 pub use crypto::{

@@ -22,15 +22,23 @@ use crate::AppState;
 use crate::error::CmdError;
 use crate::log::{info, warning};
 use crate::paths::{ensure_private_dir, write_private_atomically};
+use crate::senses::accessibility::{self, ControlTarget, MAX_TEXT_CHARS};
+use crate::senses::plan::{self, Sensitivity};
 use crate::settings::{Connections, Setup as GatewaySetup};
+use crate::skills::Policy;
 use gateway_marketplace::{
-    ApplicationStatus, BUDDY_SLUG, CatalogFilter, CatalogRow, CryptoError, DeviceKeyPair, DeviceStatus, Earnings, Entitlement, EntitlementKind,
-    EntitlementState, ErrorKind, KycStatus, ListingDetail, MarketplaceClient, MarketplaceConfig, MarketplaceError, Payout, PayoutStatus, Pricing,
-    PublisherApplication, PublisherApply, PublisherKind, Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, verify_version,
+    ApplicationStatus, ArtifactAction, ArtifactError, ArtifactStep, BUDDY_SLUG, CatalogFilter, CatalogRow, CryptoError, DeclarativeArtifact,
+    DeviceKeyPair, DeviceStatus, Earnings, Entitlement, EntitlementKind, EntitlementState, ErrorKind, KycStatus, ListingDetail, LocalizedText,
+    MarketplaceClient, MarketplaceConfig, MarketplaceError, Payout, PayoutStatus, Pricing, PublisherApplication, PublisherApply, PublisherKind,
+    Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, parse_artifact, verify_version,
 };
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tauri::{AppHandle, State};
 
 /// The shared connection's setup state, with the app's `not_set_up` spelling.
@@ -96,6 +104,7 @@ pub struct MarketplaceRowView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MarketplaceVersionView {
+    pub id: String,
     pub version: u32,
     pub permissions: Vec<String>,
     pub review_status: Option<String>,
@@ -123,6 +132,7 @@ pub struct MarketplaceEntitlementView {
     /// `granted`, `revoked`, `expired` or `other`.
     pub state: &'static str,
     pub granted_at: Option<String>,
+    pub expires_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -135,6 +145,8 @@ pub struct MarketplaceApplicationView {
     pub status: &'static str,
     /// `none`, `pending`, `approved`, `rejected` or `other`.
     pub kyc_status: &'static str,
+    /// `free`, `paid` or `other`.
+    pub pricing: &'static str,
     pub currency: String,
     pub proposed_price_min_micro: i64,
     pub proposed_price_max_micro: i64,
@@ -142,8 +154,8 @@ pub struct MarketplaceApplicationView {
     pub approved_price_max_micro: Option<i64>,
     pub created_at: String,
     pub reviewed_at: Option<String>,
-    /// The server supplies no rejection reason today; `None` stays explicit, never invented.
-    pub reason: Option<String>,
+    /// The server's review note; `None` when blank, never invented locally.
+    pub decision_reason: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -160,6 +172,9 @@ pub struct MarketplaceEarningsPublisherView {
 pub struct MarketplacePayoutView {
     pub id: String,
     pub sale_ref: String,
+    /// The listing and skill identity from the server; `None` when an old row omitted them.
+    pub listing_id: Option<String>,
+    pub skill_id: Option<String>,
     pub gross_micro: i64,
     pub vat_micro: i64,
     pub net_micro: i64,
@@ -179,7 +194,7 @@ pub struct MarketplacePayoutView {
     pub currency: String,
     /// `accrued`, `approved`, `paid`, `held`, `reversed` or `other`.
     pub status: &'static str,
-    /// The wire omits payout timestamps today; `None` reads unknown, never invented.
+    /// The server's timestamps; `None` reads unknown, never invented.
     pub created_at: Option<String>,
     pub paid_at: Option<String>,
 }
@@ -209,6 +224,87 @@ pub struct MarketplacePreparedView {
     pub key_id: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceLocalizedView {
+    pub en: String,
+    pub fa: String,
+}
+
+impl From<LocalizedText> for MarketplaceLocalizedView {
+    fn from(text: LocalizedText) -> Self {
+        MarketplaceLocalizedView { en: text.en, fa: text.fa }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceTypeTextFieldView {
+    /// Zero-based step index; the Run form sends its value under this key.
+    pub step: usize,
+    pub app: String,
+    pub frame: String,
+    pub role: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunActionView {
+    pub id: String,
+    pub label: MarketplaceLocalizedView,
+    pub permissions: Vec<String>,
+    /// Only the locators of fields that take a person-supplied value; never a value.
+    pub type_text: Vec<MarketplaceTypeTextFieldView>,
+}
+
+/// Actions and permissions of a validated artifact, with no artifact body or values.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunPlanView {
+    pub listing_id: String,
+    pub version: u32,
+    pub skill_id: String,
+    pub entry: String,
+    pub permissions: Vec<String>,
+    pub actions: Vec<MarketplaceRunActionView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunStepView {
+    pub index: usize,
+    pub kind: &'static str,
+    pub ok: bool,
+    pub code: Option<String>,
+}
+
+/// The result of one explicit Run action. No artifact body, target values or commands.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunResultView {
+    pub listing_id: String,
+    pub version: u32,
+    pub action_id: String,
+    pub ok: bool,
+    pub code: String,
+    pub steps: Vec<MarketplaceRunStepView>,
+    pub notices: Vec<MarketplaceLocalizedView>,
+    pub done: Option<MarketplaceLocalizedView>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunApprovalView {
+    pub listing_id: String,
+    pub version: u32,
+    pub action_id: String,
+    pub label: MarketplaceLocalizedView,
+    pub permissions: Vec<String>,
+    /// Stable reason codes (`policy_ask`, `sensitive_target`, ...), never artifact text.
+    pub reasons: Vec<&'static str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum MarketplaceRunOutcome {
+    Done { result: MarketplaceRunResultView },
+    NeedsApproval { skill: String, arguments: Value, code: String, details: MarketplaceRunApprovalView, can_remember: bool },
+}
+
 /// The Publish form's fields, matching the server's apply request.
 #[derive(Clone, Debug, serde::Deserialize)]
 pub struct PublishApplyInput {
@@ -216,6 +312,8 @@ pub struct PublishApplyInput {
     pub title: String,
     pub description: String,
     pub skill_id: String,
+    #[serde(default)]
+    pub pricing: String,
     pub price_min_micro: i64,
     pub price_max_micro: i64,
     #[serde(default)]
@@ -580,6 +678,9 @@ fn client_for(state: &AppState) -> Result<(MarketplaceClient, String), CmdError>
 }
 
 fn cmd_error(error: &MarketplaceError) -> CmdError {
+    if error.is_already_owned() {
+        return CmdError::new("already_owned");
+    }
     use ErrorKind as K;
     let code = match error.kind {
         K::NotSignedIn => "not_signed_in",
@@ -736,6 +837,7 @@ fn row_view(row: CatalogRow, review_status: Option<String>) -> MarketplaceRowVie
 
 fn version_view(version: VersionPublic) -> MarketplaceVersionView {
     MarketplaceVersionView {
+        id: version.id,
         version: version.version,
         permissions: manifest_permissions(&version.manifest),
         review_status: review_status(&version.review_status),
@@ -761,6 +863,7 @@ fn entitlement_view(entitlement: Entitlement) -> MarketplaceEntitlementView {
         kind: entitlement_kind_name(entitlement.kind),
         state: entitlement_state_name(entitlement.state),
         granted_at: entitlement.granted_at,
+        expires_at: entitlement.expires_at,
     }
 }
 
@@ -780,6 +883,7 @@ fn application_view(application: PublisherApplication) -> MarketplaceApplication
         display_name: application.display_name,
         status: application_status_name(application.status),
         kyc_status: kyc_status_name(application.kyc_status),
+        pricing: pricing_name(application.pricing),
         currency: application.currency,
         proposed_price_min_micro: application.proposed_price_min_micro,
         proposed_price_max_micro: application.proposed_price_max_micro,
@@ -787,7 +891,10 @@ fn application_view(application: PublisherApplication) -> MarketplaceApplication
         approved_price_max_micro: application.approved_price_max_micro,
         created_at: application.created_at,
         reviewed_at: application.reviewed_at,
-        reason: None,
+        decision_reason: {
+            let reason = application.decision_reason.trim();
+            (!reason.is_empty()).then(|| reason.to_owned())
+        },
     }
 }
 
@@ -795,6 +902,8 @@ fn payout_view(payout: Payout) -> MarketplacePayoutView {
     MarketplacePayoutView {
         id: payout.id,
         sale_ref: payout.sale_ref,
+        listing_id: payout.listing_id,
+        skill_id: payout.skill_id,
         gross_micro: payout.gross_micro,
         vat_micro: payout.vat_micro,
         net_micro: payout.net_micro,
@@ -811,8 +920,8 @@ fn payout_view(payout: Payout) -> MarketplacePayoutView {
         withholding_tax_record_id: payout.withholding_tax_record_id,
         currency: payout.currency,
         status: payout_status_name(payout.status),
-        created_at: None,
-        paid_at: None,
+        created_at: payout.created_at,
+        paid_at: payout.paid_at,
     }
 }
 
@@ -883,8 +992,17 @@ fn publisher_apply_request(input: PublishApplyInput) -> Result<PublisherApply, C
     let description = clean_text(&input.description, 5000, false)?;
     let skill_id = clean_text(&input.skill_id, 128, true)?;
     let terms = clean_text(&input.terms, 1000, false)?;
-    if input.price_min_micro <= 0 || input.price_max_micro <= 0 || input.price_min_micro > input.price_max_micro {
-        return Err(CmdError::new("invalid_request"));
+    let pricing_text = input.pricing.trim().to_ascii_lowercase();
+    let pricing = match pricing_text.as_str() {
+        "" | "paid" => Pricing::Paid,
+        "free" => Pricing::Free,
+        _ => return Err(CmdError::new("invalid_request")),
+    };
+    match pricing {
+        Pricing::Free if input.price_min_micro == 0 && input.price_max_micro == 0 => {}
+        Pricing::Free => return Err(CmdError::new("invalid_request")),
+        _ if input.price_min_micro > 0 && input.price_max_micro > 0 && input.price_min_micro <= input.price_max_micro => {}
+        _ => return Err(CmdError::new("invalid_request")),
     }
     if !input.manifest.is_object() {
         return Err(CmdError::new("invalid_request"));
@@ -902,6 +1020,7 @@ fn publisher_apply_request(input: PublishApplyInput) -> Result<PublisherApply, C
         title,
         description,
         skill_id,
+        pricing,
         price_min_micro: input.price_min_micro,
         price_max_micro: input.price_max_micro,
         currency,
@@ -1313,6 +1432,465 @@ async fn cache_read_in(state: &AppState, listing_id: &str, version: u32) -> Resu
     read_cached_view(state, id, version, None)?.ok_or_else(|| CmdError::new("not_found"))
 }
 
+// ---------- T8.4 declarative execution ----------
+
+type RunActionPolicy = (Option<&'static str>, bool, Vec<&'static str>);
+
+fn artifact_error(error: ArtifactError) -> CmdError {
+    // A stable code only: the artifact's text never reaches a log or a view.
+    info!("marketplace artifact refused: {}", error.code());
+    CmdError::new(error.code())
+}
+
+fn localized_view(text: &LocalizedText) -> MarketplaceLocalizedView {
+    MarketplaceLocalizedView { en: text.en.clone(), fa: text.fa.clone() }
+}
+
+fn action_permissions(action: &ArtifactAction) -> Vec<String> {
+    let mut permissions: Vec<String> = Vec::new();
+    for step in &action.steps {
+        if matches!(step, ArtifactStep::Wait { .. } | ArtifactStep::Done { .. }) {
+            continue;
+        }
+        let required = step.required_permission();
+        if !permissions.iter().any(|known| known == required) {
+            permissions.push(required.to_owned());
+        }
+    }
+    permissions
+}
+
+fn action_view(action: &ArtifactAction) -> MarketplaceRunActionView {
+    let mut type_text = Vec::new();
+    for (step, item) in action.steps.iter().enumerate() {
+        if let ArtifactStep::TypeText { app, frame, role, name } = item {
+            type_text.push(MarketplaceTypeTextFieldView { step, app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() });
+        }
+    }
+    MarketplaceRunActionView { id: action.id.clone(), label: localized_view(&action.label), permissions: action_permissions(action), type_text }
+}
+
+fn run_plan_view(listing_id: uuid::Uuid, version: u32, skill_id: String, artifact: &DeclarativeArtifact) -> MarketplaceRunPlanView {
+    MarketplaceRunPlanView {
+        listing_id: listing_id.to_string(),
+        version,
+        skill_id,
+        entry: artifact.entry.clone(),
+        permissions: artifact.permissions.clone(),
+        actions: artifact.actions.iter().map(action_view).collect(),
+    }
+}
+
+fn merge_sensitivity(current: Sensitivity, next: Sensitivity) -> Sensitivity {
+    match (current, next) {
+        (Sensitivity::Blocked, _) | (_, Sensitivity::Blocked) => Sensitivity::Blocked,
+        (Sensitivity::Risky, _) | (_, Sensitivity::Risky) => Sensitivity::Risky,
+        _ => Sensitivity::Normal,
+    }
+}
+
+/// The existing desktop safety classifier plus destructive words that always need a fresh
+/// answer even when the target's app name looks ordinary.
+fn target_sensitivity(app: &str, title: &str) -> Sensitivity {
+    let classified = plan::classify_target(app, title);
+    if classified != Sensitivity::Normal {
+        return classified;
+    }
+    let text = format!("{} {}", app.to_lowercase(), title.to_lowercase());
+    const DESTRUCTIVE: [&str; 12] = [
+        "delete",
+        "erase",
+        "wipe",
+        "format disk",
+        "factory reset",
+        "uninstall",
+        "shutdown",
+        "power off",
+        "remove account",
+        "destroy",
+        "clear all",
+        "send money",
+    ];
+    if DESTRUCTIVE.iter().any(|word| text.contains(word)) { Sensitivity::Risky } else { Sensitivity::Normal }
+}
+
+fn workflow_sensitivity(workflow: &buddy_core::workflow::Workflow) -> Sensitivity {
+    use buddy_core::workflow::WorkflowStep;
+    let mut combined = Sensitivity::Normal;
+    for step in &workflow.steps {
+        let (app, title) = match step {
+            WorkflowStep::OpenApp { app } | WorkflowStep::Manual { app, .. } => (app.as_str(), ""),
+            WorkflowStep::Activate { app, frame, name, .. } | WorkflowStep::TypeText { app, frame, name, .. } => {
+                (app.as_str(), if frame.is_empty() { name.as_str() } else { frame.as_str() })
+            }
+        };
+        combined = merge_sensitivity(combined, target_sensitivity(app, title));
+        // The name may carry the sensitive word while the frame is ordinary.
+        if let WorkflowStep::Activate { app, name, .. } | WorkflowStep::TypeText { app, name, .. } = step {
+            combined = merge_sensitivity(combined, target_sensitivity(app, name));
+        }
+    }
+    combined
+}
+
+fn add_reason(reasons: &mut Vec<&'static str>, reason: &'static str) {
+    if !reasons.contains(&reason) {
+        reasons.push(reason);
+    }
+}
+
+fn evaluate_action(
+    state: &AppState,
+    artifact: &DeclarativeArtifact,
+    action: &ArtifactAction,
+    permissions: &crate::skills::Permissions,
+) -> RunActionPolicy {
+    let mut denied: Option<&'static str> = None;
+    let mut requires_approval = false;
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    // The file permissions have no executable step in version 1. If a manifest declares
+    // them, the person is asked before any run; without an approved folder there is nowhere
+    // inside the folder boundary to stay.
+    for permission in &artifact.permissions {
+        if permission == "files.read" || permission == "files.write" {
+            requires_approval = true;
+            add_reason(&mut reasons, if permissions.folders.is_empty() { "outside_folders" } else { "files_permission" });
+        }
+    }
+
+    let deny = |code: &'static str, denied: &mut Option<&'static str>| {
+        if denied.is_none() {
+            *denied = Some(code);
+        }
+    };
+
+    for step in &action.steps {
+        match step {
+            ArtifactStep::OpenApp { app } => {
+                match target_sensitivity(app, "") {
+                    Sensitivity::Blocked => deny("blocked_target", &mut denied),
+                    Sensitivity::Risky => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "sensitive_target");
+                    }
+                    Sensitivity::Normal => {}
+                }
+                match permissions.policy("open_app") {
+                    Policy::Deny => deny("denied", &mut denied),
+                    Policy::Ask => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "policy_ask");
+                    }
+                    Policy::Allow => {}
+                }
+            }
+            ArtifactStep::Notify { .. } | ArtifactStep::Wait { .. } | ArtifactStep::Done { .. } => {}
+            ArtifactStep::ActivateControl { app, frame, role, name } | ArtifactStep::TypeText { app, frame, role, name } => {
+                let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
+                if accessibility::is_password_role(role) {
+                    deny("blocked_target", &mut denied);
+                } else if accessibility::validate_target(&target, matches!(step, ArtifactStep::TypeText { .. })).is_err() {
+                    deny("invalid_request", &mut denied);
+                }
+                let title = format!("{frame} {name}");
+                match target_sensitivity(app, &title) {
+                    Sensitivity::Blocked => deny("blocked_target", &mut denied),
+                    Sensitivity::Risky => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "sensitive_target");
+                    }
+                    Sensitivity::Normal => {}
+                }
+                match permissions.policy("replay_workflow") {
+                    Policy::Deny => deny("denied", &mut denied),
+                    Policy::Ask => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "policy_ask");
+                    }
+                    Policy::Allow => {}
+                }
+            }
+            ArtifactStep::RunWorkflow { name } => {
+                let workflow = state.life.workflows().into_iter().find(|workflow| workflow.name.eq_ignore_ascii_case(name));
+                let Some(workflow) = workflow else {
+                    deny("unknown_workflow", &mut denied);
+                    continue;
+                };
+                match workflow_sensitivity(&workflow) {
+                    Sensitivity::Blocked => deny("blocked_target", &mut denied),
+                    Sensitivity::Risky => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "sensitive_target");
+                    }
+                    Sensitivity::Normal => {}
+                }
+                match permissions.policy("replay_workflow") {
+                    Policy::Deny => deny("denied", &mut denied),
+                    Policy::Ask => {
+                        requires_approval = true;
+                        add_reason(&mut reasons, "policy_ask");
+                    }
+                    Policy::Allow => {}
+                }
+            }
+        }
+    }
+    (denied, requires_approval, reasons)
+}
+
+fn clean_run_values(action: &ArtifactAction, values: &BTreeMap<String, String>) -> Result<BTreeMap<usize, String>, CmdError> {
+    let mut parsed: BTreeMap<usize, String> = BTreeMap::new();
+    for (key, value) in values {
+        let index: usize = key.parse().map_err(|_| CmdError::new("invalid_request"))?;
+        if key != &index.to_string() {
+            return Err(CmdError::new("invalid_request"));
+        }
+        let Some(step) = action.steps.get(index) else {
+            return Err(CmdError::new("invalid_request"));
+        };
+        if !matches!(step, ArtifactStep::TypeText { .. }) || parsed.contains_key(&index) {
+            return Err(CmdError::new("invalid_request"));
+        }
+        if value.is_empty() || value.chars().count() > MAX_TEXT_CHARS || value.contains('\0') {
+            return Err(CmdError::new("type_text_value_required"));
+        }
+        parsed.insert(index, value.clone());
+    }
+    for (index, step) in action.steps.iter().enumerate() {
+        if matches!(step, ArtifactStep::TypeText { .. }) && !parsed.contains_key(&index) {
+            return Err(CmdError::new("type_text_value_required"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// A non-reversible binding for an approval: the exact typed values must be resubmitted on
+/// confirmation, while neither the pending approval nor any view stores them.
+fn values_fingerprint(values: &BTreeMap<usize, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (index, value) in values {
+        hasher.update(index.to_string().as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+struct LoadedArtifact {
+    listing_id: uuid::Uuid,
+    version_public: VersionPublic,
+    skill_id: String,
+    artifact: DeclarativeArtifact,
+}
+
+/// Fresh server entitlement and current published version first, then the verified encrypted
+/// cache decrypted in memory and parsed. A revoked entitlement, yanked version or tampered
+/// cache refuses before any plaintext is exposed.
+async fn load_verified_artifact(state: &AppState, listing_id: &str, version: u32, scope: &str) -> Result<LoadedArtifact, CmdError> {
+    if version == 0 {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let id = listing_uuid(listing_id)?;
+    let (client, source) = client_for(state)?;
+    let _entitlement = granted_entitlement(state, &client, &source, id, scope).await?;
+    let detail = match client.listing_detail(id).await {
+        Ok(detail) => {
+            state.marketplace.record(&source, false, Ok(()));
+            detail
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure(&format!("{scope} listing"), &error);
+            return Err(prepare_error(&error));
+        }
+    };
+    let skill_id = detail.listing.skill_id.clone();
+    let Some(version_public) = detail.versions.into_iter().find(|item| item.version == version) else {
+        info!("marketplace {scope}: requested version is not offered");
+        return Err(CmdError::new("not_found"));
+    };
+    let Some(cached) = read_cache_files(state, id, version)? else {
+        return Err(CmdError::new("not_prepared"));
+    };
+    if cached.metadata.listing_id != id.to_string() || cached.metadata.skill_id != skill_id || cached.metadata.version_metadata != version_public {
+        return Err(CmdError::new("not_prepared"));
+    }
+    let account_id = state.session().map(|session| session.account_id);
+    let Some(keypair) = state.marketplace.current_keypair(account_id.as_deref()) else {
+        return Err(CmdError::new("device_unavailable"));
+    };
+    verify_version(&version_public, &skill_id, &cached.artifact).map_err(crypto_error)?;
+    let plaintext = decrypt_version(&version_public, &skill_id, &cached.artifact, &cached.wrapped, keypair.private_bytes(), keypair.public_bytes())
+        .map_err(crypto_error)?;
+    let artifact = parse_artifact(plaintext.as_bytes()).map_err(artifact_error)?;
+    // Drop zeroizes the plaintext bytes; parsed strings stay only for this call.
+    drop(plaintext);
+    artifact.validate_for_listing(&version_public.manifest, &skill_id).map_err(artifact_error)?;
+    Ok(LoadedArtifact { listing_id: id, version_public, skill_id, artifact })
+}
+
+async fn execute_action(
+    state: &Arc<AppState>,
+    loaded: &LoadedArtifact,
+    action: &ArtifactAction,
+    values: &BTreeMap<usize, String>,
+) -> MarketplaceRunResultView {
+    let mut steps = Vec::new();
+    let mut notices = Vec::new();
+    let mut done = None;
+    let mut overall_ok = true;
+    let mut overall_code = "run_done".to_string();
+
+    for (index, step) in action.steps.iter().enumerate() {
+        let kind = step.kind();
+        let outcome: Result<Option<LocalizedText>, String> = match step {
+            ArtifactStep::OpenApp { app } => match state.workflows.launch(app) {
+                Ok(()) => Ok(None),
+                Err(code) if code == "not_an_application" => Err("not_an_application".into()),
+                Err(_) => Err("open_failed".into()),
+            },
+            ArtifactStep::Notify { text } => {
+                notices.push(localized_view(text));
+                Ok(None)
+            }
+            ArtifactStep::ActivateControl { app, frame, role, name } => {
+                let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
+                if let Err(code) = accessibility::validate_target(&target, false) {
+                    Err(code.to_string())
+                } else {
+                    crate::workflows::run_accessible(state, &target, None).await.map(|_| None).map_err(str::to_string)
+                }
+            }
+            ArtifactStep::TypeText { app, frame, role, name } => {
+                let target = ControlTarget { app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() };
+                if let Err(code) = accessibility::validate_target(&target, true) {
+                    Err(code.to_string())
+                } else {
+                    match values.get(&index) {
+                        None => Err("type_text_value_required".into()),
+                        Some(text) => crate::workflows::run_accessible(state, &target, Some(text)).await.map(|_| None).map_err(str::to_string),
+                    }
+                }
+            }
+            ArtifactStep::RunWorkflow { name } => {
+                let workflow = state.life.workflows().into_iter().find(|workflow| workflow.name.eq_ignore_ascii_case(name));
+                match workflow {
+                    None => Err("unknown_workflow".into()),
+                    Some(workflow) => crate::workflows::start_replay_for_skill(state, workflow.id).map(|_| None).map_err(str::to_string),
+                }
+            }
+            ArtifactStep::Wait { ms } => {
+                if *ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(*ms)).await;
+                }
+                Ok(None)
+            }
+            ArtifactStep::Done { text } => Ok(text.clone()),
+        };
+        match outcome {
+            Ok(done_text) => {
+                steps.push(MarketplaceRunStepView { index, kind, ok: true, code: None });
+                if let Some(text) = done_text {
+                    done = Some(localized_view(&text));
+                    break;
+                }
+            }
+            Err(code) => {
+                steps.push(MarketplaceRunStepView { index, kind, ok: false, code: Some(code.clone()) });
+                overall_ok = false;
+                overall_code = code;
+                break;
+            }
+        }
+    }
+    MarketplaceRunResultView {
+        listing_id: loaded.listing_id.to_string(),
+        version: loaded.version_public.version,
+        action_id: action.id.clone(),
+        ok: overall_ok,
+        code: overall_code,
+        steps,
+        notices,
+        done,
+    }
+}
+
+pub(crate) async fn run_plan_in(state: &AppState, listing_id: &str, version: u32) -> Result<MarketplaceRunPlanView, CmdError> {
+    let loaded = load_verified_artifact(state, listing_id, version, "run plan").await?;
+    Ok(run_plan_view(loaded.listing_id, version, loaded.skill_id, &loaded.artifact))
+}
+
+pub(crate) async fn run_in(
+    state: &Arc<AppState>,
+    listing_id: &str,
+    version: u32,
+    action_id: &str,
+    values: BTreeMap<String, String>,
+    confirmed: bool,
+) -> Result<MarketplaceRunOutcome, CmdError> {
+    let action_id = action_id.trim();
+    if action_id.is_empty() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let loaded = load_verified_artifact(state, listing_id, version, "run").await?;
+    let action = loaded.artifact.action(action_id).cloned().ok_or_else(|| CmdError::new("unknown_action"))?;
+    let values = clean_run_values(&action, &values)?;
+    let permissions = state.life.permissions();
+    let (denied, requires_approval, reasons) = evaluate_action(state, &loaded.artifact, &action, &permissions);
+    let approval_arguments = json!({
+        "listing_id": loaded.listing_id.to_string(),
+        "version": version,
+        "action_id": action.id,
+        "artifact_hash": loaded.version_public.artifact_hash,
+        "values_fingerprint": values_fingerprint(&values),
+    });
+    if let Some(code) = denied {
+        if confirmed {
+            let _ = state.skills.take_pending("marketplace_run", &approval_arguments);
+        }
+        return Err(CmdError::new(code));
+    }
+    if confirmed {
+        if requires_approval && state.skills.take_pending("marketplace_run", &approval_arguments).is_err() {
+            return Err(CmdError::new("no_pending_approval"));
+        }
+        if !requires_approval {
+            // Consume an older approval for the same action if one is still live.
+            let _ = state.skills.take_pending("marketplace_run", &approval_arguments);
+        }
+        let result = execute_action(state, &loaded, &action, &values).await;
+        return Ok(MarketplaceRunOutcome::Done { result });
+    }
+    if requires_approval {
+        let _ = state.skills.offer_pending("marketplace_run", &approval_arguments);
+        let details = MarketplaceRunApprovalView {
+            listing_id: loaded.listing_id.to_string(),
+            version,
+            action_id: action.id.clone(),
+            label: localized_view(&action.label),
+            permissions: action_permissions(&action),
+            reasons,
+        };
+        return Ok(MarketplaceRunOutcome::NeedsApproval {
+            skill: "marketplace_run".into(),
+            arguments: approval_arguments,
+            code: "would_marketplace_run".into(),
+            details,
+            can_remember: false,
+        });
+    }
+    let result = execute_action(state, &loaded, &action, &values).await;
+    Ok(MarketplaceRunOutcome::Done { result })
+}
+
 #[tauri::command]
 pub fn marketplace_state(state: State<'_, Arc<AppState>>) -> MarketplaceStateView {
     state_view(&state)
@@ -1413,6 +1991,24 @@ pub async fn marketplace_prepare(state: State<'_, Arc<AppState>>, listing_id: St
     prepare_in(&state, &listing_id, version).await
 }
 
+#[tauri::command]
+pub async fn marketplace_run_plan(state: State<'_, Arc<AppState>>, listing_id: String, version: u32) -> Result<MarketplaceRunPlanView, CmdError> {
+    run_plan_in(&state, &listing_id, version).await
+}
+
+#[tauri::command]
+pub async fn marketplace_run(
+    state: State<'_, Arc<AppState>>,
+    listing_id: String,
+    version: u32,
+    action_id: String,
+    values: Option<BTreeMap<String, String>>,
+    confirmed: bool,
+) -> Result<MarketplaceRunOutcome, CmdError> {
+    let arc = Arc::clone(state.inner());
+    run_in(&arc, &listing_id, version, &action_id, values.unwrap_or_default(), confirmed).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1486,6 +2082,7 @@ mod tests {
     fn fixture_version() -> serde_json::Value {
         let vectors = fixture();
         serde_json::json!({
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "version": vectors["version"],
             "manifest": vectors["manifest"],
             "artifact_hash": vectors["artifact_hash"],
@@ -1626,6 +2223,7 @@ mod tests {
     }"#;
 
     const VERSION: &str = r#"{
+        "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
         "version": 1,
         "manifest": {"permissions": ["storage.read", "net.local"], "entry": "main.js"},
         "artifact_hash": "48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2",
@@ -1767,7 +2365,7 @@ mod tests {
             r#"{{"id":"{LISTING_ID}","skill_id":"catalog-skill","title":"Skill catalog-skill","description":"A described skill","publisher":{{"id":"22222222-2222-4222-8222-222222222222","display_name":"Official","kind":"official"}},"pricing":"paid","price_micro":2000000,"currency":"EUR","version":1,"permissions":["storage.read","net.local"],"min_buddy_version":"","changelog":"first","official":true,"versions":[{VERSION}]}}"#
         );
         let listed = format!(
-            r#"[{{"id":"{ENTITLEMENT_ID}","listing_id":"{LISTING_ID}","skill_id":"catalog-skill","title":"Skill catalog-skill","version":1,"kind":"free","state":"granted","granted_at":"2026-12-25T10:00:00+00:00"}}]"#
+            r#"[{{"id":"{ENTITLEMENT_ID}","listing_id":"{LISTING_ID}","skill_id":"catalog-skill","title":"Skill catalog-skill","version":1,"kind":"free","state":"granted","granted_at":"2026-12-25T10:00:00+00:00","expires_at":null}}]"#
         );
         let grant = format!(r#"{{"id":"{ENTITLEMENT_ID}","listing_id":"{LISTING_ID}","kind":"free","state":"granted"}}"#);
         let stub = Stub::start(vec![Reply::json(200, &data(&detail)), Reply::json(200, &data(&listed)), Reply::json(200, &data(&grant))]).await;
@@ -1799,6 +2397,7 @@ mod tests {
         assert_eq!(entitlements[0].listing_id, LISTING_ID);
         assert_eq!(entitlements[0].kind, "free");
         assert_eq!(entitlements[0].state, "granted");
+        assert_eq!(entitlements[0].expires_at, None);
 
         let granted = grant_free_in(&state, LISTING_ID).await.unwrap();
         assert_eq!(granted.listing_id, LISTING_ID);
@@ -1881,11 +2480,13 @@ mod tests {
         "display_name": "Independent Author",
         "status": "pending",
         "kyc_status": "pending",
+        "pricing": "paid",
         "currency": "EUR",
         "proposed_price_min_micro": 1000000,
         "proposed_price_max_micro": 5000000,
         "approved_price_min_micro": null,
         "approved_price_max_micro": null,
+        "decision_reason": "",
         "created_at": "2026-12-25T10:00:00+00:00",
         "reviewed_at": null
     }"#;
@@ -1896,6 +2497,7 @@ mod tests {
             title: " Author Skill ".into(),
             description: " Public description only ".into(),
             skill_id: "private-skill-1".into(),
+            pricing: "paid".into(),
             price_min_micro: 1_000_000,
             price_max_micro: 5_000_000,
             currency: String::new(),
@@ -1920,8 +2522,9 @@ mod tests {
         assert_eq!(view.proposed_price_max_micro, 5_000_000);
         assert_eq!(view.approved_price_min_micro, None);
         assert_eq!(view.approved_price_max_micro, None);
-        assert_eq!(view.reason, None);
-        assert_eq!(serde_json::to_value(&view).unwrap()["reason"], serde_json::Value::Null);
+        assert_eq!(view.pricing, "paid");
+        assert_eq!(view.decision_reason, None);
+        assert_eq!(serde_json::to_value(&view).unwrap()["decision_reason"], serde_json::Value::Null);
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -1937,6 +2540,7 @@ mod tests {
                 "title": "Author Skill",
                 "description": "Public description only",
                 "skill_id": "private-skill-1",
+                "pricing": "paid",
                 "price_min_micro": 1_000_000,
                 "price_max_micro": 5_000_000,
                 "currency": "EUR",
@@ -1944,6 +2548,49 @@ mod tests {
                 "manifest": {"permissions": [], "entry": "main.js"}
             })
         );
+    }
+
+    #[tokio::test]
+    async fn publish_apply_free_sends_pricing_free_and_zero_prices() {
+        let mut reply: serde_json::Value = serde_json::from_str(PENDING_APPLICATION).unwrap();
+        reply["pricing"] = serde_json::json!("free");
+        reply["proposed_price_min_micro"] = serde_json::json!(0);
+        reply["proposed_price_max_micro"] = serde_json::json!(0);
+        let stub = Stub::start(vec![Reply::json(200, &data(&reply.to_string()))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+        let mut input = apply_input();
+        input.pricing = "free".into();
+        input.price_min_micro = 0;
+        input.price_max_micro = 0;
+        let view = publish_apply_in(&state, input).await.unwrap();
+        assert_eq!(view.pricing, "free");
+        assert_eq!(view.proposed_price_min_micro, 0);
+        assert_eq!(view.proposed_price_max_micro, 0);
+        let body: serde_json::Value = serde_json::from_slice(&stub.requests()[0].body).unwrap();
+        assert_eq!(body["pricing"], "free");
+        assert_eq!(body["price_min_micro"], 0);
+        assert_eq!(body["price_max_micro"], 0);
+    }
+
+    #[tokio::test]
+    async fn entitlement_list_keeps_revoked_and_expired_rows_and_expires_at() {
+        let rows = serde_json::json!([
+            {"id":"44444444-4444-4444-8444-444444444441","listing_id":LISTING_ID,"skill_id":"catalog-skill","title":"Skill","version":1,"kind":"paid","state":"revoked","granted_at":"2026-12-25T10:00:00+00:00","expires_at":null},
+            {"id":"44444444-4444-4444-8444-444444444442","listing_id":LISTING_ID,"skill_id":"catalog-skill","title":"Skill","version":1,"kind":"paid","state":"expired","granted_at":"2026-12-25T10:00:00+00:00","expires_at":"2026-12-26T10:00:00+00:00"}
+        ]);
+        let stub = Stub::start(vec![Reply::json(200, &data(&rows.to_string()))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+        let views = entitlements_in(&state).await.unwrap();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].state, "revoked");
+        assert_eq!(views[0].expires_at, None);
+        assert_eq!(views[1].state, "expired");
+        assert_eq!(views[1].expires_at.as_deref(), Some("2026-12-26T10:00:00+00:00"));
+        assert!(views.iter().all(|view| view.state != "granted"));
     }
 
     #[tokio::test]
@@ -1978,11 +2625,13 @@ mod tests {
             "display_name": "Independent Author",
             "status": "approved",
             "kyc_status": "approved",
+            "pricing": "free",
             "currency": "EUR",
             "proposed_price_min_micro": 1000000,
             "proposed_price_max_micro": 5000000,
             "approved_price_min_micro": 1500000,
             "approved_price_max_micro": 4000000,
+            "decision_reason": "approved as requested",
             "created_at": "2026-12-25T10:00:00+00:00",
             "reviewed_at": "2026-12-25T11:00:00+00:00"
         }"#;
@@ -1993,11 +2642,13 @@ mod tests {
             "display_name": "Independent Author",
             "status": "rejected",
             "kyc_status": "none",
+            "pricing": "paid",
             "currency": "EUR",
             "proposed_price_min_micro": 1000000,
             "proposed_price_max_micro": 5000000,
             "approved_price_min_micro": null,
             "approved_price_max_micro": null,
+            "decision_reason": "not the right fit",
             "created_at": "2026-12-25T10:00:00+00:00",
             "reviewed_at": "2026-12-25T12:00:00+00:00"
         }"#;
@@ -2026,15 +2677,19 @@ mod tests {
         assert_eq!(items[0].reviewed_at, None);
         assert_eq!(items[1].status, "approved");
         assert_eq!(items[1].kyc_status, "approved");
+        assert_eq!(items[0].pricing, "paid");
+        assert_eq!(items[0].decision_reason, None);
         assert_eq!(items[1].approved_price_min_micro, Some(1_500_000));
         assert_eq!(items[1].approved_price_max_micro, Some(4_000_000));
+        assert_eq!(items[1].pricing, "free");
+        assert_eq!(items[1].decision_reason.as_deref(), Some("approved as requested"));
         assert_eq!(items[1].reviewed_at.as_deref(), Some("2026-12-25T11:00:00+00:00"));
         assert_eq!(items[2].status, "rejected");
         assert_eq!(items[2].kyc_status, "none");
-        assert_eq!(items[2].reason, None, "no reason is invented when the server omits one");
+        assert_eq!(items[2].decision_reason.as_deref(), Some("not the right fit"));
         assert_eq!(items[3].status, "other");
         assert_eq!(items[3].kyc_status, "other");
-        assert!(items.iter().all(|item| item.reason.is_none()));
+        assert_eq!(items[3].decision_reason, None, "no reason is invented when the server omits one");
 
         let requests = stub.requests();
         assert_eq!(requests.len(), 1);
@@ -2054,6 +2709,8 @@ mod tests {
                 {
                     "id":"88888888-8888-4888-8888-888888888888",
                     "sale_ref":"99999999-9999-4999-8999-999999999999",
+                    "listing_id":"11111111-1111-4111-8111-111111111111",
+                    "skill_id":"catalog-skill",
                     "gross_micro":2000000,"vat_micro":0,"net_micro":2000000,
                     "cost_micro":100000,"profit_micro":1900000,
                     "share_bp":7500,"share_micro":1425000,
@@ -2061,7 +2718,9 @@ mod tests {
                     "withheld_micro":142500,"paid_micro":1282500,
                     "offset_micro":0,"unpaid_micro":0,
                     "withholding_tax_record_id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-                    "currency":"EUR","status":"paid"
+                    "currency":"EUR","status":"paid",
+                    "created_at":"2026-12-25T10:00:00+00:00",
+                    "paid_at":"2026-12-26T10:00:00+00:00"
                 },
                 {
                     "id":"88888888-8888-4888-8888-888888888889",
@@ -2109,9 +2768,15 @@ mod tests {
         assert_eq!(first.withholding_tax_record_id.as_deref(), Some("aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"));
         assert_eq!(first.currency, "EUR");
         assert_eq!(first.status, "paid");
-        assert_eq!(first.created_at, None, "the wire omits timestamps today");
-        assert_eq!(first.paid_at, None);
+        assert_eq!(first.listing_id.as_deref(), Some("11111111-1111-4111-8111-111111111111"));
+        assert_eq!(first.skill_id.as_deref(), Some("catalog-skill"));
+        assert_eq!(first.created_at.as_deref(), Some("2026-12-25T10:00:00+00:00"));
+        assert_eq!(first.paid_at.as_deref(), Some("2026-12-26T10:00:00+00:00"));
         let second = &view.payouts[1];
+        assert_eq!(second.listing_id, None, "an old row without fields reads unknown");
+        assert_eq!(second.skill_id, None);
+        assert_eq!(second.created_at, None);
+        assert_eq!(second.paid_at, None);
         assert_eq!(second.share_bp, 8000, "a different server split is not rewritten to 75/25");
         assert_eq!(second.platform_bp, 2000);
         assert_eq!(second.status, "accrued");
@@ -2165,6 +2830,17 @@ mod tests {
         let mut invalid = apply_input();
         invalid.price_min_micro = 2_000_000;
         invalid.price_max_micro = 1_000_000;
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.pricing = "subscription".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
+        let mut invalid = apply_input();
+        invalid.pricing = "free".into();
+        assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request", "free requires zero prices");
+        let mut invalid = apply_input();
+        invalid.pricing = "free".into();
+        invalid.price_min_micro = 0;
+        invalid.price_max_micro = 5;
         assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "invalid_request");
         let mut invalid = apply_input();
         invalid.currency = "EURO".into();
@@ -2376,6 +3052,15 @@ mod tests {
         );
         drop(revoked_state);
 
+        let expired =
+            Stub::start(vec![Reply::json(200, &entitlements_reply("expired", 1)), Reply::json(200, &entitlements_reply("expired", 1))]).await;
+        let _ = configured(&temp, &expired.base);
+        let expired_state = state_with_devices(paths.clone(), Some(session("session-token")), Arc::clone(&seeded));
+        assert_eq!(prepare_in(&expired_state, LISTING_ID, 1).await.unwrap_err().code, "entitlement_required");
+        assert_eq!(cache_read_in(&expired_state, LISTING_ID, 1).await.unwrap_err().code, "entitlement_required");
+        assert_eq!(expired.requests().len(), 2, "an expired entitlement refuses key and artifact");
+        drop(expired_state);
+
         let unknown = Stub::start(vec![Reply::json(200, &data("[]")), Reply::json(200, &data("[]"))]).await;
         let _ = configured(&temp, &unknown.base);
         let unknown_state = state_with_devices(paths.clone(), Some(session("session-token")), Arc::clone(&seeded));
@@ -2496,6 +3181,501 @@ mod tests {
         assert!(retry_requests.iter().all(|request| request.path != "/v1/marketplace/devices"));
         assert_eq!(retry_requests[2].path, format!("/v1/marketplace/entitlements/{ENTITLEMENT_ID}/versions/1/key?device_id={DEVICE_ID}"));
         assert_eq!(store.load(), Some(raw), "the stored key and device id are reused unchanged");
+    }
+
+    // ---------- T8.4 declarative execution tests ----------
+
+    fn declarative_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!("../../../crates/gateway-marketplace/tests/fixtures/declarative_vectors.json")).unwrap()
+    }
+
+    fn declarative_case(name: &str) -> serde_json::Value {
+        declarative_vectors()["cases"][name].clone()
+    }
+
+    fn declarative_blob(case: &str) -> Vec<u8> {
+        hex_bytes(declarative_case(case)["artifact_blob"].as_str().unwrap())
+    }
+
+    fn declarative_plaintext(case: &str) -> String {
+        declarative_case(case)["plaintext"].as_str().unwrap().to_owned()
+    }
+
+    fn declarative_version(case: &str) -> serde_json::Value {
+        let vectors = declarative_vectors();
+        let item = declarative_case(case);
+        serde_json::json!({
+            "id": vectors["version_id"],
+            "version": item["version"],
+            "manifest": item["manifest"],
+            "artifact_hash": item["artifact_hash"],
+            "artifact_size": declarative_blob(case).len(),
+            "encryption": {"algorithm": "hmac-ctr-v1", "key_id": KEY_ID, "key_algorithm": "x25519-hmac-ctr-v1"},
+            "signature": item["signature"],
+            "signing_key": item["signing_key"],
+            "review_status": "approved",
+            "changelog": "first",
+            "min_buddy_version": "",
+            "published_at": "2026-12-25T10:00:00+00:00"
+        })
+    }
+
+    fn declarative_detail(case: &str, versions: Vec<serde_json::Value>) -> String {
+        let vectors = declarative_vectors();
+        let item = declarative_case(case);
+        let detail = serde_json::json!({
+            "id": LISTING_ID,
+            "skill_id": vectors["skill_id"],
+            "title": "Declarative fixture",
+            "description": "A described skill",
+            "publisher": {"id": "22222222-2222-4222-8222-222222222222", "display_name": "Official", "kind": "official"},
+            "pricing": "free",
+            "price_micro": 0,
+            "currency": "EUR",
+            "version": item["version"],
+            "permissions": item["manifest"]["permissions"],
+            "min_buddy_version": "",
+            "changelog": "first",
+            "official": true,
+            "versions": versions
+        });
+        data(&detail.to_string())
+    }
+
+    fn declarative_detail_current(case: &str) -> String {
+        declarative_detail(case, vec![declarative_version(case)])
+    }
+
+    fn entitlement_reply_for(kind: &str, state: &str, version: u32, expires_at: Option<&str>) -> String {
+        let row = serde_json::json!({
+            "id": ENTITLEMENT_ID,
+            "listing_id": LISTING_ID,
+            "skill_id": declarative_vectors()["skill_id"],
+            "title": "Declarative fixture",
+            "version": version,
+            "kind": kind,
+            "state": state,
+            "granted_at": "2026-12-25T10:00:00+00:00",
+            "expires_at": expires_at
+        });
+        data(&format!("[{row}]"))
+    }
+
+    fn run_replies(case: &str, entitlement: &str) -> Vec<Reply> {
+        vec![Reply::json(200, &entitlement_reply_for("free", entitlement, 1, None)), Reply::json(200, &declarative_detail_current(case))]
+    }
+
+    async fn cached_declarative(temp: &Temp, case: &str) -> (Paths, Arc<MemoryDeviceStore>) {
+        let blob = declarative_blob(case);
+        let store = seeded_store(Some(DEVICE_ID));
+        let stub = Stub::start(vec![
+            Reply::json(200, &entitlement_reply_for("free", "granted", 1, None)),
+            Reply::json(200, &declarative_detail_current(case)),
+            Reply::json(200, &wrapped_reply()),
+            artifact_reply(&blob),
+        ])
+        .await;
+        let paths = configured(temp, &stub.base);
+        let state = state_with_devices(paths.clone(), Some(session("session-token")), Arc::clone(&store));
+        prepare_in(&state, LISTING_ID, 1).await.unwrap();
+        (paths, store)
+    }
+
+    fn run_state(paths: Paths, store: Arc<MemoryDeviceStore>) -> Arc<AppState> {
+        Arc::new(state_with_devices(paths, Some(session("session-token")), store))
+    }
+
+    fn set_policy(state: &AppState, name: &str, policy: Policy) {
+        let mut permissions = state.life.permissions();
+        permissions.set_policy(name, policy).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+    }
+
+    #[derive(Clone)]
+    struct DeclarativeTestPlatform {
+        typed: Arc<Mutex<Vec<String>>>,
+        activated: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl DeclarativeTestPlatform {
+        fn new() -> Self {
+            Self { typed: Arc::new(Mutex::new(Vec::new())), activated: Arc::new(Mutex::new(Vec::new())) }
+        }
+    }
+
+    impl crate::senses::Platform for DeclarativeTestPlatform {
+        fn capture_screen(&self) -> Result<crate::senses::capture::ScreenFrame, String> {
+            Err("unused".into())
+        }
+        fn capture_camera(&self) -> Result<crate::senses::capture::CameraFrame, String> {
+            Err("unused".into())
+        }
+        fn foreground(&self) -> Option<crate::senses::capture::Foreground> {
+            Some(crate::senses::capture::Foreground { app: "editor".into(), title: "Notes".into() })
+        }
+        fn focus_app(&self) -> Option<String> {
+            Some("editor".into())
+        }
+        fn execute(&self, _action: &crate::senses::plan::DesktopAction, _cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
+            Ok(())
+        }
+        fn release(&self) {}
+        fn screen_available(&self) -> bool {
+            false
+        }
+        fn camera_available(&self) -> bool {
+            false
+        }
+        fn accessibility_available(&self) -> bool {
+            true
+        }
+        fn find_control(
+            &self,
+            target: &crate::senses::accessibility::ControlTarget,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<Option<crate::senses::accessibility::AccessibleControl>, &'static str> {
+            check()?;
+            Ok(Some(crate::senses::accessibility::AccessibleControl {
+                app: target.app.clone(),
+                frame: target.frame.clone(),
+                role: target.role.clone(),
+                name: target.name.clone(),
+                editable: true,
+                secure: false,
+                text: None,
+            }))
+        }
+        fn activate_control(
+            &self,
+            target: &crate::senses::accessibility::ControlTarget,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<crate::senses::accessibility::ControlOutcome, &'static str> {
+            check()?;
+            self.activated.lock().unwrap().push(target.name.clone());
+            Ok(crate::senses::accessibility::ControlOutcome { event: "activated" })
+        }
+        fn set_control_text(
+            &self,
+            target: &crate::senses::accessibility::ControlTarget,
+            text: &str,
+            check: crate::senses::accessibility::Check<'_>,
+        ) -> Result<crate::senses::accessibility::ControlOutcome, &'static str> {
+            check()?;
+            self.typed.lock().unwrap().push(text.to_owned());
+            let _ = target;
+            Ok(crate::senses::accessibility::ControlOutcome { event: "text_set" })
+        }
+    }
+
+    #[tokio::test]
+    async fn declarative_plan_and_run_require_entitlement_and_execute_open_app_notify_done() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+        let mut replies = run_replies("valid", "granted");
+        replies.extend(run_replies("valid", "granted"));
+        replies.extend(run_replies("valid", "granted"));
+        let stub = Stub::start(replies).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths.clone(), Arc::clone(&store));
+
+        let plan = run_plan_in(&state, LISTING_ID, 1).await.unwrap();
+        let plan_json = serde_json::to_string(&plan).unwrap();
+        assert_eq!(plan.skill_id, "marketplace-fixture-skill");
+        assert_eq!(plan.entry, "open-notes");
+        assert!(plan.actions.iter().any(|action| action.id == "open-notes"));
+        assert!(plan.permissions.contains(&"apps.open".to_string()));
+        let type_note = plan.actions.iter().find(|action| action.id == "type-note").unwrap();
+        assert_eq!(type_note.type_text.len(), 1);
+        assert_eq!(type_note.type_text[0].step, 1);
+        assert_eq!(type_note.type_text[0].name, "Title");
+        let plaintext = declarative_plaintext("valid");
+        assert!(!plan_json.contains(&plaintext), "no artifact plaintext reaches the plan view");
+        assert!(!plan_json.contains("stale-from-artifact"), "an embedded value is never exposed");
+
+        // The default open_app policy is Ask: the first explicit Run asks with the existing approval shape.
+        let offered = run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), false).await.unwrap();
+        let MarketplaceRunOutcome::NeedsApproval { skill, arguments, details, .. } = offered else {
+            panic!("open_app should ask under the default policy");
+        };
+        assert_eq!(skill, "marketplace_run");
+        assert_eq!(details.action_id, "open-notes");
+        assert!(details.reasons.contains(&"policy_ask"));
+        assert_eq!(details.permissions, ["apps.open", "notify"]);
+        assert!(!serde_json::to_string(&details).unwrap().contains(&plaintext));
+
+        let launched = Arc::new(Mutex::new(Vec::<String>::new()));
+        let record = Arc::clone(&launched);
+        state.workflows.set_launcher_for_test(move |app| {
+            record.lock().unwrap().push(app.to_owned());
+            Ok(())
+        });
+        let done = run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), true).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = done else { panic!("confirmed run should finish") };
+        assert!(result.ok);
+        assert_eq!(result.code, "run_done");
+        assert_eq!(result.steps.iter().map(|step| step.kind).collect::<Vec<_>>(), ["open_app", "notify", "done"]);
+        assert_eq!(result.notices[0].en, "Notes is open.");
+        assert_eq!(result.done.as_ref().unwrap().en, "Notes opened.");
+        assert_eq!(launched.lock().unwrap().as_slice(), ["org.gnome.TextEditor"]);
+        assert!(files_containing(&temp.0, plaintext.as_bytes()).is_empty(), "plaintext never touches disk");
+        let run_json = serde_json::to_string(&result).unwrap();
+        assert!(!run_json.contains(&plaintext));
+        assert!(!run_json.contains("stale-from-artifact"));
+        let _ = (arguments, store);
+    }
+
+    #[tokio::test]
+    async fn free_and_paid_runs_need_a_granted_entitlement_and_cached_checks_refuse_revoked_expired_yanked_tampered() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+
+        // Paid and free both work only with an explicit granted row.
+        let stub = Stub::start(vec![
+            Reply::json(200, &entitlement_reply_for("paid", "granted", 1, None)),
+            Reply::json(200, &declarative_detail_current("valid")),
+            Reply::json(200, &entitlement_reply_for("free", "granted", 1, Some("2027-01-01T00:00:00+00:00"))),
+            Reply::json(200, &declarative_detail_current("valid")),
+        ])
+        .await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths.clone(), Arc::clone(&store));
+        assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap().skill_id, "marketplace-fixture-skill");
+        assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap().skill_id, "marketplace-fixture-skill");
+        drop(state);
+
+        // Revoked and expired rows are refused even though the encrypted cache exists; only the
+        // entitlement read runs and no key/artifact request is sent.
+        for entitlement in ["revoked", "expired"] {
+            let stub = Stub::start(vec![Reply::json(200, &entitlement_reply_for("paid", entitlement, 1, None))]).await;
+            let _ = configured(&temp, &stub.base);
+            let state = run_state(paths.clone(), Arc::clone(&store));
+            assert_eq!(run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), false).await.unwrap_err().code, "entitlement_required");
+            let requests = stub.requests();
+            assert_eq!(requests.len(), 1, "{entitlement}: only the entitlement check");
+            assert_eq!(requests[0].path, "/v1/marketplace/entitlements");
+            assert!(paths.marketplace_cache_dir().join(LISTING_ID).join("1").join("artifact.bin").exists());
+            drop(state);
+        }
+
+        // A yanked version is not in the listing detail; the cached artifact stays refused.
+        let yanked_temp = Temp::new();
+        let (yanked_paths, yanked_store) = cached_declarative(&yanked_temp, "valid").await;
+        let stub = Stub::start(vec![
+            Reply::json(200, &entitlement_reply_for("free", "granted", 1, None)),
+            Reply::json(200, &declarative_detail("valid", vec![])),
+        ])
+        .await;
+        let _ = configured(&yanked_temp, &stub.base);
+        let state = run_state(yanked_paths, Arc::clone(&yanked_store));
+        assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap_err().code, "not_found");
+        drop(state);
+
+        // Tampering with the cached encrypted bytes fails verification before any plaintext.
+        let blob_path = paths.marketplace_cache_dir().join(LISTING_ID).join("1").join("artifact.bin");
+        let mut blob = fs::read(&blob_path).unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 1;
+        fs::write(&blob_path, &blob).unwrap();
+        let stub = Stub::start(run_replies("valid", "granted")).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, Arc::clone(&store));
+        assert_eq!(run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), false).await.unwrap_err().code, "artifact_verification_failed");
+    }
+
+    #[tokio::test]
+    async fn invalid_manifests_unknown_permissions_and_unknown_steps_are_refused_before_running() {
+        for (case, expected) in [
+            ("unknown_permission", "permission_unknown"),
+            ("unknown_step", "step_unknown"),
+            ("bad_version", "manifest_version_unsupported"),
+            ("permission_not_declared", "permission_not_declared"),
+        ] {
+            let temp = Temp::new();
+            let (paths, store) = cached_declarative(&temp, case).await;
+            let mut replies = run_replies(case, "granted");
+            replies.extend(run_replies(case, "granted"));
+            let stub = Stub::start(replies).await;
+            let _ = configured(&temp, &stub.base);
+            let state = run_state(paths, store);
+            assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap_err().code, expected, "{case} plan");
+            assert_eq!(run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), false).await.unwrap_err().code, expected, "{case} run");
+        }
+    }
+
+    #[tokio::test]
+    async fn sensitive_destructive_and_policy_denials_always_ask_or_refuse() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+        let mut replies = Vec::new();
+        for _ in 0..3 {
+            replies.extend(run_replies("valid", "granted"));
+        }
+        let stub = Stub::start(replies).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+
+        // Even with replay_workflow allowed, a money/risky target and a destructive target ask.
+        set_policy(&state, "replay_workflow", Policy::Allow);
+        for action in ["pay-bill", "delete-all"] {
+            let outcome = run_in(&state, LISTING_ID, 1, action, BTreeMap::new(), false).await.unwrap();
+            let MarketplaceRunOutcome::NeedsApproval { details, .. } = outcome else {
+                panic!("{action} must ask even when the policy is Allow");
+            };
+            assert!(details.reasons.contains(&"sensitive_target"), "{action}: {:?}", details.reasons);
+        }
+
+        // A deny policy is final before any action is considered.
+        set_policy(&state, "replay_workflow", Policy::Deny);
+        assert_eq!(run_in(&state, LISTING_ID, 1, "pay-bill", BTreeMap::new(), false).await.unwrap_err().code, "denied");
+    }
+
+    #[tokio::test]
+    async fn type_text_value_comes_only_from_the_run_form_and_is_never_persisted() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+        let mut replies = Vec::new();
+        for _ in 0..6 {
+            replies.extend(run_replies("valid", "granted"));
+        }
+        let stub = Stub::start(replies).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        state
+            .life
+            .update_settings(|settings| {
+                settings.privacy_mode = false;
+                settings.senses.desktop = true;
+                settings.senses.accessibility = true;
+            })
+            .unwrap();
+        let platform = DeclarativeTestPlatform::new();
+        state.senses.set_platform(Arc::new(platform.clone()));
+        set_policy(&state, "replay_workflow", Policy::Allow);
+
+        let mut values = BTreeMap::new();
+        values.insert("1".into(), "typed only from the form".into());
+        let outcome = run_in(&state, LISTING_ID, 1, "type-note", values.clone(), false).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = outcome else { panic!("allowed type action should finish") };
+        assert!(result.ok, "{:?}", result.steps);
+        assert_eq!(result.notices.len(), 1);
+        assert_eq!(platform.typed.lock().unwrap().as_slice(), ["typed only from the form"], "the artifact's embedded value is ignored");
+        let result_json = serde_json::to_string(&result).unwrap();
+        assert!(!result_json.contains("typed only from the form"));
+        assert!(!result_json.contains("stale-from-artifact"));
+        assert!(files_containing(&temp.0, b"typed only from the form").is_empty());
+        assert!(files_containing(&temp.0, b"stale-from-artifact").is_empty());
+
+        // Under Ask, the pending approval binds a fingerprint, never the value; a different
+        // value cannot confirm it, and the original value still can.
+        set_policy(&state, "replay_workflow", Policy::Ask);
+        let mut pending_values = BTreeMap::new();
+        pending_values.insert("1".into(), "pending secret value".into());
+        let offered = run_in(&state, LISTING_ID, 1, "type-note", pending_values.clone(), false).await.unwrap();
+        let MarketplaceRunOutcome::NeedsApproval { arguments, .. } = offered else { panic!("ask policy should ask") };
+        let offered_json = serde_json::to_string(&arguments).unwrap();
+        assert!(!offered_json.contains("pending secret value"), "the value is not in the pending approval");
+        assert!(!serde_json::to_string(&offered_json).unwrap().contains("pending secret value"));
+        assert!(files_containing(&temp.0, b"pending secret value").is_empty());
+        let mut other_values = BTreeMap::new();
+        other_values.insert("1".into(), "different value".into());
+        assert_eq!(run_in(&state, LISTING_ID, 1, "type-note", other_values, true).await.unwrap_err().code, "no_pending_approval");
+        let confirmed = run_in(&state, LISTING_ID, 1, "type-note", pending_values, true).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = confirmed else { panic!("confirming the original value runs") };
+        assert!(result.ok);
+        assert_eq!(platform.typed.lock().unwrap().last().map(String::as_str), Some("pending secret value"));
+
+        // Missing or extra value keys are refused before any request.
+        let mut extra = BTreeMap::new();
+        extra.insert("0".into(), "not a type_text step".into());
+        assert_eq!(run_in(&state, LISTING_ID, 1, "type-note", extra, false).await.unwrap_err().code, "invalid_request");
+        assert_eq!(run_in(&state, LISTING_ID, 1, "type-note", BTreeMap::new(), false).await.unwrap_err().code, "type_text_value_required");
+
+        let plaintext = declarative_plaintext("valid");
+        assert!(files_containing(&temp.0, plaintext.as_bytes()).is_empty(), "no artifact plaintext on disk");
+        assert!(!serde_json::to_string(&state.life.notices().0).unwrap().contains(&plaintext));
+    }
+
+    #[tokio::test]
+    async fn run_workflow_step_uses_only_a_saved_workflow_through_the_workflow_host() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+        let mut replies = Vec::new();
+        for _ in 0..2 {
+            replies.extend(run_replies("valid", "granted"));
+        }
+        let stub = Stub::start(replies).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        state
+            .life
+            .update_settings(|settings| {
+                settings.privacy_mode = false;
+                settings.senses.desktop = true;
+            })
+            .unwrap();
+
+        // Without a saved workflow the step is refused visibly.
+        set_policy(&state, "replay_workflow", Policy::Allow);
+        assert_eq!(run_in(&state, LISTING_ID, 1, "run-routine", BTreeMap::new(), false).await.unwrap_err().code, "unknown_workflow");
+
+        state
+            .life
+            .record_workflow_steps(
+                "Morning",
+                vec![
+                    buddy_core::workflow::WorkflowStep::Manual { app: "editor".into(), note: "Review the notes".into() },
+                    buddy_core::workflow::WorkflowStep::Manual { app: "browser".into(), note: "Check the tasks".into() },
+                ],
+            )
+            .unwrap();
+        let outcome = run_in(&state, LISTING_ID, 1, "run-routine", BTreeMap::new(), false).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = outcome else { panic!("allowed workflow step should finish") };
+        assert!(result.ok, "{:?}", result.steps);
+        assert_eq!(result.steps[0].kind, "run_workflow");
+        assert!(state.workflows.is_active(), "the existing workflow host started the saved routine");
+        // Stop and wait for the background replay to observe the stop so no task outlives the test.
+        assert!(state.workflows.stop());
+        for _ in 0..100 {
+            if !state.workflows.is_active() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!state.workflows.is_active());
+    }
+
+    #[tokio::test]
+    async fn run_refuses_unknown_action_and_never_prepared_without_cache() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let store = seeded_store(Some(DEVICE_ID));
+        let stub = Stub::start(run_replies("valid", "granted")).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        assert_eq!(run_in(&state, LISTING_ID, 1, "open-notes", BTreeMap::new(), false).await.unwrap_err().code, "not_prepared");
+    }
+
+    #[tokio::test]
+    async fn run_refuses_unknown_action() {
+        let temp = Temp::new();
+        let (paths, store) = cached_declarative(&temp, "valid").await;
+        let stub = Stub::start(run_replies("valid", "granted")).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        assert_eq!(run_in(&state, LISTING_ID, 1, "not-an-action", BTreeMap::new(), false).await.unwrap_err().code, "unknown_action");
+    }
+
+    #[tokio::test]
+    async fn marketplace_error_already_owned_reason_maps_to_the_stable_code() {
+        let stub = Stub::start(vec![Reply::json(
+            400,
+            r#"{"error":{"code":"invalid_request","message":"raw message","metadata":{"reason":"already_owned"}}}"#,
+        )])
+        .await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+        assert_eq!(catalog_in(&state, None, None, None, None).await.unwrap_err().code, "already_owned");
     }
 
     fn private_key_base64_of_fixture(device_private_hex: &str) -> String {

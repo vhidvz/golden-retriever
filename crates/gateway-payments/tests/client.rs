@@ -250,6 +250,7 @@ async fn skill_checkout_maps_server_refusals() {
         Reply::json(400, r#"{"error":{"code":"invalid_request","message":"the skill price does not match the server's listing"}}"#),
         Reply::json(400, r#"{"error":{"code":"invalid_request","message":"the account already owns this skill"}}"#),
         Reply::json(409, r#"{"error":{"code":"idempotency_conflict","message":"the client key was reused with a different checkout"}}"#),
+        Reply::json(400, r#"{"error":{"code":"invalid_request","message":"raw message","metadata":{"reason":"already_owned"}}}"#),
     ])
     .await;
     let gw = gateway(&stub, Some("tok"));
@@ -264,6 +265,10 @@ async fn skill_checkout_maps_server_refusals() {
     let conflict = gw.create_checkout_session(&attempt, &line).await.unwrap_err();
     assert_eq!(conflict.kind, PaymentErrorKind::IdempotencyConflict);
     assert!(!conflict.is_already_owned());
+    let stable = gw.create_checkout_session(&attempt, &line).await.unwrap_err();
+    assert_eq!(stable.kind, PaymentErrorKind::InvalidRequest);
+    assert_eq!(stable.reason.as_deref(), Some("already_owned"));
+    assert!(stable.is_already_owned(), "the server's stable metadata.reason is enough");
 }
 
 // Expired and failed skill checkouts close the attempt; a resume of a still-open one reads the

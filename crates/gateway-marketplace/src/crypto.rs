@@ -879,6 +879,7 @@ mod tests {
     fn version_metadata_must_match_the_wrapped_key_and_verified_version() {
         let vectors = Vectors::load();
         let mut version: VersionPublic = serde_json::from_value(serde_json::json!({
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
             "version": vectors.root["version"],
             "manifest": vectors.root["manifest"],
             "artifact_hash": vectors.str("artifact_hash"),
