@@ -177,6 +177,17 @@ the superrepo gates.
 CI runs the checks above on Windows and Linux for every push and pull request
 (`.github/workflows/ci.yml`); the shared gates run from the superrepo before `task-finish`.
 
+The panel's WebDriver smoke tests (P6) live in `e2e/` and run the real app through
+`tauri-driver` against the simulator and a local runtime stub:
+
+```sh
+cargo build -p golden-retriever --features tauri/custom-protocol --locked
+cargo build -p gateway-sim --locked
+node --test e2e/panel.test.mjs          # xvfb-run -a on Linux
+```
+
+`e2e/README.md` lists the driver prerequisites for each platform.
+
 The gateway clients are tested against `crates/http-stub`, a scripted local HTTP server. The
 tests cover streaming cut at every byte, mid-stream errors, timeouts, retries with the same
 idempotency key, and refused placeholder addresses. No test calls a real external service.
