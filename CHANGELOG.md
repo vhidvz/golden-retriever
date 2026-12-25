@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Paid marketplace skills buy through server checkout and show their entitlement, refund and update state. @vhidvz
 - The Skills page fetches an entitled encrypted skill into a verified encrypted cache without exposing plaintext. @vhidvz
 - The Skills page publishes private skills for review and shows the server's creator earnings and payouts. @vhidvz
+- A published skill owner can submit an edited private skill as a new version request from Skills. @vhidvz
 - Run marketplace skills locally as declarative actions after entitlement, permission checks and approval. @vhidvz
 - His body now answers the same events as the panel: cue looks, task looks and a small ear-drop after a failure. @vhidvz
 - Every card says why in one tap with Don't offer this here; a desktop task can be rewound where possible. @vhidvz

@@ -626,10 +626,37 @@ export interface MarketplaceApplication {
   proposed_price_max_micro: number;
   approved_price_min_micro: number | null;
   approved_price_max_micro: number | null;
+  /** The owned listing once the application has one; null before publication. */
+  listing_id: string | null;
   created_at: string;
   reviewed_at: string | null;
   /** The server's review note; null when blank, never invented locally. */
   decision_reason: string | null;
+}
+
+export interface MarketplacePublishVersion {
+  listing_id: string;
+  skill_id: string;
+  artifact: string;
+  changelog: string;
+  min_buddy_version: string;
+}
+
+export interface MarketplacePublisherVersion {
+  id: string;
+  listing_id: string;
+  skill_id: string;
+  version: number;
+  review_status: string;
+  artifact_size: number;
+  changelog: string;
+  min_buddy_version: string;
+  /** The server's review note; null when blank, never invented locally. */
+  decision_reason: string | null;
+  created_at: string;
+  reviewed_at: string | null;
+  published_at: string | null;
+  yanked_at: string | null;
 }
 
 export interface MarketplaceEarningsPublisher {
@@ -1309,6 +1336,10 @@ export const api = {
   marketplacePurchaseAttempts: () => invoke<Attempt[]>("marketplace_purchase_attempts"),
   marketplacePublishApply: (request: MarketplacePublishApply) =>
     invoke<MarketplaceApplication>("marketplace_publish_apply", { request }),
+  marketplacePublishVersion: (request: MarketplacePublishVersion) =>
+    invoke<MarketplacePublisherVersion>("marketplace_publish_version", { request }),
+  marketplacePublisherVersions: (listingId: string) =>
+    invoke<MarketplacePublisherVersion[]>("marketplace_publisher_versions", { listingId }),
   marketplacePublisherApplications: () => invoke<MarketplaceApplication[]>("marketplace_publisher_applications"),
   marketplacePublisherEarnings: () => invoke<MarketplaceEarnings>("marketplace_publisher_earnings"),
   marketplacePrepare: (listingId: string, version: number) =>

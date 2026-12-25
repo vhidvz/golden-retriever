@@ -31,5 +31,5 @@ pub use error::{ErrorKind, MarketplaceError};
 pub use wire::{
     ApplicationStatus, CatalogRow, Device, DeviceStatus, Earnings, EarningsPublisher, EncryptionInfo, Entitlement, EntitlementKind, EntitlementState,
     ErrorEnvelope, ErrorMetadata, ErrorObject, KycStatus, ListingDetail, Payout, PayoutStatus, Pricing, Publisher, PublisherApplication,
-    PublisherApply, PublisherKind, VersionPublic, WrappedKey,
+    PublisherApply, PublisherKind, PublisherVersion, PublisherVersionRequest, VersionPublic, WrappedKey,
 };

@@ -14,6 +14,7 @@ import {
   type MarketplacePayout,
   type MarketplaceLocalizedText,
   type MarketplacePrepared,
+  type MarketplacePublisherVersion,
   type MarketplaceRow,
   type MarketplaceRunOutcome,
   type MarketplaceRunPlan,
@@ -123,6 +124,14 @@ const publishForm = reactive({
   priceMax: "",
   terms: false,
 });
+// A later edit is a new version request; the published version stays immutable. The private
+// copy stays here and is sent only as the marketplace's protected copy.
+const publisherVersions = ref<Record<string, MarketplacePublisherVersion[]>>({});
+const versioning = ref<number | null>(null);
+const versionBusy = ref(false);
+const versionError = ref<string | null>(null);
+const versionSubmitted = ref<MarketplacePublisherVersion | null>(null);
+const versionForm = reactive({ changelog: "", min_buddy_version: "" });
 
 const marketplaceInvalidReason = computed(() => {
   const reason = marketplace.value?.reason ?? "";
@@ -134,6 +143,7 @@ const skillForm = reactive({ id: null as number | null, title: "", description: 
 const deletingSkill = ref<number | null>(null);
 const skillFormReady = computed(() => skillForm.title.trim().length > 0 && skillForm.body.trim().length > 0);
 const publishingSkill = computed(() => privateSkills.value.find((skill) => skill.id === publishing.value) ?? null);
+const versioningSkill = computed(() => privateSkills.value.find((skill) => skill.id === versioning.value) ?? null);
 
 /** The eight skills the Try card runs; helpers run from their own section. */
 const runnable = computed(() => (state.value?.skills ?? []).filter((skill) => skill.name !== "run_helper"));
@@ -408,6 +418,79 @@ function skillIdFor(skill: PrivateSkill): string {
 
 function applicationForSkill(skill: PrivateSkill): MarketplaceApplication | undefined {
   return applications.value.find((item) => item.skill_id === skillIdFor(skill));
+}
+
+function listingForSkill(skill: PrivateSkill): string | null {
+  const application = applicationForSkill(skill);
+  if (!application || application.status !== "approved") return null;
+  return application.listing_id;
+}
+
+function latestVersionForSkill(skill: PrivateSkill): MarketplacePublisherVersion | undefined {
+  const listing = listingForSkill(skill);
+  return listing ? publisherVersions.value[listing]?.[0] : undefined;
+}
+
+function versionStatusText(status: string): string {
+  return t.value.skills.marketplace.publish.versionStatuses[status] ?? t.value.common.unknown;
+}
+
+function versionBadge(skill: PrivateSkill): string | null {
+  const latest = latestVersionForSkill(skill);
+  if (!latest) return null;
+  return fill(t.value.skills.marketplace.publish.versionBadge, {
+    n: formatNumber(lang.value, latest.version),
+    status: versionStatusText(latest.review_status),
+  });
+}
+
+function openVersion(skill: PrivateSkill): void {
+  versionError.value = null;
+  versionSubmitted.value = null;
+  if (versioning.value === skill.id) {
+    versioning.value = null;
+    return;
+  }
+  versioning.value = skill.id;
+  versionForm.changelog = "";
+  versionForm.min_buddy_version = "";
+}
+
+function cancelVersion(): void {
+  versioning.value = null;
+  versionError.value = null;
+}
+
+async function submitVersion(): Promise<void> {
+  const skill = versioningSkill.value;
+  const listing = skill ? listingForSkill(skill) : null;
+  if (!skill || !listing || versionBusy.value) return;
+  versionBusy.value = true;
+  versionError.value = null;
+  versionSubmitted.value = null;
+  try {
+    const version = await api.marketplacePublishVersion({
+      listing_id: listing,
+      skill_id: skillIdFor(skill),
+      artifact: skill.body,
+      changelog: versionForm.changelog.trim(),
+      min_buddy_version: versionForm.min_buddy_version.trim(),
+    });
+    publisherVersions.value = {
+      ...publisherVersions.value,
+      [listing]: [version, ...(publisherVersions.value[listing] ?? []).filter((item) => item.id !== version.id)],
+    };
+    versionSubmitted.value = version;
+    versioning.value = null;
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    versionError.value = code;
+  } finally {
+    versionBusy.value = false;
+  }
 }
 
 function applicationStatusText(status: string): string {
@@ -824,6 +907,10 @@ async function loadMarketplace(): Promise<void> {
   applicationsError.value = null;
   earningsError.value = null;
   publishError.value = null;
+  versionError.value = null;
+  versionSubmitted.value = null;
+  versioning.value = null;
+  publisherVersions.value = {};
   purchaseErrors.value = {};
   selectedListing.value = null;
   prepared.value = {};
@@ -844,6 +931,7 @@ async function loadMarketplace(): Promise<void> {
       skillAttempts.value = {};
       applications.value = [];
       applicationsLoaded.value = false;
+      publisherVersions.value = {};
       earnings.value = null;
       earningsLoaded.value = false;
       return;
@@ -881,6 +969,7 @@ async function loadMarketplace(): Promise<void> {
       skillAttempts.value = {};
       applications.value = [];
       applicationsLoaded.value = false;
+      publisherVersions.value = {};
       earnings.value = null;
       earningsLoaded.value = false;
     } else {
@@ -900,6 +989,19 @@ async function loadMarketplace(): Promise<void> {
       if (applicationsResult.status === "fulfilled" && applicationsResult.value !== null) {
         applications.value = applicationsResult.value;
         applicationsLoaded.value = true;
+        const listings = applications.value
+          .map((application) => (application.status === "approved" ? application.listing_id : null))
+          .filter((listing): listing is string => Boolean(listing));
+        if (listings.length > 0) {
+          const versionResults = await Promise.allSettled(
+            listings.map(async (listing) => ({ listing, rows: await api.marketplacePublisherVersions(listing) })),
+          );
+          const next: Record<string, MarketplacePublisherVersion[]> = {};
+          for (const result of versionResults) {
+            if (result.status === "fulfilled" && result.value.rows) next[result.value.listing] = result.value.rows;
+          }
+          publisherVersions.value = next;
+        }
       } else {
         applications.value = [];
         applicationsLoaded.value = false;
@@ -1685,6 +1787,7 @@ async function confirmHelper(): Promise<void> {
             <strong><bdi>{{ skill.title }}</bdi></strong>
             <span class="muted small"> · {{ t.skills.private.badge }}</span>
             <span v-if="skillPublishBadge(skill)" class="small"> · {{ skillPublishBadge(skill) }}</span>
+            <span v-if="versionBadge(skill)" class="small"> · {{ versionBadge(skill) }}</span>
             <p v-if="skill.description" class="muted"><bdi>{{ skill.description }}</bdi></p>
             <details>
               <summary class="small muted">{{ t.skills.private.showBody }}</summary>
@@ -1692,6 +1795,9 @@ async function confirmHelper(): Promise<void> {
             </details>
           </div>
           <button :disabled="busy || publishBusy" @click="openPublish(skill)">{{ t.skills.marketplace.publish.open }}</button>
+          <button v-if="listingForSkill(skill)" :disabled="busy || versionBusy" @click="openVersion(skill)">
+            {{ t.skills.marketplace.publish.versionOpen }}
+          </button>
           <button :disabled="busy" @click="editPrivateSkill(skill)">{{ t.skills.private.edit }}</button>
           <button :disabled="busy" @click="deletePrivateSkill(skill)">
             {{ deletingSkill === skill.id ? t.skills.private.confirmDelete : t.skills.private.delete }}
@@ -1752,6 +1858,29 @@ async function confirmHelper(): Promise<void> {
       </form>
       <p v-if="publishSubmitted" role="status" class="ok">
         {{ publishSubmitted === "pending" ? t.skills.marketplace.publish.submittedPending : applicationStatusText(publishSubmitted) }}
+      </p>
+
+      <form v-if="versioningSkill && listingForSkill(versioningSkill)" class="skill-form publish-form" @submit.prevent="submitVersion">
+        <h3>{{ t.skills.marketplace.publish.versionTitle }}: <bdi>{{ versioningSkill.title }}</bdi></h3>
+        <p class="small muted">{{ t.skills.marketplace.publish.versionNote }}</p>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.versionChangelogLabel }}</span>
+          <textarea v-model="versionForm.changelog" name="version_changelog" dir="auto" rows="2" maxlength="1000"></textarea>
+        </label>
+        <label class="arg-field">
+          <span>{{ t.skills.marketplace.publish.versionMinLabel }}</span>
+          <input v-model="versionForm.min_buddy_version" name="version_min_buddy" dir="auto" maxlength="64" />
+        </label>
+        <p v-if="versionError" role="alert" class="warn">{{ marketplaceErrorText(versionError) }}</p>
+        <div class="actions">
+          <button type="submit" :disabled="versionBusy">
+            {{ versionBusy ? t.skills.marketplace.publish.submitting : t.skills.marketplace.publish.versionSubmit }}
+          </button>
+          <button type="button" class="link" :disabled="versionBusy" @click="cancelVersion">{{ t.skills.marketplace.publish.cancel }}</button>
+        </div>
+      </form>
+      <p v-if="versionSubmitted" role="status" class="ok">
+        {{ fill(t.skills.marketplace.publish.versionSubmitted, { n: formatNumber(lang, versionSubmitted.version) }) }}
       </p>
 
       <template v-if="marketplace?.setup === 'configured' && marketplace?.signed_in">

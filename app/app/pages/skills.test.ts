@@ -33,6 +33,8 @@ const apiMock = vi.hoisted(() => ({
   pollPurchase: vi.fn(),
   resumePurchase: vi.fn(),
   marketplacePublishApply: vi.fn(),
+  marketplacePublishVersion: vi.fn(),
+  marketplacePublisherVersions: vi.fn(),
   marketplacePublisherApplications: vi.fn(),
   marketplacePublisherEarnings: vi.fn(),
   marketplacePrepare: vi.fn(),
@@ -70,6 +72,8 @@ vi.mock("~/lib/api", () => ({
     pollPurchase: apiMock.pollPurchase,
     resumePurchase: apiMock.resumePurchase,
     marketplacePublishApply: apiMock.marketplacePublishApply,
+    marketplacePublishVersion: apiMock.marketplacePublishVersion,
+    marketplacePublisherVersions: apiMock.marketplacePublisherVersions,
     marketplacePublisherApplications: apiMock.marketplacePublisherApplications,
     marketplacePublisherEarnings: apiMock.marketplacePublisherEarnings,
     marketplacePrepare: apiMock.marketplacePrepare,
@@ -321,6 +325,7 @@ const PENDING_APPLICATION = {
   approved_price_min_micro: null,
   approved_price_max_micro: null,
   decision_reason: null,
+  listing_id: null,
   created_at: "2026-12-25T10:00:00+00:00",
   reviewed_at: null,
 };
@@ -460,6 +465,22 @@ beforeEach(() => {
   apiMock.pollPurchase.mockResolvedValue(SKILL_CONFIRMED);
   apiMock.resumePurchase.mockResolvedValue(SKILL_AWAITING);
   apiMock.marketplacePublishApply.mockResolvedValue(PENDING_APPLICATION);
+  apiMock.marketplacePublishVersion.mockResolvedValue({
+    id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1",
+    listing_id: "11111111-1111-4111-8111-111111111111",
+    skill_id: "private-skill-2",
+    version: 2,
+    review_status: "submitted",
+    artifact_size: 142,
+    changelog: "Edited the checklist",
+    min_buddy_version: "",
+    decision_reason: null,
+    created_at: "2026-12-25T13:00:00+00:00",
+    reviewed_at: null,
+    published_at: null,
+    yanked_at: null,
+  });
+  apiMock.marketplacePublisherVersions.mockResolvedValue([]);
   apiMock.marketplacePublisherApplications.mockResolvedValue([]);
   apiMock.marketplacePublisherEarnings.mockResolvedValue(EMPTY_EARNINGS);
   apiMock.marketplacePrepare.mockResolvedValue(PREPARED);
@@ -1447,6 +1468,69 @@ describe("Skills", () => {
     expect(privateCard.text()).toContain("Approved price: 1.50 EUR – 4.00 EUR");
     expect(privateCard.text()).toContain("Decision reason: Looks good");
     expect(privateCard.text()).toContain("Decision reason: No reason was given.");
+    expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("submits an edited published skill as a new version and keeps the private copy", async () => {
+    const skill = { ...PRIVATE_SKILL, id: 2, title: "Approved skill", body: "Check the calendar\nOpen mail" };
+    const listingId = "11111111-1111-4111-8111-111111111111";
+    const approved = {
+      ...PENDING_APPLICATION,
+      id: "66666666-6666-4666-8666-666666666667",
+      skill_id: "private-skill-2",
+      title: "Approved skill",
+      status: "approved",
+      kyc_status: "approved",
+      approved_price_min_micro: 1_500_000,
+      approved_price_max_micro: 4_000_000,
+      decision_reason: "Looks good",
+      listing_id: listingId,
+    };
+    apiMock.skillsState.mockResolvedValue({ ...STATE, private_skills: [skill] });
+    apiMock.marketplacePublisherApplications.mockResolvedValue([approved]);
+    apiMock.marketplacePublisherVersions.mockResolvedValue([
+      {
+        id: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa0",
+        listing_id: listingId,
+        skill_id: "private-skill-2",
+        version: 1,
+        review_status: "published",
+        artifact_size: 100,
+        changelog: "first",
+        min_buddy_version: "",
+        decision_reason: null,
+        created_at: "2026-12-25T10:00:00+00:00",
+        reviewed_at: "2026-12-25T11:00:00+00:00",
+        published_at: "2026-12-25T11:00:00+00:00",
+        yanked_at: null,
+      },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    let privateCard = card(wrapper, "Private skills");
+    expect(privateCard.text()).toContain("Version 1 · Published");
+    expect(apiMock.marketplacePublisherVersions).toHaveBeenCalledWith(listingId);
+    await privateCard.findAll("button").find((button) => button.text() === "New version")!.trigger("click");
+    await flushPromises();
+    const form = card(wrapper, "Private skills").find("form.publish-form");
+    expect(form.exists()).toBe(true);
+    await form.find("textarea[name='version_changelog']").setValue("Edited the checklist");
+    await form.trigger("submit");
+    await flushPromises();
+
+    expect(apiMock.marketplacePublishVersion).toHaveBeenCalledWith({
+      listing_id: listingId,
+      skill_id: "private-skill-2",
+      artifact: "Check the calendar\nOpen mail",
+      changelog: "Edited the checklist",
+      min_buddy_version: "",
+    });
+    privateCard = card(wrapper, "Private skills");
+    expect(privateCard.text()).toContain("Version 2 submitted. It is pending the server's review.");
+    expect(privateCard.text()).toContain("Version 2 · In review");
+    expect(privateCard.text()).toContain("Approved skill");
     expect(apiMock.privateSkillDelete).not.toHaveBeenCalled();
     wrapper.unmount();
   });

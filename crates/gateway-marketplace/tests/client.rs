@@ -2,7 +2,7 @@
 
 use gateway_marketplace::{
     ApplicationStatus, CatalogFilter, DeviceStatus, EntitlementKind, EntitlementState, ErrorKind, KycStatus, MarketplaceClient, MarketplaceConfig,
-    Pricing, PublisherApply, PublisherKind,
+    Pricing, PublisherApply, PublisherKind, PublisherVersionRequest,
 };
 use http_stub::{Reply, Stub};
 use std::time::Duration;
@@ -312,6 +312,46 @@ async fn publisher_apply_list_and_earnings_use_the_contract_shapes() {
     assert_eq!(reqs[1].path, "/v1/marketplace/publisher/applications");
     assert_eq!(reqs[2].method, "GET");
     assert_eq!(reqs[2].path, "/v1/marketplace/publisher/earnings");
+}
+
+#[tokio::test]
+async fn publisher_versions_submit_and_list_an_owned_listing() {
+    let version = format!(
+        r#"{{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa","listing_id":"{LISTING_ID}","skill_id":"author-skill","version":2,"review_status":"submitted","manifest":{{"permissions":[],"entry":"main.js"}},"artifact_hash":"48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2","artifact_size":142,"changelog":"edited","min_buddy_version":"","decision_reason":"","created_at":"2026-12-25T10:00:00+00:00","reviewed_at":null,"published_at":null,"yanked_at":null}}"#
+    );
+    let stub = Stub::start(vec![Reply::json(200, &data(&version)), Reply::json(200, &data(&format!("[{version}]")))]).await;
+    let client = client(&stub, Some("tok"));
+    let request = PublisherVersionRequest {
+        manifest: serde_json::json!({"permissions": [], "entry": "main.js"}),
+        artifact_base64: "aGVsbG8=".into(),
+        changelog: "edited".into(),
+        min_buddy_version: String::new(),
+        skill_id: Some("author-skill".into()),
+    };
+    let submitted = client.submit_publisher_version(listing_id(), &request).await.unwrap();
+    assert_eq!(submitted.version, 2);
+    assert_eq!(submitted.review_status, "submitted");
+    assert_eq!(submitted.artifact_size, 142);
+    let listed = client.publisher_versions(listing_id()).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].listing_id, LISTING_ID);
+
+    let reqs = stub.requests();
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, format!("/v1/marketplace/publisher/listings/{LISTING_ID}/versions"));
+    assert_eq!(reqs[0].header("authorization"), Some("Bearer tok"));
+    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "manifest": {"permissions": [], "entry": "main.js"},
+            "artifact_base64": "aGVsbG8=",
+            "changelog": "edited",
+            "skill_id": "author-skill"
+        })
+    );
+    assert_eq!(reqs[1].method, "GET");
+    assert_eq!(reqs[1].path, format!("/v1/marketplace/publisher/listings/{LISTING_ID}/versions"));
 }
 
 #[tokio::test]

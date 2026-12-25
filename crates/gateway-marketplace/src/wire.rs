@@ -268,9 +268,52 @@ pub struct PublisherApplication {
     pub approved_price_max_micro: Option<i64>,
     #[serde(default)]
     pub decision_reason: String,
+    /// The listing created for an approved application; `None` until it exists.
+    #[serde(default)]
+    pub listing_id: Option<String>,
     pub created_at: String,
     #[serde(default)]
     pub reviewed_at: Option<String>,
+}
+
+/// The body of `POST /v1/marketplace/publisher/listings/{listing_id}/versions`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherVersionRequest {
+    pub manifest: serde_json::Value,
+    /// Base64 of the plaintext artifact bytes; the client sends the edited private copy.
+    pub artifact_base64: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub changelog: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub min_buddy_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_id: Option<String>,
+}
+
+/// A version submitted or published for a publisher's own listing.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PublisherVersion {
+    pub id: String,
+    pub listing_id: String,
+    pub skill_id: String,
+    pub version: u32,
+    pub review_status: String,
+    pub manifest: serde_json::Value,
+    pub artifact_hash: String,
+    pub artifact_size: u64,
+    #[serde(default)]
+    pub changelog: String,
+    #[serde(default)]
+    pub min_buddy_version: String,
+    #[serde(default)]
+    pub decision_reason: String,
+    pub created_at: String,
+    #[serde(default)]
+    pub reviewed_at: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub yanked_at: Option<String>,
 }
 
 /// The publisher profile inside the earnings answer, with KYC status for display.

@@ -75,6 +75,8 @@
     "allow-marketplace-buy",
     "allow-marketplace-purchase-attempts",
     "allow-marketplace-publish-apply",
+    "allow-marketplace-publish-version",
+    "allow-marketplace-publisher-versions",
     "allow-marketplace-publisher-applications",
     "allow-marketplace-publisher-earnings",
     "allow-marketplace-prepare",

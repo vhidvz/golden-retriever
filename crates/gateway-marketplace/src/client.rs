@@ -8,7 +8,8 @@
 use crate::config::MarketplaceConfig;
 use crate::error::{ErrorKind, MarketplaceError};
 use crate::wire::{
-    CatalogRow, Device, Earnings, Entitlement, ErrorEnvelope, ListingDetail, PublisherApplication, PublisherApply, VersionPublic, WrappedKey,
+    CatalogRow, Device, Earnings, Entitlement, ErrorEnvelope, ListingDetail, PublisherApplication, PublisherApply, PublisherVersion,
+    PublisherVersionRequest, VersionPublic, WrappedKey,
 };
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
@@ -186,6 +187,24 @@ impl MarketplaceClient {
         let url = self.cfg.endpoint("marketplace/publisher/applications");
         let req = self.request(reqwest::Method::GET, url, true)?;
         let env: DataEnvelope<Vec<PublisherApplication>> = self.send_json(req).await?;
+        Ok(env.data)
+    }
+
+    /// `POST /v1/marketplace/publisher/listings/{listing_id}/versions` — a new version
+    /// request for an owned listing; the published version stays immutable.
+    pub async fn submit_publisher_version(&self, listing_id: Uuid, request: &PublisherVersionRequest) -> Result<PublisherVersion, MarketplaceError> {
+        let url = self.cfg.endpoint(&format!("marketplace/publisher/listings/{listing_id}/versions"));
+        let req = self.request(reqwest::Method::POST, url, true)?.json(request);
+        let env: DataEnvelope<PublisherVersion> = self.send_json(req).await?;
+        Ok(env.data)
+    }
+
+    /// `GET /v1/marketplace/publisher/listings/{listing_id}/versions` — the owner's versions,
+    /// newest first.
+    pub async fn publisher_versions(&self, listing_id: Uuid) -> Result<Vec<PublisherVersion>, MarketplaceError> {
+        let url = self.cfg.endpoint(&format!("marketplace/publisher/listings/{listing_id}/versions"));
+        let req = self.request(reqwest::Method::GET, url, true)?;
+        let env: DataEnvelope<Vec<PublisherVersion>> = self.send_json(req).await?;
         Ok(env.data)
     }
 

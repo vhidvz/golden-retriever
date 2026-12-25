@@ -30,7 +30,7 @@ use gateway_marketplace::{
     ApplicationStatus, ArtifactAction, ArtifactError, ArtifactStep, BUDDY_SLUG, CatalogFilter, CatalogRow, CryptoError, DeclarativeArtifact,
     DeviceKeyPair, DeviceStatus, Earnings, Entitlement, EntitlementKind, EntitlementState, ErrorKind, KycStatus, ListingDetail, LocalizedText,
     MarketplaceClient, MarketplaceConfig, MarketplaceError, Payout, PayoutStatus, Pricing, PublisherApplication, PublisherApply, PublisherKind,
-    Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, parse_artifact, verify_version,
+    PublisherVersion, PublisherVersionRequest, Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, parse_artifact, verify_version,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -152,10 +152,32 @@ pub struct MarketplaceApplicationView {
     pub proposed_price_max_micro: i64,
     pub approved_price_min_micro: Option<i64>,
     pub approved_price_max_micro: Option<i64>,
+    /// The owned listing once the application has one; `None` before publication.
+    pub listing_id: Option<String>,
     pub created_at: String,
     pub reviewed_at: Option<String>,
     /// The server's review note; `None` when blank, never invented locally.
     pub decision_reason: Option<String>,
+}
+
+/// A version request or published version of a publisher's own listing. It carries only public
+/// metadata and never artifact bytes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplacePublisherVersionView {
+    pub id: String,
+    pub listing_id: String,
+    pub skill_id: String,
+    pub version: u32,
+    pub review_status: String,
+    pub artifact_size: u64,
+    pub changelog: String,
+    pub min_buddy_version: String,
+    /// The server's review note; `None` when blank, never invented locally.
+    pub decision_reason: Option<String>,
+    pub created_at: String,
+    pub reviewed_at: Option<String>,
+    pub published_at: Option<String>,
+    pub yanked_at: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -322,6 +344,20 @@ pub struct PublishApplyInput {
     pub terms: String,
     #[serde(default)]
     pub manifest: serde_json::Value,
+}
+
+/// The edited private skill submitted as a new version of an already-published listing. The
+/// private copy stays on this computer; the server stores and protects the uploaded copy.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct PublishVersionInput {
+    pub listing_id: String,
+    pub skill_id: String,
+    /// The private skill's edited body, sent as the protected marketplace copy.
+    pub artifact: String,
+    #[serde(default)]
+    pub changelog: String,
+    #[serde(default)]
+    pub min_buddy_version: String,
 }
 
 #[derive(Clone, Debug)]
@@ -889,12 +925,34 @@ fn application_view(application: PublisherApplication) -> MarketplaceApplication
         proposed_price_max_micro: application.proposed_price_max_micro,
         approved_price_min_micro: application.approved_price_min_micro,
         approved_price_max_micro: application.approved_price_max_micro,
+        listing_id: application.listing_id,
         created_at: application.created_at,
         reviewed_at: application.reviewed_at,
         decision_reason: {
             let reason = application.decision_reason.trim();
             (!reason.is_empty()).then(|| reason.to_owned())
         },
+    }
+}
+
+fn publisher_version_view(version: PublisherVersion) -> MarketplacePublisherVersionView {
+    MarketplacePublisherVersionView {
+        id: version.id,
+        listing_id: version.listing_id,
+        skill_id: version.skill_id,
+        version: version.version,
+        review_status: version.review_status,
+        artifact_size: version.artifact_size,
+        changelog: version.changelog,
+        min_buddy_version: version.min_buddy_version,
+        decision_reason: {
+            let reason = version.decision_reason.trim();
+            (!reason.is_empty()).then(|| reason.to_owned())
+        },
+        created_at: version.created_at,
+        reviewed_at: version.reviewed_at,
+        published_at: version.published_at,
+        yanked_at: version.yanked_at,
     }
 }
 
@@ -1148,6 +1206,63 @@ pub(crate) async fn publish_apply_in(state: &AppState, input: PublishApplyInput)
         Err(error) => {
             state.marketplace.record(&source, false, Err(&error));
             log_failure("publish apply", &error);
+            Err(publisher_error(&error))
+        }
+    }
+}
+
+fn publisher_version_request(input: PublishVersionInput) -> Result<(uuid::Uuid, PublisherVersionRequest), CmdError> {
+    let listing_id = listing_uuid(&input.listing_id)?;
+    let skill_id = clean_text(&input.skill_id, 128, true)?;
+    if input.artifact.trim().is_empty() || input.artifact.chars().count() > 200_000 || input.artifact.contains('\0') {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let changelog = input.changelog.trim();
+    if changelog.chars().count() > 1000 || changelog.chars().any(char::is_control) {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let min_buddy_version = input.min_buddy_version.trim();
+    if min_buddy_version.chars().count() > 64 || min_buddy_version.chars().any(char::is_control) {
+        return Err(CmdError::new("invalid_request"));
+    }
+    use base64::Engine as _;
+    let request = PublisherVersionRequest {
+        manifest: json!({"permissions": [], "entry": "main.js"}),
+        artifact_base64: base64::engine::general_purpose::STANDARD.encode(input.artifact.as_bytes()),
+        changelog: changelog.to_owned(),
+        min_buddy_version: min_buddy_version.to_owned(),
+        skill_id: Some(skill_id),
+    };
+    Ok((listing_id, request))
+}
+
+pub(crate) async fn publish_version_in(state: &AppState, input: PublishVersionInput) -> Result<MarketplacePublisherVersionView, CmdError> {
+    let (listing_id, request) = publisher_version_request(input)?;
+    let (client, source) = client_for(state)?;
+    match client.submit_publisher_version(listing_id, &request).await {
+        Ok(version) => {
+            state.marketplace.record(&source, false, Ok(()));
+            Ok(publisher_version_view(version))
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure("publish version", &error);
+            Err(publisher_error(&error))
+        }
+    }
+}
+
+pub(crate) async fn publisher_versions_in(state: &AppState, listing_id: &str) -> Result<Vec<MarketplacePublisherVersionView>, CmdError> {
+    let id = listing_uuid(listing_id)?;
+    let (client, source) = client_for(state)?;
+    match client.publisher_versions(id).await {
+        Ok(items) => {
+            state.marketplace.record(&source, false, Ok(()));
+            Ok(items.into_iter().map(publisher_version_view).collect())
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            log_failure("publisher versions", &error);
             Err(publisher_error(&error))
         }
     }
@@ -1977,6 +2092,22 @@ pub async fn marketplace_publish_apply(state: State<'_, Arc<AppState>>, request:
 }
 
 #[tauri::command]
+pub async fn marketplace_publish_version(
+    state: State<'_, Arc<AppState>>,
+    request: PublishVersionInput,
+) -> Result<MarketplacePublisherVersionView, CmdError> {
+    publish_version_in(&state, request).await
+}
+
+#[tauri::command]
+pub async fn marketplace_publisher_versions(
+    state: State<'_, Arc<AppState>>,
+    listing_id: String,
+) -> Result<Vec<MarketplacePublisherVersionView>, CmdError> {
+    publisher_versions_in(&state, &listing_id).await
+}
+
+#[tauri::command]
 pub async fn marketplace_publisher_applications(state: State<'_, Arc<AppState>>) -> Result<Vec<MarketplaceApplicationView>, CmdError> {
     publisher_applications_in(&state).await
 }
@@ -2575,6 +2706,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn publish_version_sends_the_edited_private_copy_as_a_new_version_request() {
+        let version = format!(
+            r#"{{"id":"aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaa1","listing_id":"{LISTING_ID}","skill_id":"private-skill-1","version":2,"review_status":"submitted","manifest":{{"permissions":[],"entry":"main.js"}},"artifact_hash":"48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2","artifact_size":142,"changelog":"Edited the checklist","min_buddy_version":"","decision_reason":"","created_at":"2026-12-25T10:00:00+00:00","reviewed_at":null,"published_at":null,"yanked_at":null}}"#
+        );
+        let stub = Stub::start(vec![Reply::json(200, &data(&version))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = AppState::new(paths, Some(session("session-token"))).unwrap();
+
+        let view = publish_version_in(
+            &state,
+            PublishVersionInput {
+                listing_id: LISTING_ID.into(),
+                skill_id: "private-skill-1".into(),
+                artifact: "Check the calendar\nOpen mail".into(),
+                changelog: " Edited the checklist ".into(),
+                min_buddy_version: String::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(view.version, 2);
+        assert_eq!(view.review_status, "submitted");
+        assert_eq!(view.listing_id, LISTING_ID);
+        assert_eq!(view.changelog, "Edited the checklist");
+        let requests = stub.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].method, "POST");
+        assert_eq!(requests[0].path, format!("/v1/marketplace/publisher/listings/{LISTING_ID}/versions"));
+        assert_eq!(requests[0].header("authorization"), Some("Bearer session-token"));
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["manifest"], serde_json::json!({"permissions": [], "entry": "main.js"}));
+        assert_eq!(body["artifact_base64"], "Q2hlY2sgdGhlIGNhbGVuZGFyCk9wZW4gbWFpbA==");
+        assert_eq!(body["changelog"], "Edited the checklist");
+        assert_eq!(body["skill_id"], "private-skill-1");
+        assert!(body.get("min_buddy_version").is_none(), "an empty optional field is not sent");
+
+        let bad = publish_version_in(
+            &state,
+            PublishVersionInput {
+                listing_id: "not-a-listing".into(),
+                skill_id: "private-skill-1".into(),
+                artifact: "body".into(),
+                changelog: String::new(),
+                min_buddy_version: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(bad.code, "invalid_request");
+        let empty = publish_version_in(
+            &state,
+            PublishVersionInput {
+                listing_id: LISTING_ID.into(),
+                skill_id: "private-skill-1".into(),
+                artifact: "   ".into(),
+                changelog: String::new(),
+                min_buddy_version: String::new(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(empty.code, "invalid_request");
+        assert_eq!(stub.requests().len(), 1, "local validation sends nothing");
+    }
+
+    #[tokio::test]
     async fn entitlement_list_keeps_revoked_and_expired_rows_and_expires_at() {
         let rows = serde_json::json!([
             {"id":"44444444-4444-4444-8444-444444444441","listing_id":LISTING_ID,"skill_id":"catalog-skill","title":"Skill","version":1,"kind":"paid","state":"revoked","granted_at":"2026-12-25T10:00:00+00:00","expires_at":null},
@@ -2800,6 +2998,23 @@ mod tests {
         let paths = configured(&temp, &stub.base);
         let signed_out = AppState::new(paths, None).unwrap();
         assert_eq!(publish_apply_in(&signed_out, apply_input()).await.unwrap_err().code, "not_signed_in");
+        assert_eq!(
+            publish_version_in(
+                &signed_out,
+                PublishVersionInput {
+                    listing_id: LISTING_ID.into(),
+                    skill_id: "private-skill-1".into(),
+                    artifact: "body".into(),
+                    changelog: String::new(),
+                    min_buddy_version: String::new(),
+                }
+            )
+            .await
+            .unwrap_err()
+            .code,
+            "not_signed_in"
+        );
+        assert_eq!(publisher_versions_in(&signed_out, LISTING_ID).await.unwrap_err().code, "not_signed_in");
         assert_eq!(publisher_applications_in(&signed_out).await.unwrap_err().code, "not_signed_in");
         assert_eq!(publisher_earnings_in(&signed_out).await.unwrap_err().code, "not_signed_in");
         assert!(stub.requests().is_empty(), "signed-out publisher calls send nothing");

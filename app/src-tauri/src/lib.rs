@@ -579,6 +579,8 @@ pub fn run() {
             marketplace::marketplace_buy,
             marketplace::marketplace_purchase_attempts,
             marketplace::marketplace_publish_apply,
+            marketplace::marketplace_publish_version,
+            marketplace::marketplace_publisher_versions,
             marketplace::marketplace_publisher_applications,
             marketplace::marketplace_publisher_earnings,
             marketplace::marketplace_prepare,
