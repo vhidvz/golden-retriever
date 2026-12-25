@@ -1,0 +1,25 @@
+[package]
+name = "gateway-marketplace"
+description = "Client for the shared server's marketplace: catalog, entitlements, device keys, encrypted artifacts and publisher tools."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+base64.workspace = true
+gateway-models.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+ring.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+http-stub.workspace = true
+tokio.workspace = true

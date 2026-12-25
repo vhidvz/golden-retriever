@@ -8,6 +8,7 @@ members = [
     "crates/buddy-runtime",
     "crates/buddy-usage",
     "crates/gateway-models",
+    "crates/gateway-marketplace",
     "crates/gateway-payments",
     "crates/gateway-sim",
     "crates/http-stub",
@@ -57,6 +58,11 @@ cpal = "0.18.2"
 nokhwa = { version = "0.10.11", default-features = false, features = ["input-native", "decoding"] }
 hmac = "0.13.0"
 sha2 = "0.11.3"
+zeroize = "1.9.2"
+# Ed25519 verification for marketplace version signatures. ring 0.17.14 is cached and already
+# in the workspace graph; its agreement API cannot import a raw X25519 private key, so the
+# marketplace crate keeps the RFC 7748 X25519 ladder local (see crates/gateway-marketplace/README.md).
+ring = "0.17.14"
 # Update manifests are signed with minisign (FR-UPD-1): zero-dependency Ed25519 verification.
 minisign-verify = "0.3.0"
 
@@ -68,6 +74,7 @@ buddy-mcp = { path = "crates/buddy-mcp" }
 buddy-runtime = { path = "crates/buddy-runtime" }
 buddy-usage = { path = "crates/buddy-usage" }
 gateway-models = { path = "crates/gateway-models" }
+gateway-marketplace = { path = "crates/gateway-marketplace" }
 gateway-payments = { path = "crates/gateway-payments" }
 gateway-sim = { path = "crates/gateway-sim" }
 http-stub = { path = "crates/http-stub" }

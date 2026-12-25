@@ -1,0 +1,48 @@
+{
+  "signing_seed": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+  "signing_key": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+  "empty_signature": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b",
+  "skill_id": "marketplace-fixture-skill",
+  "version": 1,
+  "manifest": {
+    "permissions": [
+      "storage.read",
+      "net.local"
+    ],
+    "entry": "main.js"
+  },
+  "manifest_canonical_json": "{\"artifact_hash\":\"48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2\",\"manifest\":{\"entry\":\"main.js\",\"permissions\":[\"storage.read\",\"net.local\"]},\"skill_id\":\"marketplace-fixture-skill\",\"version\":1}",
+  "artifact_hash": "48f1ac56bee6b64f70ef719b83a6d4ffa2c5ca4a8e92d423c9514a380d83a1c2",
+  "signature": "9e5f8e6510b086ea9c3fb16e2f9d6fb59e1b86c3c59550a75c9f08eb8c3828d2ba02a4705a9c9854627dff4b2e36e796cc7281aaca38d8814dd1b10bef25f30b",
+  "content_key": "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f",
+  "plaintext": "marketplace fixture plaintext: the full skill text\nmarketplace fixture plaintext: the full skill text\n",
+  "artifact_blob": "000102030405060708090a0b0c0d0e0fce64c36adbb12c4e0765db7a046e2a93f1d6e12eaf936f1d0d818f3b3e57c068f9412e5a821d5268634bc9c8dc0dee5babdda648950e0149236a43b95eeddd32340c339b6974262cf18d192509e466e869eca43e58db534b7a1a3b77db32bc06fa284a1429dc22c25f4f47e60aef7931e5b58db5e528fd556d29cd8af2216b7e8a57e49016bf",
+  "device_private": "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a",
+  "device_public": "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+  "ephemeral_public": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f",
+  "shared": "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
+  "wrap_key": "fef2b84f651c005ea14a14e27c5e0be9e69b087f000f7c69499837bf824b76e5",
+  "wrapped_key": "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f101112131415161718191a1b1c1d1e1f8c0e040aa1120d339ba762de9557d35d6c39cec2907e2fc39430a0604eabd053f72899da809953b007e22e799def42d63876eb7227cf7263f56544a0f9951ab6",
+  "wrapped_key_b64": "3p7bfXt9wbTTW2HC7OQ1Nz+DQ8hbeGdNrfx+FG+IK08QERITFBUWFxgZGhscHR4fjA4ECqESDTObp2LelVfTXWw5zsKQfi/DlDCgYE6r0FP3KJnagJlTsAfiLnmd70LWOHbrcifPcmP1ZUSg+ZUatg==",
+  "unicode": {
+    "skill_id": "skill-سلام",
+    "version": 2,
+    "manifest": {
+      "permissions": [
+        "storage.read"
+      ],
+      "entry": "main.js",
+      "label": "سلام 😀"
+    },
+    "artifact_hash": "597adba269fdb88df69955e7b7b526592ae4d38f00f70675d05d215f030c740d",
+    "canonical_json": "{\"artifact_hash\":\"597adba269fdb88df69955e7b7b526592ae4d38f00f70675d05d215f030c740d\",\"manifest\":{\"entry\":\"main.js\",\"label\":\"\\u0633\\u0644\\u0627\\u0645 \\ud83d\\ude00\",\"permissions\":[\"storage.read\"]},\"skill_id\":\"skill-\\u0633\\u0644\\u0627\\u0645\",\"version\":2}",
+    "signature": "e0f6c72b5b776a70f9a4e8ae9b186b60e3dd7e68e370d30c4fe4fe93f7ca8ef671f168f78070b9fc7f98d831eb2c3a819c3571dca4682b1581c932167395f30d"
+  },
+  "rfc7748": {
+    "iter_1": "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+    "iter_1000": "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
+  },
+  "rfc_basepoint": "0900000000000000000000000000000000000000000000000000000000000000",
+  "rfc_iter_1": "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079",
+  "rfc_iter_1000": "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51"
+}

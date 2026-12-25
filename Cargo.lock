@@ -1851,6 +1851,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "gateway-marketplace"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "gateway-models",
+ "hmac",
+ "http-stub",
+ "reqwest",
+ "ring",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
+ "tokio",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "gateway-models"
 version = "0.1.0"
 dependencies = [
