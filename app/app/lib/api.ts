@@ -718,12 +718,30 @@ export interface MarketplaceTypeTextField {
   name: string;
 }
 
+export interface MarketplaceRunInput {
+  id: string;
+  label: MarketplaceLocalizedText;
+  /** `text` or `choice`. */
+  kind: "text" | "choice";
+  required: boolean;
+  max_chars?: number;
+  values?: string[];
+}
+
 export interface MarketplaceRunAction {
   id: string;
   label: MarketplaceLocalizedText;
   permissions: string[];
   /** Only locators of type_text steps; never a value. */
   type_text: MarketplaceTypeTextField[];
+  /** Typed Run-form inputs of an executable action; never a value. */
+  inputs?: MarketplaceRunInput[];
+}
+
+export interface MarketplaceExecutableLimits {
+  timeout_ms: number;
+  memory_mib: number;
+  output_bytes: number;
 }
 
 export interface MarketplaceRunPlan {
@@ -733,6 +751,9 @@ export interface MarketplaceRunPlan {
   entry: string;
   permissions: string[];
   actions: MarketplaceRunAction[];
+  /** True for a validated version-2 executable artifact. */
+  executable?: boolean;
+  limits?: MarketplaceExecutableLimits;
 }
 
 export interface MarketplaceRunStep {
@@ -751,6 +772,8 @@ export interface MarketplaceRunResult {
   steps: MarketplaceRunStep[];
   notices: MarketplaceLocalizedText[];
   done: MarketplaceLocalizedText | null;
+  /** Plain text returned by an executable skill, already stripped of control sequences. */
+  data?: string | null;
 }
 
 export interface MarketplaceRunApproval {
@@ -1347,9 +1370,11 @@ export const api = {
   /** Reads the validated artifact's actions and permission summary; no body or values. */
   marketplaceRunPlan: (listingId: string, version: number) =>
     invoke<MarketplaceRunPlan>("marketplace_run_plan", { listingId, version }),
-  /** One explicit Run action; values only carry type_text inputs from the Run form. */
+  /** One explicit Run action; values only carry type_text or executable inputs from the Run form. */
   marketplaceRun: (listingId: string, version: number, actionId: string, values: Record<string, string>, confirmed: boolean) =>
     invoke<MarketplaceRunOutcome>("marketplace_run", { listingId, version, actionId, values, confirmed }),
+  /** Stops the running executable skill, if one is active. */
+  marketplaceRunStop: () => invoke<boolean>("marketplace_run_stop"),
   workflowsState: () => invoke<WorkflowsView>("workflows_state"),
   workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
   workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),

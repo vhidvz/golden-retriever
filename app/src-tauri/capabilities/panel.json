@@ -82,6 +82,7 @@
     "allow-marketplace-prepare",
     "allow-marketplace-run-plan",
     "allow-marketplace-run",
+    "allow-marketplace-run-stop",
     "allow-workflows-state",
     "allow-workflow-record-start",
     "allow-workflow-record-stop",

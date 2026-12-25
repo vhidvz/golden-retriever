@@ -95,6 +95,7 @@ interface MarketplaceRunForm {
   actionId: string;
   values: Record<string, string>;
   busy: boolean;
+  stopping: boolean;
   approval: RunApproval | null;
   result: MarketplaceRunResult | null;
   error: string | null;
@@ -217,7 +218,8 @@ async function load(): Promise<void> {
 }
 
 function marketplaceErrorText(code: string): string {
-  return t.value.skills.marketplace.errors[code] ?? errorText(code);
+  const normalized = code === "artifact_invalid" ? "skill_invalid" : code;
+  return t.value.skills.marketplace.errors[normalized] ?? errorText(code);
 }
 
 function actionErrorText(code: string): string {
@@ -248,12 +250,27 @@ function selectedRunAction(form: MarketplaceRunForm) {
 function runReady(form: MarketplaceRunForm): boolean {
   const action = selectedRunAction(form);
   if (!action) return false;
+  const inputs = action.inputs ?? [];
+  if (inputs.length > 0) {
+    return inputs.every((input) => {
+      const value = form.values[input.id] ?? "";
+      if (input.kind === "text" && typeof input.max_chars === "number" && value.length > input.max_chars) return false;
+      if (input.kind === "choice" && value !== "" && !(input.values ?? []).includes(value)) return false;
+      if (input.required && value.trim().length === 0) return false;
+      return true;
+    });
+  }
   return action.type_text.every((field) => (form.values[String(field.step)] ?? "").trim().length > 0);
 }
 
 function runValues(form: MarketplaceRunForm): Record<string, string> {
   const action = selectedRunAction(form);
   const values: Record<string, string> = {};
+  const inputs = action?.inputs ?? [];
+  if (inputs.length > 0) {
+    for (const input of inputs) values[input.id] = form.values[input.id] ?? "";
+    return values;
+  }
   for (const field of action?.type_text ?? []) {
     values[String(field.step)] = form.values[String(field.step)] ?? "";
   }
@@ -268,6 +285,10 @@ function runTypeTextFields(form: MarketplaceRunForm) {
   return selectedRunAction(form)?.type_text ?? [];
 }
 
+function runInputs(form: MarketplaceRunForm) {
+  return selectedRunAction(form)?.inputs ?? [];
+}
+
 function runFormsFor(row: MarketplaceRow): MarketplaceRunForm[] {
   const form = runForms.value[marketplaceKey(row)];
   return form ? [form] : [];
@@ -279,6 +300,10 @@ function runApprovalReasonText(code: string): string {
 
 function setRunValue(form: MarketplaceRunForm, step: number, event: Event): void {
   form.values = { ...form.values, [String(step)]: (event.target as HTMLInputElement).value };
+}
+
+function setRunInputValue(form: MarketplaceRunForm, id: string, event: Event): void {
+  form.values = { ...form.values, [id]: (event.target as HTMLInputElement | HTMLSelectElement).value };
 }
 
 function selectRunAction(form: MarketplaceRunForm, event: Event): void {
@@ -312,6 +337,7 @@ async function openRun(row: MarketplaceRow): Promise<void> {
         actionId: first?.id ?? "",
         values: {},
         busy: false,
+        stopping: false,
         approval: null,
         result: null,
         error: null,
@@ -357,6 +383,7 @@ async function cancelRunApproval(form: MarketplaceRunForm): Promise<void> {
 async function runMarketplace(form: MarketplaceRunForm): Promise<void> {
   if (form.busy || !runReady(form)) return;
   form.busy = true;
+  form.stopping = false;
   form.error = null;
   form.result = null;
   try {
@@ -377,6 +404,18 @@ async function runMarketplace(form: MarketplaceRunForm): Promise<void> {
     form.error = code;
   } finally {
     form.busy = false;
+    form.stopping = false;
+  }
+}
+
+async function stopMarketplace(form: MarketplaceRunForm): Promise<void> {
+  if (!form.busy || form.stopping) return;
+  form.stopping = true;
+  try {
+    await api.marketplaceRunStop();
+  } catch (e) {
+    form.stopping = false;
+    form.error = errorCode(e);
   }
 }
 
@@ -384,6 +423,7 @@ async function confirmMarketplaceRun(form: MarketplaceRunForm): Promise<void> {
   const approval = form.approval;
   if (!approval || form.busy) return;
   form.busy = true;
+  form.stopping = false;
   form.error = null;
   try {
     const outcome = await api.marketplaceRun(form.listing_id, form.version, form.actionId, runValues(form), true);
@@ -398,6 +438,7 @@ async function confirmMarketplaceRun(form: MarketplaceRunForm): Promise<void> {
     form.error = code;
   } finally {
     form.busy = false;
+    form.stopping = false;
   }
 }
 
@@ -1601,6 +1642,41 @@ async function confirmHelper(): Promise<void> {
                             <span v-if="index > 0">, </span>{{ permissionText(permission) }}
                           </template>
                         </p>
+                        <p v-if="form.plan.limits" class="small muted">
+                          {{ t.skills.marketplace.run.limits }}:
+                          {{ fill(t.skills.marketplace.run.timeoutLimit, { n: formatNumber(lang, form.plan.limits.timeout_ms) }) }} ·
+                          {{ fill(t.skills.marketplace.run.memoryLimit, { n: formatNumber(lang, form.plan.limits.memory_mib) }) }} ·
+                          {{ fill(t.skills.marketplace.run.outputLimit, { n: formatNumber(lang, form.plan.limits.output_bytes) }) }}
+                        </p>
+                        <template v-for="input in runInputs(form)" :key="input.id">
+                          <label class="arg-field">
+                            <span>
+                              {{ pickLocalized(input.label) }}
+                              <span v-if="input.required" aria-hidden="true">*</span>
+                            </span>
+                            <select
+                              v-if="input.kind === 'choice'"
+                              :value="form.values[input.id] ?? ''"
+                              :required="input.required"
+                              @change="setRunInputValue(form, input.id, $event)"
+                            >
+                              <option value="">—</option>
+                              <option v-for="value in input.values ?? []" :key="value" :value="value">{{ value }}</option>
+                            </select>
+                            <input
+                              v-else
+                              :value="form.values[input.id] ?? ''"
+                              dir="auto"
+                              autocomplete="off"
+                              :required="input.required"
+                              :maxlength="input.max_chars ?? undefined"
+                              @input="setRunInputValue(form, input.id, $event)"
+                            />
+                            <span v-if="input.max_chars" class="small muted">
+                              {{ fill(t.skills.marketplace.run.maxChars, { n: formatNumber(lang, input.max_chars) }) }}
+                            </span>
+                          </label>
+                        </template>
                         <template v-for="field in runTypeTextFields(form)" :key="field.step">
                           <label class="arg-field">
                             <span>{{ fill(t.skills.marketplace.run.valueFor, { field: isolate(field.name) }) }}</span>
@@ -1612,13 +1688,16 @@ async function confirmHelper(): Promise<void> {
                             />
                           </label>
                         </template>
-                        <p v-if="runTypeTextFields(form).length > 0" class="small muted">
+                        <p v-if="runTypeTextFields(form).length > 0 || runInputs(form).length > 0" class="small muted">
                           {{ t.skills.marketplace.run.valueHint }}
                         </p>
                         <p v-if="form.error" role="alert" class="warn">{{ marketplaceErrorText(form.error) }}</p>
                         <div class="actions">
                           <button type="submit" :disabled="form.busy || !runReady(form)">
                             {{ form.busy ? t.skills.marketplace.run.running : t.skills.marketplace.run.run }}
+                          </button>
+                          <button v-if="form.busy" type="button" class="link" :disabled="form.stopping" @click="stopMarketplace(form)">
+                            {{ form.stopping ? t.skills.marketplace.run.stopping : t.skills.marketplace.run.stop }}
                           </button>
                           <button type="button" class="link" :disabled="form.busy" @click="closeRun(marketplaceKey(row))">
                             {{ t.skills.marketplace.run.cancel }}
@@ -1654,6 +1733,7 @@ async function confirmHelper(): Promise<void> {
                         </p>
                         <p v-if="!form.result.ok" class="warn">{{ marketplaceErrorText(form.result.code) }}</p>
                         <p v-if="form.result.done"><bdi>{{ pickLocalized(form.result.done) }}</bdi></p>
+                        <pre v-if="form.result.data" class="detail" dir="auto">{{ form.result.data }}</pre>
                         <p v-for="(notice, index) in form.result.notices" :key="index"><bdi>{{ pickLocalized(notice) }}</bdi></p>
                       </div>
                     </template>

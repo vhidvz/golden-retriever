@@ -40,6 +40,7 @@ const apiMock = vi.hoisted(() => ({
   marketplacePrepare: vi.fn(),
   marketplaceRunPlan: vi.fn(),
   marketplaceRun: vi.fn(),
+  marketplaceRunStop: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -79,6 +80,7 @@ vi.mock("~/lib/api", () => ({
     marketplacePrepare: apiMock.marketplacePrepare,
     marketplaceRunPlan: apiMock.marketplaceRunPlan,
     marketplaceRun: apiMock.marketplaceRun,
+    marketplaceRunStop: apiMock.marketplaceRunStop,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
@@ -302,6 +304,29 @@ const RUN_RESULT = {
   command: "rm -rf /",
 };
 
+const EXECUTABLE_PLAN = {
+  listing_id: FREE_ROW.id,
+  version: 1,
+  skill_id: FREE_ROW.skill_id,
+  entry: "summarize",
+  permissions: ["files.read", "notify"],
+  executable: true,
+  limits: { timeout_ms: 10000, memory_mib: 64, output_bytes: 65536 },
+  actions: [
+    {
+      id: "summarize",
+      label: { en: "Summarize a file", fa: "خلاصه کردن یک فایل" },
+      permissions: ["files.read", "notify"],
+      type_text: [],
+      inputs: [
+        { id: "path", label: { en: "File", fa: "فایل" }, kind: "text", required: true, max_chars: 500 },
+        { id: "mode", label: { en: "Mode", fa: "حالت" }, kind: "choice", required: false, values: ["short", "detailed"] },
+      ],
+      plaintext: "secret artifact body must not render",
+    },
+  ],
+};
+
 const PRIVATE_SKILL = {
   id: 1,
   title: "Morning notes",
@@ -486,6 +511,7 @@ beforeEach(() => {
   apiMock.marketplacePrepare.mockResolvedValue(PREPARED);
   apiMock.marketplaceRunPlan.mockResolvedValue(RUN_PLAN);
   apiMock.marketplaceRun.mockResolvedValue({ state: "done", result: RUN_RESULT });
+  apiMock.marketplaceRunStop.mockResolvedValue(true);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -1836,6 +1862,139 @@ describe("Skills", () => {
     expect(text).toContain("Decision reason: Approved as free");
     expect(text).toContain("Published · Unofficial");
     wrapper.unmount();
+  });
+
+  it("shows executable inputs, limits and a Stop control, and runs with input-id values", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    apiMock.marketplaceRunPlan.mockResolvedValue(EXECUTABLE_PLAN);
+    let finish!: (outcome: unknown) => void;
+    apiMock.marketplaceRun.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+    );
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!.trigger("click");
+    await flushPromises();
+    await row.findAll("button").find((button) => button.text() === "Run")!.trigger("click");
+    await flushPromises();
+
+    const form = row.find("form");
+    expect(row.text()).toContain("Limits:");
+    expect(row.text()).toContain("Time limit: 10,000 ms");
+    expect(row.text()).toContain("Memory limit: 64 MiB");
+    expect(row.text()).toContain("Output limit: 65,536 bytes");
+    expect(row.text()).toContain("Reads files in approved folders, Shows notices");
+    expect(form.text()).toContain("File");
+    expect(form.text()).toContain("Mode");
+    expect(form.text()).toContain("At most 500 characters.");
+    expect((form.find("input").element as HTMLInputElement).required).toBe(true);
+    expect((form.find("input").element as HTMLInputElement).maxLength).toBe(500);
+    const modeSelect = form.findAll("select")[1]!;
+    expect(modeSelect.findAll("option").map((option) => option.text())).toEqual(["—", "short", "detailed"]);
+    expect((form.find("button[type='submit']").element as HTMLButtonElement).disabled).toBe(true);
+
+    await form.find("input").setValue("notes.txt");
+    await modeSelect.setValue("detailed");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version, "summarize", { path: "notes.txt", mode: "detailed" }, false);
+    const stop = row.findAll("button").find((button) => button.text() === "Stop")!;
+    expect(stop).toBeDefined();
+    await stop.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceRunStop).toHaveBeenCalled();
+
+    finish({
+      state: "done",
+      result: {
+        listing_id: FREE_ROW.id,
+        version: 1,
+        action_id: "summarize",
+        ok: true,
+        code: "run_done",
+        steps: [],
+        notices: [{ en: "hello from skill", fa: "hello from skill" }],
+        done: { en: "Done", fa: "انجام شد" },
+        data: "Summary text",
+      },
+    });
+    await flushPromises();
+    expect(row.text()).toContain("The skill finished.");
+    expect(row.text()).toContain("Summary text");
+    expect(row.text()).toContain("hello from skill");
+    expect(row.text()).toContain("Done");
+    expect(row.text()).not.toContain("secret artifact body must not render");
+
+    // artifact_invalid is shown with the design's skill_invalid sentence.
+    apiMock.marketplaceRun.mockRejectedValueOnce({ code: "artifact_invalid" });
+    await row.find("form input").setValue("notes.txt");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(row.text()).toContain("This skill can't run: its file is not valid for this app.");
+    wrapper.unmount();
+  });
+
+  it("shows executable approval reasons and localizes stop and error codes in Persian", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
+    apiMock.marketplaceRunPlan.mockResolvedValue(EXECUTABLE_PLAN);
+    const arguments_ = { listing_id: FREE_ROW.id, version: 1, action_id: "summarize", artifact_hash: "hash", values_fingerprint: "fp" };
+    apiMock.marketplaceRun.mockResolvedValueOnce({
+      state: "needs_approval",
+      skill: "marketplace_run",
+      arguments: arguments_,
+      code: "would_marketplace_run",
+      details: {
+        listing_id: FREE_ROW.id,
+        version: 1,
+        action_id: "summarize",
+        label: { en: "Summarize a file", fa: "خلاصه کردن یک فایل" },
+        permissions: ["files.read", "notify"],
+        reasons: ["executable_run"],
+      },
+      can_remember: false,
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = card(wrapper, "بازارگاه مهارت‌ها").find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "دریافت مهارت رمزگذاری‌شده")!.trigger("click");
+    await flushPromises();
+    await row.findAll("button").find((button) => button.text() === "اجرا")!.trigger("click");
+    await flushPromises();
+    expect(row.text()).toContain("محدودیت‌ها:");
+    expect(row.text()).toContain("مهلت:");
+    expect(row.text()).toMatch(/[۰-۹]/);
+    await row.find("form input").setValue("یادداشت");
+    await row.find("form").trigger("submit");
+    await flushPromises();
+    expect(row.text()).toContain("مهارت اجرایی پیش از نخستین اجرا همیشه دسترسی‌ها و محدودیت‌هایش را نشان می‌دهد.");
+    expect(row.text()).not.toContain("یادداشت");
+    apiMock.marketplaceRun.mockResolvedValueOnce({
+      state: "done",
+      result: {
+        listing_id: FREE_ROW.id,
+        version: 1,
+        action_id: "summarize",
+        ok: false,
+        code: "stopped_by_person",
+        steps: [],
+        notices: [],
+        done: null,
+      },
+    });
+    await row.findAll("button").find((button) => button.text() === "بله، اجرا کن")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceRun).toHaveBeenLastCalledWith(FREE_ROW.id, 1, "summarize", { path: "یادداشت", mode: "" }, true);
+    expect(row.text()).toContain("توسط شما متوقف شد.");
+    wrapper.unmount();
+    await setLanguage("English");
   });
 
   it("renders the Run form in Persian with right-to-left layout", async () => {

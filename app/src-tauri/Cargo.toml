@@ -40,6 +40,7 @@ xcap.workspace = true
 gateway-models.workspace = true
 gateway-marketplace.workspace = true
 gateway-payments.workspace = true
+skill-runtime.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tauri = { version = "2.13.0", features = ["tray-icon", "protocol-asset"] }
@@ -100,6 +101,8 @@ required-features = ["scenarios"]
 [dev-dependencies]
 gateway-sim.workspace = true
 http-stub.workspace = true
+hmac.workspace = true
 reqwest.workspace = true
+ring.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

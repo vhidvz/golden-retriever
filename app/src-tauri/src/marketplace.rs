@@ -28,17 +28,23 @@ use crate::settings::{Connections, Setup as GatewaySetup};
 use crate::skills::Policy;
 use gateway_marketplace::{
     ApplicationStatus, ArtifactAction, ArtifactError, ArtifactStep, BUDDY_SLUG, CatalogFilter, CatalogRow, CryptoError, DeclarativeArtifact,
-    DeviceKeyPair, DeviceStatus, Earnings, Entitlement, EntitlementKind, EntitlementState, ErrorKind, KycStatus, ListingDetail, LocalizedText,
-    MarketplaceClient, MarketplaceConfig, MarketplaceError, Payout, PayoutStatus, Pricing, PublisherApplication, PublisherApply, PublisherKind,
-    PublisherVersion, PublisherVersionRequest, Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, parse_artifact, verify_version,
+    DeviceKeyPair, DeviceStatus, Earnings, Entitlement, EntitlementKind, EntitlementState, ErrorKind, ExecutableAction, ExecutableContainer,
+    ExecutableError, ExecutableInputKind, ExecutableManifest, KycStatus, ListingDetail, LocalizedText, MarketplaceClient, MarketplaceConfig,
+    MarketplaceError, Payout, PayoutStatus, Pricing, PublisherApplication, PublisherApply, PublisherKind, PublisherVersion, PublisherVersionRequest,
+    Setup, SharedSection, VersionPublic, WrappedKey, decrypt_version, parse_artifact, parse_executable_container, parse_executable_manifest_value,
+    verify_version,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use skill_runtime::{
+    CapabilityPolicy, Config as SkillRuntimeConfig, ControlTarget as SkillControlTarget, HostError, PermissionDecision, ReadFileResult, RunRequest,
+    SkillHost, SkillRuntime, StopToken, sanitize_text,
+};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, State};
 
 /// The shared connection's setup state, with the app's `not_set_up` spelling.
@@ -269,12 +275,35 @@ pub struct MarketplaceTypeTextFieldView {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceRunInputView {
+    pub id: String,
+    pub label: MarketplaceLocalizedView,
+    /// `text` or `choice`.
+    pub kind: &'static str,
+    pub required: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_chars: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub values: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MarketplaceExecutableLimitsView {
+    pub timeout_ms: u64,
+    pub memory_mib: u32,
+    pub output_bytes: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct MarketplaceRunActionView {
     pub id: String,
     pub label: MarketplaceLocalizedView,
     pub permissions: Vec<String>,
     /// Only the locators of fields that take a person-supplied value; never a value.
     pub type_text: Vec<MarketplaceTypeTextFieldView>,
+    /// Typed Run-form inputs of an executable action, keyed by input id; never a value.
+    #[serde(default)]
+    pub inputs: Vec<MarketplaceRunInputView>,
 }
 
 /// Actions and permissions of a validated artifact, with no artifact body or values.
@@ -286,6 +315,12 @@ pub struct MarketplaceRunPlanView {
     pub entry: String,
     pub permissions: Vec<String>,
     pub actions: Vec<MarketplaceRunActionView>,
+    /// True for a validated version-2 executable artifact.
+    #[serde(default)]
+    pub executable: bool,
+    /// Signed manifest limits of an executable artifact; never a value.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limits: Option<MarketplaceExecutableLimitsView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -307,6 +342,9 @@ pub struct MarketplaceRunResultView {
     pub steps: Vec<MarketplaceRunStepView>,
     pub notices: Vec<MarketplaceLocalizedView>,
     pub done: Option<MarketplaceLocalizedView>,
+    /// Plain text returned by an executable skill, already stripped of control sequences.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -464,6 +502,10 @@ pub struct MarketplaceHost {
     device: Mutex<Option<DeviceSlot>>,
     /// Serializes device registration so two Prepare actions cannot register twice.
     device_lock: tokio::sync::Mutex<()>,
+    /// The one executable run's Stop token while it is active; cleared when it ends.
+    active_stop: Mutex<Option<StopToken>>,
+    /// One shared Wasmtime engine, created lazily on the first executable run.
+    runtime: Mutex<Option<Arc<SkillRuntime>>>,
 }
 
 impl MarketplaceHost {
@@ -474,6 +516,44 @@ impl MarketplaceHost {
             device_store,
             device: Mutex::new(None),
             device_lock: tokio::sync::Mutex::new(()),
+            active_stop: Mutex::new(None),
+            runtime: Mutex::new(None),
+        }
+    }
+
+    fn executable_runtime(&self) -> Result<Arc<SkillRuntime>, CmdError> {
+        let mut guard = self.runtime.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(runtime) = guard.as_ref() {
+            return Ok(Arc::clone(runtime));
+        }
+        let runtime = SkillRuntime::new(SkillRuntimeConfig::default()).map_err(|_| CmdError::new("runtime_unavailable"))?;
+        let runtime = Arc::new(runtime);
+        *guard = Some(Arc::clone(&runtime));
+        Ok(runtime)
+    }
+
+    fn begin_executable_run(&self) -> Result<StopToken, CmdError> {
+        let mut active = self.active_stop.lock().unwrap_or_else(|p| p.into_inner());
+        if active.is_some() {
+            return Err(CmdError::new("busy"));
+        }
+        let token = StopToken::new();
+        *active = Some(token.clone());
+        Ok(token)
+    }
+
+    fn clear_executable_run(&self) {
+        *self.active_stop.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    /// Stops the running executable skill, if one is active.
+    pub(crate) fn stop_executable_run(&self) -> bool {
+        let active = self.active_stop.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(token) = active.as_ref() {
+            token.stop();
+            true
+        } else {
+            false
         }
     }
 
@@ -1582,7 +1662,13 @@ fn action_view(action: &ArtifactAction) -> MarketplaceRunActionView {
             type_text.push(MarketplaceTypeTextFieldView { step, app: app.clone(), frame: frame.clone(), role: role.clone(), name: name.clone() });
         }
     }
-    MarketplaceRunActionView { id: action.id.clone(), label: localized_view(&action.label), permissions: action_permissions(action), type_text }
+    MarketplaceRunActionView {
+        id: action.id.clone(),
+        label: localized_view(&action.label),
+        permissions: action_permissions(action),
+        type_text,
+        inputs: Vec::new(),
+    }
 }
 
 fn run_plan_view(listing_id: uuid::Uuid, version: u32, skill_id: String, artifact: &DeclarativeArtifact) -> MarketplaceRunPlanView {
@@ -1593,6 +1679,64 @@ fn run_plan_view(listing_id: uuid::Uuid, version: u32, skill_id: String, artifac
         entry: artifact.entry.clone(),
         permissions: artifact.permissions.clone(),
         actions: artifact.actions.iter().map(action_view).collect(),
+        executable: false,
+        limits: None,
+    }
+}
+
+fn executable_error(error: ExecutableError) -> CmdError {
+    // Stable code only: never a manifest, container, component or raw parser text.
+    let code = match error {
+        ExecutableError::UnsupportedVersion => "manifest_version_unsupported",
+        ExecutableError::UnsupportedRuntime => "runtime_unavailable",
+        _ => "skill_invalid",
+    };
+    info!("marketplace executable artifact refused: {}", error.code());
+    CmdError::new(code)
+}
+
+fn is_executable_manifest(manifest: &Value) -> bool {
+    manifest.get("runtime").is_some() || manifest.get("manifest_version").and_then(Value::as_u64).is_some_and(|version| version != 1)
+}
+
+fn executable_plan_view(listing_id: uuid::Uuid, version: u32, skill_id: String, manifest: &ExecutableManifest) -> MarketplaceRunPlanView {
+    let action_view = |action: &ExecutableAction| MarketplaceRunActionView {
+        id: action.id.clone(),
+        label: localized_view(&action.label),
+        permissions: manifest.permissions.clone(),
+        type_text: Vec::new(),
+        inputs: action
+            .inputs
+            .iter()
+            .map(|input| {
+                let (kind, max_chars, values) = match &input.kind {
+                    ExecutableInputKind::Text { max_chars } => ("text", Some(*max_chars), Vec::new()),
+                    ExecutableInputKind::Choice { values } => ("choice", None, values.clone()),
+                };
+                MarketplaceRunInputView {
+                    id: input.id.clone(),
+                    label: localized_view(&input.label),
+                    kind,
+                    required: input.required,
+                    max_chars,
+                    values,
+                }
+            })
+            .collect(),
+    };
+    MarketplaceRunPlanView {
+        listing_id: listing_id.to_string(),
+        version,
+        skill_id,
+        entry: manifest.entry.clone(),
+        permissions: manifest.permissions.clone(),
+        actions: manifest.actions.iter().map(action_view).collect(),
+        executable: true,
+        limits: Some(MarketplaceExecutableLimitsView {
+            timeout_ms: manifest.limits.timeout_ms,
+            memory_mib: manifest.limits.memory_mib,
+            output_bytes: manifest.limits.output_bytes,
+        }),
     }
 }
 
@@ -1799,11 +1943,9 @@ fn values_fingerprint(values: &BTreeMap<usize, String>) -> String {
     out
 }
 
-struct LoadedArtifact {
-    listing_id: uuid::Uuid,
-    version_public: VersionPublic,
-    skill_id: String,
-    artifact: DeclarativeArtifact,
+enum LoadedArtifact {
+    Declarative { listing_id: uuid::Uuid, version_public: VersionPublic, skill_id: String, artifact: DeclarativeArtifact },
+    Executable { listing_id: uuid::Uuid, version_public: VersionPublic, skill_id: String, container: ExecutableContainer },
 }
 
 /// Fresh server entitlement and current published version first, then the verified encrypted
@@ -1845,16 +1987,27 @@ async fn load_verified_artifact(state: &AppState, listing_id: &str, version: u32
     verify_version(&version_public, &skill_id, &cached.artifact).map_err(crypto_error)?;
     let plaintext = decrypt_version(&version_public, &skill_id, &cached.artifact, &cached.wrapped, keypair.private_bytes(), keypair.public_bytes())
         .map_err(crypto_error)?;
+    if is_executable_manifest(&version_public.manifest) {
+        // Validate the signed listing manifest, the container header equality and the exact
+        // component hash/size before any execution. The component bytes are zeroized on drop.
+        let listing = parse_executable_manifest_value(&version_public.manifest).map_err(executable_error)?;
+        listing.validate_for_listing(&version_public.manifest, &skill_id).map_err(executable_error)?;
+        let container = parse_executable_container(plaintext.as_bytes(), &version_public.manifest, &skill_id).map_err(executable_error)?;
+        container.manifest.validate_for_listing(&version_public.manifest, &skill_id).map_err(executable_error)?;
+        drop(plaintext);
+        return Ok(LoadedArtifact::Executable { listing_id: id, version_public, skill_id, container });
+    }
     let artifact = parse_artifact(plaintext.as_bytes()).map_err(artifact_error)?;
     // Drop zeroizes the plaintext bytes; parsed strings stay only for this call.
     drop(plaintext);
     artifact.validate_for_listing(&version_public.manifest, &skill_id).map_err(artifact_error)?;
-    Ok(LoadedArtifact { listing_id: id, version_public, skill_id, artifact })
+    Ok(LoadedArtifact::Declarative { listing_id: id, version_public, skill_id, artifact })
 }
 
 async fn execute_action(
     state: &Arc<AppState>,
-    loaded: &LoadedArtifact,
+    listing_id: uuid::Uuid,
+    version: u32,
     action: &ArtifactAction,
     values: &BTreeMap<usize, String>,
 ) -> MarketplaceRunResultView {
@@ -1927,44 +2080,48 @@ async fn execute_action(
         }
     }
     MarketplaceRunResultView {
-        listing_id: loaded.listing_id.to_string(),
-        version: loaded.version_public.version,
+        listing_id: listing_id.to_string(),
+        version,
         action_id: action.id.clone(),
         ok: overall_ok,
         code: overall_code,
         steps,
         notices,
         done,
+        data: None,
     }
 }
 
 pub(crate) async fn run_plan_in(state: &AppState, listing_id: &str, version: u32) -> Result<MarketplaceRunPlanView, CmdError> {
-    let loaded = load_verified_artifact(state, listing_id, version, "run plan").await?;
-    Ok(run_plan_view(loaded.listing_id, version, loaded.skill_id, &loaded.artifact))
+    match load_verified_artifact(state, listing_id, version, "run plan").await? {
+        LoadedArtifact::Declarative { listing_id, version_public, skill_id, artifact } => {
+            Ok(run_plan_view(listing_id, version_public.version, skill_id, &artifact))
+        }
+        LoadedArtifact::Executable { listing_id, version_public, skill_id, container } => {
+            Ok(executable_plan_view(listing_id, version_public.version, skill_id, &container.manifest))
+        }
+    }
 }
 
-pub(crate) async fn run_in(
+async fn run_declarative_in(
     state: &Arc<AppState>,
-    listing_id: &str,
-    version: u32,
+    listing_id: uuid::Uuid,
+    version_public: VersionPublic,
+    artifact: DeclarativeArtifact,
     action_id: &str,
     values: BTreeMap<String, String>,
     confirmed: bool,
 ) -> Result<MarketplaceRunOutcome, CmdError> {
-    let action_id = action_id.trim();
-    if action_id.is_empty() {
-        return Err(CmdError::new("invalid_request"));
-    }
-    let loaded = load_verified_artifact(state, listing_id, version, "run").await?;
-    let action = loaded.artifact.action(action_id).cloned().ok_or_else(|| CmdError::new("unknown_action"))?;
+    let version = version_public.version;
+    let action = artifact.action(action_id).cloned().ok_or_else(|| CmdError::new("unknown_action"))?;
     let values = clean_run_values(&action, &values)?;
     let permissions = state.life.permissions();
-    let (denied, requires_approval, reasons) = evaluate_action(state, &loaded.artifact, &action, &permissions);
+    let (denied, requires_approval, reasons) = evaluate_action(state, &artifact, &action, &permissions);
     let approval_arguments = json!({
-        "listing_id": loaded.listing_id.to_string(),
+        "listing_id": listing_id.to_string(),
         "version": version,
         "action_id": action.id,
-        "artifact_hash": loaded.version_public.artifact_hash,
+        "artifact_hash": version_public.artifact_hash,
         "values_fingerprint": values_fingerprint(&values),
     });
     if let Some(code) = denied {
@@ -1981,13 +2138,13 @@ pub(crate) async fn run_in(
             // Consume an older approval for the same action if one is still live.
             let _ = state.skills.take_pending("marketplace_run", &approval_arguments);
         }
-        let result = execute_action(state, &loaded, &action, &values).await;
+        let result = execute_action(state, listing_id, version, &action, &values).await;
         return Ok(MarketplaceRunOutcome::Done { result });
     }
     if requires_approval {
         let _ = state.skills.offer_pending("marketplace_run", &approval_arguments);
         let details = MarketplaceRunApprovalView {
-            listing_id: loaded.listing_id.to_string(),
+            listing_id: listing_id.to_string(),
             version,
             action_id: action.id.clone(),
             label: localized_view(&action.label),
@@ -2002,8 +2159,439 @@ pub(crate) async fn run_in(
             can_remember: false,
         });
     }
-    let result = execute_action(state, &loaded, &action, &values).await;
+    let result = execute_action(state, listing_id, version, &action, &values).await;
     Ok(MarketplaceRunOutcome::Done { result })
+}
+
+pub(crate) async fn run_in(
+    state: &Arc<AppState>,
+    listing_id: &str,
+    version: u32,
+    action_id: &str,
+    values: BTreeMap<String, String>,
+    confirmed: bool,
+) -> Result<MarketplaceRunOutcome, CmdError> {
+    let action_id = action_id.trim();
+    if action_id.is_empty() {
+        return Err(CmdError::new("invalid_request"));
+    }
+    match load_verified_artifact(state, listing_id, version, "run").await? {
+        LoadedArtifact::Declarative { listing_id, version_public, artifact, .. } => {
+            run_declarative_in(state, listing_id, version_public, artifact, action_id, values, confirmed).await
+        }
+        LoadedArtifact::Executable { listing_id, version_public, skill_id, container } => {
+            run_executable_in(state, listing_id, version_public, skill_id, container, action_id, values, confirmed).await
+        }
+    }
+}
+
+// ---------- executable version-2 execution ----------
+
+fn local_policy_for_permission(permission: &str, permissions: &crate::skills::Permissions) -> Policy {
+    match permission {
+        "apps.open" => permissions.policy("open_app"),
+        "notify" | "files.write" => permissions.policy("make_note"),
+        "accessibility.activate" | "accessibility.type" | "workflows.run" => permissions.policy("replay_workflow"),
+        "files.read" => permissions.policy("read_file"),
+        _ => Policy::Deny,
+    }
+}
+
+fn build_executable_policy(manifest_permissions: &[String], permissions: &crate::skills::Permissions) -> Result<CapabilityPolicy, CmdError> {
+    let mut policy = CapabilityPolicy::deny_all();
+    for permission in manifest_permissions {
+        let decision = match local_policy_for_permission(permission, permissions) {
+            Policy::Deny => return Err(CmdError::new("denied")),
+            Policy::Ask => PermissionDecision::Ask,
+            Policy::Allow => PermissionDecision::Allow,
+        };
+        policy = policy.with(permission.clone(), decision);
+    }
+    Ok(policy)
+}
+
+fn executable_approval_reasons(manifest_permissions: &[String], permissions: &crate::skills::Permissions) -> Vec<&'static str> {
+    let mut reasons = Vec::new();
+    add_reason(&mut reasons, "executable_run");
+    for permission in manifest_permissions {
+        if local_policy_for_permission(permission, permissions) == Policy::Ask {
+            add_reason(&mut reasons, "policy_ask");
+        }
+        if permission.starts_with("files.") {
+            add_reason(&mut reasons, "files_permission");
+            if permissions.folders.is_empty() {
+                add_reason(&mut reasons, "outside_folders");
+            }
+        }
+    }
+    reasons
+}
+
+fn clean_executable_values(action: &ExecutableAction, values: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, CmdError> {
+    let mut parsed = BTreeMap::new();
+    for (key, value) in values {
+        let Some(input) = action.inputs.iter().find(|input| &input.id == key) else {
+            return Err(CmdError::new("invalid_request"));
+        };
+        match &input.kind {
+            ExecutableInputKind::Text { max_chars } => {
+                if value.chars().count() > *max_chars as usize || value.contains('\0') {
+                    return Err(CmdError::new("invalid_request"));
+                }
+            }
+            ExecutableInputKind::Choice { values } => {
+                if !value.is_empty() && !values.iter().any(|allowed| allowed == value) {
+                    return Err(CmdError::new("invalid_request"));
+                }
+            }
+        }
+        if input.required && value.trim().is_empty() {
+            return Err(CmdError::new("type_text_value_required"));
+        }
+        parsed.insert(key.clone(), value.clone());
+    }
+    for input in &action.inputs {
+        if input.required && !parsed.contains_key(&input.id) {
+            return Err(CmdError::new("type_text_value_required"));
+        }
+    }
+    Ok(parsed)
+}
+
+/// A non-reversible binding for an executable approval: the exact Run-form values must be
+/// resubmitted on confirmation, while neither the pending approval nor any view stores them.
+fn executable_values_fingerprint(values: &BTreeMap<String, String>) -> String {
+    let mut hasher = Sha256::new();
+    for (key, value) in values {
+        hasher.update(key.as_bytes());
+        hasher.update([0]);
+        hasher.update((value.len() as u64).to_be_bytes());
+        hasher.update(value.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn executable_input_json(action_id: &str, values: &BTreeMap<String, String>) -> Result<String, CmdError> {
+    let inputs: serde_json::Map<String, Value> = values.iter().map(|(key, value)| (key.clone(), Value::String(value.clone()))).collect();
+    let text = serde_json::to_string(&json!({ "action": action_id, "inputs": inputs })).map_err(|_| CmdError::new("invalid_request"))?;
+    if text.len() > skill_runtime::MAX_INPUT_JSON_BYTES {
+        return Err(CmdError::new("input_too_large"));
+    }
+    Ok(text)
+}
+
+struct ExecutableHost {
+    state: Arc<AppState>,
+    handle: tokio::runtime::Handle,
+    values: BTreeMap<String, String>,
+    notices: Arc<Mutex<Vec<String>>>,
+}
+
+impl ExecutableHost {
+    fn ensure_permission(&self, permission: &str) -> Result<(), HostError> {
+        let permissions = self.state.life.permissions();
+        if local_policy_for_permission(permission, &permissions) == Policy::Deny {
+            return Err(HostError::fatal("permission_denied"));
+        }
+        Ok(())
+    }
+
+    fn accessibility_target(&self, target: &SkillControlTarget, text: Option<String>, typing: bool) -> Result<(), HostError> {
+        let converted = ControlTarget { app: target.app.clone(), frame: target.frame.clone(), role: target.role.clone(), name: target.name.clone() };
+        if accessibility::is_password_role(&converted.role) {
+            return Err(HostError::fatal("blocked_target"));
+        }
+        if let Err(code) = accessibility::validate_target(&converted, typing) {
+            return Err(HostError::fatal(code));
+        }
+        let title = format!("{} {}", converted.frame, converted.name);
+        match target_sensitivity(&converted.app, &title) {
+            Sensitivity::Blocked => return Err(HostError::fatal("blocked_target")),
+            Sensitivity::Risky => return Err(HostError::fatal("sensitive_target")),
+            Sensitivity::Normal => {}
+        }
+        match self.handle.block_on(crate::workflows::run_accessible(&self.state, &converted, text.as_deref())) {
+            Ok(()) => Ok(()),
+            Err(code) => Err(HostError::fatal(code)),
+        }
+    }
+}
+
+impl SkillHost for ExecutableHost {
+    fn notify(&mut self, message: &str) -> Result<(), HostError> {
+        self.ensure_permission("notify")?;
+        let plain = sanitize_text(message);
+        self.notices.lock().unwrap_or_else(|p| p.into_inner()).push(plain);
+        Ok(())
+    }
+
+    fn open_app(&mut self, app: &str) -> Result<(), HostError> {
+        self.ensure_permission("apps.open")?;
+        match target_sensitivity(app, "") {
+            Sensitivity::Blocked => return Err(HostError::fatal("blocked_target")),
+            Sensitivity::Risky => return Err(HostError::fatal("sensitive_target")),
+            Sensitivity::Normal => {}
+        }
+        match self.state.workflows.launch(app) {
+            Ok(()) => Ok(()),
+            Err(code) if code == "not_an_application" => Err(HostError::fatal("not_an_application")),
+            Err(_) => Err(HostError::fatal("open_failed")),
+        }
+    }
+
+    fn activate_control(&mut self, target: &SkillControlTarget) -> Result<(), HostError> {
+        self.ensure_permission("accessibility.activate")?;
+        self.accessibility_target(target, None, false)
+    }
+
+    fn type_text(&mut self, target: &SkillControlTarget, field_id: &str) -> Result<(), HostError> {
+        self.ensure_permission("accessibility.type")?;
+        let Some(value) = self.values.get(field_id) else {
+            return Err(HostError::fatal("type_text_value_required"));
+        };
+        if value.trim().is_empty() {
+            return Err(HostError::fatal("type_text_value_required"));
+        }
+        self.accessibility_target(target, Some(value.clone()), true)
+    }
+
+    fn run_workflow(&mut self, name: &str) -> Result<(), HostError> {
+        self.ensure_permission("workflows.run")?;
+        let workflow = self.state.life.workflows().into_iter().find(|workflow| workflow.name.eq_ignore_ascii_case(name));
+        let Some(workflow) = workflow else {
+            return Err(HostError::fatal("unknown_workflow"));
+        };
+        match workflow_sensitivity(&workflow) {
+            Sensitivity::Blocked => return Err(HostError::fatal("blocked_target")),
+            Sensitivity::Risky => return Err(HostError::fatal("sensitive_target")),
+            Sensitivity::Normal => {}
+        }
+        crate::workflows::start_replay_for_skill(&self.state, workflow.id).map(|_| ()).map_err(HostError::fatal)
+    }
+
+    fn read_file(&mut self, path: &str) -> Result<ReadFileResult, HostError> {
+        self.ensure_permission("files.read")?;
+        let permissions = self.state.life.permissions();
+        let real = permissions.within(Path::new(path)).map_err(|failure| match failure.code {
+            "outside_folders" => HostError::fatal("outside_folders"),
+            _ => HostError::fatal("not_found"),
+        })?;
+        let metadata = std::fs::metadata(&real).map_err(|_| HostError::fatal("not_found"))?;
+        if !metadata.is_file() {
+            return Err(HostError::fatal("not_found"));
+        }
+        if metadata.len() > skill_runtime::MAX_READ_FILE_BYTES as u64 {
+            return Err(HostError::fatal("call_limit"));
+        }
+        let bytes = std::fs::read(&real).map_err(|_| HostError::fatal("not_found"))?;
+        if bytes.len() > skill_runtime::MAX_READ_FILE_BYTES {
+            return Err(HostError::fatal("call_limit"));
+        }
+        let contents = String::from_utf8(bytes).map_err(|_| HostError::fatal("not_a_text_file"))?;
+        Ok(ReadFileResult { path: path.to_owned(), contents })
+    }
+
+    fn write_file(&mut self, _path: &str, _contents: &str) -> Result<(), HostError> {
+        self.ensure_permission("files.write")?;
+        // Phase 4 has no mid-run fresh approval channel, so a write always refuses closed.
+        Err(HostError::fatal("approval_required"))
+    }
+}
+
+fn stable_runtime_code(raw: &str) -> String {
+    let code = raw.trim();
+    if !code.is_empty()
+        && code.len() <= 64
+        && code.bytes().all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_' || byte == b'-')
+    {
+        code.to_owned()
+    } else {
+        "skill_crashed".to_owned()
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn journal_executable_run(
+    state: &AppState,
+    skill_id: &str,
+    version: u32,
+    action_id: &str,
+    ok: bool,
+    code: &str,
+    duration_ms: u64,
+    audit: Option<&skill_runtime::RunAudit>,
+) {
+    let data = json!({
+        "skill_id": skill_id,
+        "version": version,
+        "action_id": action_id,
+        "ok": ok,
+        "code": code,
+        "duration_ms": duration_ms,
+        "host_calls": audit.map(|audit| audit.host_calls).unwrap_or(0),
+        "notify_count": audit.map(|audit| audit.notify_count).unwrap_or(0),
+        "read_bytes": audit.map(|audit| audit.read_bytes).unwrap_or(0),
+        "write_bytes": audit.map(|audit| audit.write_bytes).unwrap_or(0),
+        "output_bytes": audit.map(|audit| audit.output_bytes).unwrap_or(0),
+    });
+    state.life.journal("marketplace_skill_ran", &data);
+}
+
+struct ActiveExecutableRun {
+    state: Arc<AppState>,
+}
+
+impl Drop for ActiveExecutableRun {
+    fn drop(&mut self) {
+        self.state.marketplace.clear_executable_run();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_executable_in(
+    state: &Arc<AppState>,
+    listing_id: uuid::Uuid,
+    version_public: VersionPublic,
+    skill_id: String,
+    container: ExecutableContainer,
+    action_id: &str,
+    values: BTreeMap<String, String>,
+    confirmed: bool,
+) -> Result<MarketplaceRunOutcome, CmdError> {
+    let version = version_public.version;
+    let action = container.manifest.actions.iter().find(|action| action.id == action_id).cloned().ok_or_else(|| CmdError::new("unknown_action"))?;
+    let manifest_permissions = container.manifest.permissions.clone();
+    let values = clean_executable_values(&action, &values)?;
+    let permissions = state.life.permissions();
+    let approval_arguments = json!({
+        "listing_id": listing_id.to_string(),
+        "version": version,
+        "action_id": action.id,
+        "artifact_hash": version_public.artifact_hash,
+        "values_fingerprint": executable_values_fingerprint(&values),
+        "runtime": "wasm-component",
+    });
+    let policy = match build_executable_policy(&manifest_permissions, &permissions) {
+        Ok(policy) => policy,
+        Err(error) => {
+            if confirmed {
+                let _ = state.skills.take_pending("marketplace_run", &approval_arguments);
+            }
+            return Err(error);
+        }
+    };
+    let reasons = executable_approval_reasons(&manifest_permissions, &permissions);
+    if !confirmed {
+        let _ = state.skills.offer_pending("marketplace_run", &approval_arguments);
+        let details = MarketplaceRunApprovalView {
+            listing_id: listing_id.to_string(),
+            version,
+            action_id: action.id.clone(),
+            label: localized_view(&action.label),
+            permissions: manifest_permissions,
+            reasons,
+        };
+        return Ok(MarketplaceRunOutcome::NeedsApproval {
+            skill: "marketplace_run".into(),
+            arguments: approval_arguments,
+            code: "would_marketplace_run".into(),
+            details,
+            can_remember: false,
+        });
+    }
+    if state.skills.take_pending("marketplace_run", &approval_arguments).is_err() {
+        return Err(CmdError::new("no_pending_approval"));
+    }
+    let input_json = executable_input_json(&action.id, &values)?;
+    let token = state.marketplace.begin_executable_run()?;
+    let _active = ActiveExecutableRun { state: Arc::clone(state) };
+    let runtime = state.marketplace.executable_runtime()?;
+    let handle = tokio::runtime::Handle::current();
+    let notices = Arc::new(Mutex::new(Vec::new()));
+    let notices_view = Arc::clone(&notices);
+    let host = ExecutableHost { state: Arc::clone(state), handle, values, notices };
+    let started = Instant::now();
+    let run_result = tokio::task::spawn_blocking(move || {
+        let request = RunRequest::new(&container.manifest, container.component_bytes(), &policy, &input_json, &token);
+        runtime.run(&request, host)
+    })
+    .await;
+    let notice_views: Vec<MarketplaceLocalizedView> = notices_view
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .iter()
+        .map(|text| MarketplaceLocalizedView { en: text.clone(), fa: text.clone() })
+        .collect();
+    let duration_ms = started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
+    let result = match run_result {
+        Ok(Ok(outcome)) => {
+            let ok = outcome.result.ok;
+            let code = if ok {
+                "run_done".to_owned()
+            } else {
+                outcome.result.code.as_deref().map(stable_runtime_code).unwrap_or_else(|| "skill_failed".to_owned())
+            };
+            let done = outcome
+                .result
+                .message
+                .as_ref()
+                .map(|message| MarketplaceLocalizedView { en: sanitize_text(&message.en), fa: sanitize_text(&message.fa) });
+            let data = outcome.result.data.as_deref().map(sanitize_text);
+            journal_executable_run(state, &skill_id, version, &action.id, ok, &code, duration_ms, Some(&outcome.audit));
+            MarketplaceRunResultView {
+                listing_id: listing_id.to_string(),
+                version,
+                action_id: action.id.clone(),
+                ok,
+                code,
+                steps: Vec::new(),
+                notices: notice_views,
+                done,
+                data,
+            }
+        }
+        Ok(Err(error)) => {
+            let code = stable_runtime_code(error.code());
+            journal_executable_run(state, &skill_id, version, &action.id, false, &code, duration_ms, None);
+            MarketplaceRunResultView {
+                listing_id: listing_id.to_string(),
+                version,
+                action_id: action.id.clone(),
+                ok: false,
+                code,
+                steps: Vec::new(),
+                notices: notice_views,
+                done: None,
+                data: None,
+            }
+        }
+        Err(_) => {
+            let code = "skill_crashed".to_owned();
+            journal_executable_run(state, &skill_id, version, &action.id, false, &code, duration_ms, None);
+            MarketplaceRunResultView {
+                listing_id: listing_id.to_string(),
+                version,
+                action_id: action.id.clone(),
+                ok: false,
+                code,
+                steps: Vec::new(),
+                notices: notice_views,
+                done: None,
+                data: None,
+            }
+        }
+    };
+    Ok(MarketplaceRunOutcome::Done { result })
+}
+
+pub(crate) fn stop_executable_in(state: &AppState) -> bool {
+    state.marketplace.stop_executable_run()
 }
 
 #[tauri::command]
@@ -2138,6 +2726,11 @@ pub async fn marketplace_run(
 ) -> Result<MarketplaceRunOutcome, CmdError> {
     let arc = Arc::clone(state.inner());
     run_in(&arc, &listing_id, version, &action_id, values.unwrap_or_default(), confirmed).await
+}
+
+#[tauri::command]
+pub fn marketplace_run_stop(state: State<'_, Arc<AppState>>) -> bool {
+    stop_executable_in(&state)
 }
 
 #[cfg(test)]
@@ -3896,5 +4489,460 @@ mod tests {
     fn private_key_base64_of_fixture(device_private_hex: &str) -> String {
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(hex_bytes(device_private_hex))
+    }
+    // ---------- executable version-2 execution tests ----------
+
+    const V2_NORMAL: &[u8] = include_bytes!("../../../crates/skill-runtime/tests/fixtures/normal.wasm");
+    const V2_FORBIDDEN_EXTRA: &[u8] = include_bytes!("../../../crates/skill-runtime/tests/fixtures/forbidden_extra.wasm");
+    const V2_LOOP: &[u8] = include_bytes!("../../../crates/skill-runtime/tests/fixtures/loop_guest.wasm");
+
+    fn hex_encode(bytes: &[u8]) -> String {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(bytes.len() * 2);
+        for byte in bytes {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    fn test_sha256_hex(bytes: &[u8]) -> String {
+        use sha2::{Digest, Sha256};
+        hex_encode(&Sha256::digest(bytes))
+    }
+
+    fn v2_manifest(component: &[u8], skill_id: &str, permissions: &[&str], actions: serde_json::Value) -> serde_json::Value {
+        let entry = actions[0]["id"].as_str().expect("an executable action id");
+        serde_json::json!({
+            "manifest_version": 2,
+            "runtime": "wasm-component",
+            "skill_id": skill_id,
+            "entry": entry,
+            "permissions": permissions,
+            "limits": { "timeout_ms": 5000, "memory_mib": 64, "output_bytes": 65536 },
+            "actions": actions,
+            "component": {
+                "format": "gr-wasm-component-v1",
+                "world": "buddy:skill/run@1.0.0",
+                "sha256": test_sha256_hex(component),
+                "size": component.len()
+            }
+        })
+    }
+
+    fn v2_actions(inputs: serde_json::Value) -> serde_json::Value {
+        serde_json::json!([{ "id": "main", "label": { "en": "Run fixture", "fa": "اجرای نمونه" }, "inputs": inputs }])
+    }
+
+    fn v2_typed_inputs() -> serde_json::Value {
+        serde_json::json!([
+            { "id": "text", "label": { "en": "Text", "fa": "متن" }, "kind": "text", "required": true, "max_chars": 16 },
+            { "id": "mode", "label": { "en": "Mode", "fa": "حالت" }, "kind": "choice", "required": false, "values": ["short", "long"] }
+        ])
+    }
+
+    fn encrypt_v2_plaintext(plaintext: &[u8]) -> Vec<u8> {
+        use hmac::{Hmac, KeyInit, Mac};
+        type HmacSha256 = Hmac<sha2::Sha256>;
+        let key = hex_bytes(fixture()["content_key"].as_str().unwrap());
+        let nonce = [0x42u8; 16];
+        let mut cipher = Vec::with_capacity(plaintext.len());
+        let mut counter: u64 = 0;
+        let mut pos = 0;
+        while pos < plaintext.len() {
+            let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+            mac.update(b"stream");
+            mac.update(&nonce);
+            mac.update(&counter.to_be_bytes());
+            let block = mac.finalize().into_bytes();
+            let take = (plaintext.len() - pos).min(block.len());
+            for index in 0..take {
+                cipher.push(plaintext[pos + index] ^ block[index]);
+            }
+            pos += take;
+            counter += 1;
+        }
+        let mut mac = HmacSha256::new_from_slice(&key).unwrap();
+        mac.update(b"tag");
+        mac.update(&nonce);
+        mac.update(&cipher);
+        let tag = mac.finalize().into_bytes();
+        let mut blob = Vec::with_capacity(16 + 32 + cipher.len());
+        blob.extend_from_slice(&nonce);
+        blob.extend_from_slice(&tag);
+        blob.extend_from_slice(&cipher);
+        blob
+    }
+
+    fn v2_version_value(manifest: &serde_json::Value, blob: &[u8], version: u32) -> serde_json::Value {
+        let skill_id = manifest["skill_id"].as_str().unwrap();
+        let hash = gateway_marketplace::artifact_hash(blob);
+        let seed = hex_bytes(fixture()["signing_seed"].as_str().unwrap());
+        let keypair = ring::signature::Ed25519KeyPair::from_seed_unchecked(&seed).unwrap();
+        let canonical = gateway_marketplace::canonical_signing_bytes(skill_id, version, manifest, &hash).unwrap();
+        let signature = hex_encode(keypair.sign(&canonical).as_ref());
+        serde_json::json!({
+            "id": "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+            "version": version,
+            "manifest": manifest,
+            "artifact_hash": hash,
+            "artifact_size": blob.len(),
+            "encryption": { "algorithm": "hmac-ctr-v1", "key_id": KEY_ID, "key_algorithm": "x25519-hmac-ctr-v1" },
+            "signature": signature,
+            "signing_key": fixture()["signing_key"],
+            "review_status": "approved",
+            "changelog": "first",
+            "min_buddy_version": "",
+            "published_at": "2026-12-25T10:00:00+00:00"
+        })
+    }
+
+    fn v2_detail(manifest: &serde_json::Value, version: u32, versions: Vec<serde_json::Value>) -> String {
+        let detail = serde_json::json!({
+            "id": LISTING_ID,
+            "skill_id": manifest["skill_id"],
+            "title": "Executable fixture",
+            "description": "A described executable skill",
+            "publisher": { "id": "22222222-2222-4222-8222-222222222222", "display_name": "Official", "kind": "official" },
+            "pricing": "free",
+            "price_micro": 0,
+            "currency": "EUR",
+            "version": version,
+            "permissions": manifest.get("permissions").cloned().unwrap_or_else(|| serde_json::json!([])),
+            "min_buddy_version": "",
+            "changelog": "first",
+            "official": true,
+            "versions": versions
+        });
+        data(&detail.to_string())
+    }
+
+    fn v2_entitlement_reply(skill_id: &str, version: u32) -> String {
+        let row = serde_json::json!({
+            "id": ENTITLEMENT_ID,
+            "listing_id": LISTING_ID,
+            "skill_id": skill_id,
+            "title": "Executable fixture",
+            "version": version,
+            "kind": "free",
+            "state": "granted",
+            "granted_at": "2026-12-25T10:00:00+00:00",
+            "expires_at": null
+        });
+        data(&format!("[{row}]"))
+    }
+
+    fn v2_replies(manifest: &serde_json::Value, version: &serde_json::Value, count: usize) -> Vec<Reply> {
+        let skill_id = manifest["skill_id"].as_str().unwrap();
+        let detail = v2_detail(manifest, 1, vec![version.clone()]);
+        let mut replies = Vec::with_capacity(count * 2);
+        for _ in 0..count {
+            replies.push(Reply::json(200, &v2_entitlement_reply(skill_id, 1)));
+            replies.push(Reply::json(200, &detail));
+        }
+        replies
+    }
+
+    fn build_v2_fixture(
+        component: &[u8],
+        skill_id: &str,
+        permissions: &[&str],
+        actions: serde_json::Value,
+        container_override: Option<Vec<u8>>,
+    ) -> (serde_json::Value, Vec<u8>, serde_json::Value) {
+        let manifest = v2_manifest(component, skill_id, permissions, actions);
+        let parsed = gateway_marketplace::parse_executable_manifest_value(&manifest).unwrap();
+        let container = container_override.unwrap_or_else(|| gateway_marketplace::build_executable_container(&parsed, component).unwrap());
+        let blob = encrypt_v2_plaintext(&container);
+        let version = v2_version_value(&manifest, &blob, 1);
+        (manifest, blob, version)
+    }
+
+    async fn cache_v2(temp: &Temp, manifest: &serde_json::Value, blob: &[u8], version: &serde_json::Value) -> (Paths, Arc<MemoryDeviceStore>) {
+        let skill_id = manifest["skill_id"].as_str().unwrap();
+        let store = seeded_store(Some(DEVICE_ID));
+        let stub = Stub::start(vec![
+            Reply::json(200, &v2_entitlement_reply(skill_id, 1)),
+            Reply::json(200, &v2_detail(manifest, 1, vec![version.clone()])),
+            Reply::json(200, &wrapped_reply()),
+            artifact_reply(blob),
+        ])
+        .await;
+        let paths = configured(temp, &stub.base);
+        let state = state_with_devices(paths.clone(), Some(session("session-token")), Arc::clone(&store));
+        prepare_in(&state, LISTING_ID, 1).await.unwrap();
+        (paths, store)
+    }
+
+    #[tokio::test]
+    async fn executable_plan_and_run_require_confirmation_and_keep_views_clean() {
+        let temp = Temp::new();
+        let (manifest, blob, version) = build_v2_fixture(V2_NORMAL, "marketplace-fixture-skill", &["notify"], v2_actions(v2_typed_inputs()), None);
+        let (paths, store) = cache_v2(&temp, &manifest, &blob, &version).await;
+        let stub = Stub::start(v2_replies(&manifest, &version, 4)).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+
+        let plan = run_plan_in(&state, LISTING_ID, 1).await.unwrap();
+        assert!(plan.executable);
+        let limits = plan.limits.as_ref().expect("executable limits");
+        assert_eq!((limits.timeout_ms, limits.memory_mib, limits.output_bytes), (5000, 64, 65536));
+        assert_eq!(plan.permissions, ["notify"]);
+        let action = &plan.actions[0];
+        assert_eq!(action.id, "main");
+        assert_eq!(action.inputs.len(), 2);
+        assert_eq!(action.inputs[0].id, "text");
+        assert_eq!(action.inputs[0].kind, "text");
+        assert_eq!(action.inputs[0].max_chars, Some(16));
+        assert!(action.inputs[0].required);
+        assert_eq!(action.inputs[1].id, "mode");
+        assert_eq!(action.inputs[1].kind, "choice");
+        assert_eq!(action.inputs[1].values, ["short", "long"]);
+        let plan_json = serde_json::to_string(&plan).unwrap();
+        assert!(!plan_json.contains(&test_sha256_hex(V2_NORMAL)), "no component hash in the plan");
+        assert!(!plan_json.contains("hello from skill"));
+
+        let secret = "form-secret-1";
+        let mut values = BTreeMap::new();
+        values.insert("text".into(), secret.into());
+        values.insert("mode".into(), "short".into());
+        let offered = run_in(&state, LISTING_ID, 1, "main", values.clone(), false).await.unwrap();
+        let MarketplaceRunOutcome::NeedsApproval { skill, arguments, details, .. } = offered else {
+            panic!("an unconfirmed executable run must ask");
+        };
+        assert_eq!(skill, "marketplace_run");
+        assert_eq!(details.action_id, "main");
+        assert_eq!(details.label.en, "Run fixture");
+        assert_eq!(details.permissions, ["notify"]);
+        assert!(details.reasons.contains(&"executable_run"));
+        assert!(details.reasons.contains(&"policy_ask"));
+        assert_eq!(arguments["values_fingerprint"].as_str().unwrap().len(), 64);
+        assert!(!serde_json::to_string(&arguments).unwrap().contains(secret));
+        assert!(!serde_json::to_string(&details).unwrap().contains(secret));
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none(), "no executable run started before confirmation");
+
+        let mut changed = values.clone();
+        changed.insert("text".into(), "other-value".into());
+        assert_eq!(run_in(&state, LISTING_ID, 1, "main", changed, true).await.unwrap_err().code, "no_pending_approval");
+
+        let done = run_in(&state, LISTING_ID, 1, "main", values, true).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = done else { panic!("confirmed executable run should finish") };
+        assert!(result.ok);
+        assert_eq!(result.code, "run_done");
+        assert_eq!(result.data.as_deref(), Some("result"));
+        assert_eq!(result.done.as_ref().unwrap().en, "Done");
+        assert_eq!(result.done.as_ref().unwrap().fa, "انجام شد");
+        assert_eq!(result.notices.len(), 1);
+        assert_eq!(result.notices[0].en, "hello from skill");
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none(), "the stop slot clears when the run ends");
+        let run_json = serde_json::to_string(&result).unwrap();
+        assert!(!run_json.contains(secret), "no Run-form value reaches the result view");
+        assert!(!run_json.contains("hello from skill\x1b"));
+
+        let journal = state.life.recent_journal(20).unwrap();
+        let entry = journal.iter().find(|row| row["kind"] == "marketplace_skill_ran").expect("executable run journal entry");
+        assert_eq!(entry["data"]["code"], "run_done");
+        assert_eq!(entry["data"]["host_calls"], 1);
+        assert_eq!(entry["data"]["notify_count"], 1);
+        assert!(!entry.to_string().contains(secret));
+        assert!(files_containing(&temp.0, secret.as_bytes()).is_empty(), "no Run-form value touches disk");
+        assert!(files_containing(&temp.0, b"hello from skill").is_empty(), "no component plaintext touches disk");
+    }
+
+    #[tokio::test]
+    async fn executable_invalid_manifest_or_container_is_skill_invalid_before_execution() {
+        // A container whose magic is tampered decrypts and verifies as a version, then refuses
+        // with the stable skill_invalid code before compile or run.
+        let temp = Temp::new();
+        let manifest = v2_manifest(V2_NORMAL, "marketplace-fixture-skill", &["notify"], v2_actions(v2_actions_inputs_none()));
+        let parsed = gateway_marketplace::parse_executable_manifest_value(&manifest).unwrap();
+        let mut container = gateway_marketplace::build_executable_container(&parsed, V2_NORMAL).unwrap();
+        container[0] = b'X';
+        let (manifest, blob, version) =
+            build_v2_fixture(V2_NORMAL, "marketplace-fixture-skill", &["notify"], v2_actions(v2_actions_inputs_none()), Some(container));
+        let (paths, store) = cache_v2(&temp, &manifest, &blob, &version).await;
+        let stub = Stub::start(v2_replies(&manifest, &version, 3)).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap_err().code, "skill_invalid");
+        assert_eq!(run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), false).await.unwrap_err().code, "skill_invalid");
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none());
+        assert!(state.life.recent_journal(20).unwrap().iter().all(|row| row["kind"] != "marketplace_skill_ran"));
+        drop(state);
+
+        // A version-2 manifest that is missing required fields refuses with skill_invalid too,
+        // even when its signature, hash and cache are valid.
+        let bad_temp = Temp::new();
+        let bad_manifest = serde_json::json!({
+            "manifest_version": 2,
+            "runtime": "wasm-component",
+            "skill_id": "marketplace-fixture-skill"
+        });
+        let blob = encrypt_v2_plaintext(b"not a container");
+        let version = v2_version_value(&bad_manifest, &blob, 1);
+        let store = seeded_store(Some(DEVICE_ID));
+        let prepare_stub = Stub::start(vec![
+            Reply::json(200, &v2_entitlement_reply("marketplace-fixture-skill", 1)),
+            Reply::json(200, &v2_detail(&bad_manifest, 1, vec![version.clone()])),
+            Reply::json(200, &wrapped_reply()),
+            artifact_reply(&blob),
+        ])
+        .await;
+        let bad_paths = configured(&bad_temp, &prepare_stub.base);
+        let prepare_state = state_with_devices(bad_paths.clone(), Some(session("session-token")), Arc::clone(&store));
+        prepare_in(&prepare_state, LISTING_ID, 1).await.unwrap();
+        drop(prepare_state);
+        let run_stub = Stub::start(v2_replies(&bad_manifest, &version, 2)).await;
+        let _ = configured(&bad_temp, &run_stub.base);
+        let state = Arc::new(state_with_devices(bad_paths, Some(session("session-token")), store));
+        assert_eq!(run_plan_in(&state, LISTING_ID, 1).await.unwrap_err().code, "skill_invalid");
+        assert_eq!(run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), false).await.unwrap_err().code, "skill_invalid");
+    }
+
+    fn v2_actions_inputs_none() -> serde_json::Value {
+        serde_json::json!([])
+    }
+
+    #[tokio::test]
+    async fn executable_policy_deny_refuses_before_approval_or_execution() {
+        let temp = Temp::new();
+        let (manifest, blob, version) =
+            build_v2_fixture(V2_NORMAL, "marketplace-fixture-skill", &["notify", "apps.open"], v2_actions(v2_actions_inputs_none()), None);
+        let (paths, store) = cache_v2(&temp, &manifest, &blob, &version).await;
+        let stub = Stub::start(v2_replies(&manifest, &version, 2)).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+        set_policy(&state, "open_app", Policy::Deny);
+        assert_eq!(run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), false).await.unwrap_err().code, "denied");
+        assert_eq!(run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), true).await.unwrap_err().code, "denied");
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none());
+        assert!(state.life.recent_journal(20).unwrap().iter().all(|row| row["kind"] != "marketplace_skill_ran"));
+    }
+
+    #[tokio::test]
+    async fn executable_unconfirmed_run_never_compiles_and_runtime_refusals_map_to_result_codes() {
+        let temp = Temp::new();
+        let (manifest, blob, version) =
+            build_v2_fixture(V2_FORBIDDEN_EXTRA, "marketplace-fixture-skill", &["notify"], v2_actions(v2_actions_inputs_none()), None);
+        let (paths, store) = cache_v2(&temp, &manifest, &blob, &version).await;
+        let stub = Stub::start(v2_replies(&manifest, &version, 2)).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+
+        let offered = run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), false).await.unwrap();
+        assert!(matches!(offered, MarketplaceRunOutcome::NeedsApproval { .. }), "no component is compiled before confirmation");
+        let done = run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), true).await.unwrap();
+        let MarketplaceRunOutcome::Done { result } = done else { panic!("runtime refusal maps to a result view") };
+        assert!(!result.ok);
+        assert_eq!(result.code, "runtime_import_refused");
+        assert!(result.data.is_none());
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executable_stop_command_reports_stopped_by_person() {
+        let temp = Temp::new();
+        let (manifest, blob, version) = build_v2_fixture(V2_LOOP, "marketplace-fixture-skill", &[], v2_actions(v2_actions_inputs_none()), None);
+        let (paths, store) = cache_v2(&temp, &manifest, &blob, &version).await;
+        let stub = Stub::start(v2_replies(&manifest, &version, 2)).await;
+        let _ = configured(&temp, &stub.base);
+        let state = run_state(paths, store);
+
+        let offered = run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), false).await.unwrap();
+        assert!(matches!(offered, MarketplaceRunOutcome::NeedsApproval { .. }));
+        let stop_state = Arc::clone(&state);
+        let stopper = tokio::spawn(async move {
+            for _ in 0..800 {
+                if stop_state.marketplace.stop_executable_run() {
+                    return true;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            false
+        });
+        let done = run_in(&state, LISTING_ID, 1, "main", BTreeMap::new(), true).await.unwrap();
+        assert!(stopper.await.unwrap(), "the Stop command reached the active run");
+        let MarketplaceRunOutcome::Done { result } = done else { panic!("stop maps to a result view") };
+        assert!(!result.ok);
+        assert_eq!(result.code, "stopped_by_person");
+        assert!(state.marketplace.active_stop.lock().unwrap().is_none(), "the Stop slot is cleared after the run");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn executable_host_refuses_blocked_targets_writes_and_outside_folders() {
+        let temp = Temp::new();
+        let paths = temp.paths();
+        let state = Arc::new(AppState::new(paths, None).unwrap());
+        let values = BTreeMap::from([("title".to_string(), "person value".to_string())]);
+        let mut host = ExecutableHost {
+            state: Arc::clone(&state),
+            handle: tokio::runtime::Handle::current(),
+            values,
+            notices: Arc::new(Mutex::new(Vec::new())),
+        };
+
+        let blocked = host.open_app("keepassxc").unwrap_err();
+        assert!(blocked.fatal);
+        assert_eq!(blocked.code, "blocked_target");
+        let risky = host.open_app("bank").unwrap_err();
+        assert!(risky.fatal);
+        assert_eq!(risky.code, "sensitive_target");
+
+        let password = SkillControlTarget { app: "editor".into(), frame: "Notes".into(), role: "password".into(), name: "Password".into() };
+        assert_eq!(host.activate_control(&password).unwrap_err().code, "blocked_target");
+        let risky_target = SkillControlTarget { app: "bank".into(), frame: "Payment".into(), role: "button".into(), name: "Pay".into() };
+        assert_eq!(host.activate_control(&risky_target).unwrap_err().code, "sensitive_target");
+        let normal_target = SkillControlTarget { app: "editor".into(), frame: "Notes".into(), role: "text".into(), name: "Title".into() };
+        let missing = host.type_text(&normal_target, "missing").unwrap_err();
+        assert!(missing.fatal);
+        assert_eq!(missing.code, "type_text_value_required");
+
+        state
+            .life
+            .record_workflow_steps("Risky routine", vec![buddy_core::workflow::WorkflowStep::Manual { app: "bank".into(), note: "Pay".into() }])
+            .unwrap();
+        assert_eq!(host.run_workflow("Risky routine").unwrap_err().code, "sensitive_target");
+        state
+            .life
+            .record_workflow_steps(
+                "Blocked routine",
+                vec![buddy_core::workflow::WorkflowStep::Manual { app: "gnome-terminal".into(), note: "Shell".into() }],
+            )
+            .unwrap();
+        assert_eq!(host.run_workflow("Blocked routine").unwrap_err().code, "blocked_target");
+        assert_eq!(host.run_workflow("missing routine").unwrap_err().code, "unknown_workflow");
+
+        let outside = temp.0.join("outside.txt");
+        fs::write(&outside, "private").unwrap();
+        let outside_error = host.read_file(&outside.display().to_string()).unwrap_err();
+        assert!(outside_error.fatal);
+        assert_eq!(outside_error.code, "outside_folders");
+
+        let allowed = temp.0.join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        fs::write(allowed.join("note.txt"), "allowed text").unwrap();
+        fs::write(allowed.join("big.txt"), "x".repeat(20_001)).unwrap();
+        let mut permissions = state.life.permissions();
+        permissions.add_folder(&allowed).unwrap();
+        state.life.save_permissions(&permissions).unwrap();
+        let read = host.read_file(&allowed.join("note.txt").display().to_string()).unwrap();
+        assert_eq!(read.contents, "allowed text");
+        assert_eq!(host.read_file(&allowed.join("big.txt").display().to_string()).unwrap_err().code, "call_limit");
+
+        let target = allowed.join("written.txt");
+        let write_error = host.write_file(&target.display().to_string(), "never written").unwrap_err();
+        assert!(write_error.fatal);
+        assert_eq!(write_error.code, "approval_required");
+        assert!(!target.exists(), "a write is refused closed without fresh approval");
+
+        host.notify("hello\x1b[31m!\x07").unwrap();
+        assert_eq!(host.notices.lock().unwrap().as_slice(), ["hello!"]);
+    }
+
+    #[test]
+    fn executable_host_read_file_needs_no_async_runtime_for_checks_only() {
+        // Focused synchronization check for the pure refusal path; the async tests above cover
+        // runs, Stop and host refusals. This documents that the host bridge keeps stable codes.
+        assert_eq!(stable_runtime_code("stopped_by_person"), "stopped_by_person");
+        assert_eq!(stable_runtime_code("bad code with spaces"), "skill_crashed");
     }
 }

@@ -80,6 +80,7 @@ gateway-marketplace = { path = "crates/gateway-marketplace" }
 gateway-payments = { path = "crates/gateway-payments" }
 gateway-sim = { path = "crates/gateway-sim" }
 http-stub = { path = "crates/http-stub" }
+skill-runtime = { path = "crates/skill-runtime" }
 
 [profile.dev]
 # Line tables are enough for backtraces; full debug info for every dependency costs
