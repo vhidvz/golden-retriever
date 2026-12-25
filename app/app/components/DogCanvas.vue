@@ -67,6 +67,8 @@ let manifest: Manifest | null = null;
 let set: AssetSet | null = null;
 let previousSet: AssetSet | null = null;
 let previousShot: Shot | null = null;
+/** The facing the last frame was drawn with, so a crossfade keeps the outgoing picture's side. */
+let lastMirrored = false;
 /** The picture last actually drawn, kept across a frame that is missing. */
 let lastDrawn: { image: ImageBitmap; frame: DrawFrame } | null = null;
 /** One warning per missing URL, never one per frame. */
@@ -420,7 +422,8 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
   }
 
   if (plan.length === 0) {
-    drawVectorDog(ctx, s, now, shownX, width, height);
+    // The vector fallback has no turn clips; it still keeps the shot's facing while one plays.
+    drawVectorDog(ctx, { ...s, facing: shot.mirrored ? -1 : 1 }, now, shownX, width, height);
     return;
   }
 
@@ -431,7 +434,7 @@ function drawShot(s: StateMsg, shot: Shot, now: number): void {
     if (urls.length > 1) request(urls[1]!);
     requestAhead(shot);
     if (lastDrawn !== null) drawSprite(lastDrawn.image, lastDrawn.frame);
-    else drawVectorDog(ctx, s, now, shownX, width, height);
+    else drawVectorDog(ctx, { ...s, facing: shot.mirrored ? -1 : 1 }, now, shownX, width, height);
     return;
   }
 
@@ -503,13 +506,16 @@ function draw(now: number): void {
   // The engine names the clip fading out and how far it got; draw that picture at the fade
   // weight. A change of set fades the old set's picture; a change of clip inside one set
   // fades the old clip's picture too (idle→walk, looks, posture idles). No fade is a cut.
+  // The outgoing picture keeps the facing it was drawn with, so a drawn turn ends into the
+  // new facing rather than flipping both sides mid-crossfade.
   if (shot.fade > 0 && shot.fadeFrom !== null) {
     previousSet = setChanged ? oldSet : set;
-    previousShot = { ...shot, clip: shot.fadeFrom, clipElapsed: shot.fadeFromElapsed };
+    previousShot = { ...shot, clip: shot.fadeFrom, clipElapsed: shot.fadeFromElapsed, mirrored: lastMirrored };
   } else {
     previousSet = null;
     previousShot = null;
   }
+  lastMirrored = shot.mirrored;
   clear();
   const onSide = /side|^roll$/.test(shot.clip);
   const length = SHADOW_LENGTH[onSide ? "sleep_side" : shot.posture];

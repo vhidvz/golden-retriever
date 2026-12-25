@@ -169,7 +169,7 @@ describe("channels", () => {
   });
 
   it("moves a turning dog along himself without bending him, and starts and ends in his place", () => {
-    for (const name of ["tail_chase", "tail_chase_back", "greet_turn", "invite_turn"]) {
+    for (const name of ["tail_chase", "tail_chase_back", "greet_turn", "invite_turn", "turn_left", "turn_right"]) {
       const { seconds } = CLIPS[name]!;
       const turnEnd = name === "greet_turn" ? 0.35 : name === "invite_turn" ? 0.3 : 1;
       for (const at of [0, turnEnd]) {
@@ -179,6 +179,27 @@ describe("channels", () => {
       const paws = [half.pawFLX, half.pawFRX, half.pawHLX, half.pawHRX];
       expect(Math.max(...paws) - Math.min(...paws), name).toBeLessThan(0.02);
       expect(Math.abs(half.pawHLX), name).toBeGreaterThan(0.05);
+    }
+  });
+
+  it("eases a drawn half turn left or right and rests at both ends", () => {
+    for (const [name, sign] of [["turn_left", -1], ["turn_right", 1]] as const) {
+      const clip = spec(name);
+      const start = applyActivity(NEUTRAL, name, 0, 1, 1);
+      const middle = applyActivity(NEUTRAL, name, clip.seconds / 2, 1, 1);
+      const end = applyActivity(NEUTRAL, name, clip.seconds, 1, 1);
+      // Left is negative spin (screen-left), right positive; the ease passes half way at half time.
+      expect(start.spin, name).toBeCloseTo(0, 5);
+      expect(Math.sign(middle.spin), name).toBe(sign);
+      expect(Math.abs(middle.spin), name).toBeCloseTo(90, 0);
+      expect(end.spin, name).toBeCloseTo(sign * 180, 0);
+      // Both ends stand at rest, including the recentring shift and paw targets.
+      const rest = posturePose("stand");
+      for (const pose of [start, end]) {
+        for (const channel of ["hip", "pitch", "roll", "shift", "pawFLX", "pawHLX", "pawHRX"] as const) {
+          expect(pose[channel], `${name} ${channel}`).toBeCloseTo(rest[channel], 1);
+        }
+      }
     }
   });
 

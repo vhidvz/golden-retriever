@@ -460,7 +460,9 @@ function treads(pose: Channels, phase: number, amount: number): void {
 /**
  * The cumulative body yaw in degrees, applied by the bake to the whole dog (7.2, 8). The tail
  * chase turns steadily because its clip repeats a whole turn at a time; `greet_turn` turns a
- * full circle in its first 35%, and `invite_turn` in its first 30%.
+ * full circle in its first 35%, and `invite_turn` in its first 30%. The drawn turn clips
+ * (`turn_left`, `turn_right`) ease through a half turn: negative yaw turns screen-left, positive
+ * screen-right, so a clip's end already faces the direction the core's new `facing` names.
  */
 function spinAt(clip: string, spec: ClipSpec, t: number): number {
   const progress = clamp(t / spec.seconds, 0, 1);
@@ -468,6 +470,8 @@ function spinAt(clip: string, spec: ClipSpec, t: number): number {
   if (clip === "tail_chase_back") return 360 * progress;
   if (clip === "greet_turn") return 360 * smoothstep(0, 0.35, progress);
   if (clip === "invite_turn") return 360 * smoothstep(0, 0.3, progress);
+  if (clip === "turn_left") return -180 * smoothstep(0, 1, progress);
+  if (clip === "turn_right") return 180 * smoothstep(0, 1, progress);
   return 0;
 }
 
@@ -475,13 +479,19 @@ function spinAt(clip: string, spec: ClipSpec, t: number): number {
  * Keep a turning dog in the middle of his picture. He turns about a point nearer his hips, so half
  * way round his nose would leave the frame. The body and all four paws move together along him, and
  * nothing bends.
+ *
+ * A full turn (360) keeps shifting until it comes back round. A drawn half turn (`turn_left` /
+ * `turn_right`) settles back to its place at both ends: its 180 degree end is where the next clip
+ * takes over, so `span` closes the offset there instead of holding it.
  */
-function centreTurn(pose: Channels): void {
-  const turned = Math.abs(pose.spin) % 360;
+function centreTurn(pose: Channels, halfTurn = false): void {
+  const limit = halfTurn ? 180 : 360;
+  const turned = Math.abs(pose.spin) % limit;
   if (turned === 0) return;
   // 35 degrees is how far he stands turned from the camera before he starts.
   const across = Math.sin(((35 - pose.spin) * Math.PI) / 180);
-  const along = 0.11 * across * smoothstep(0, 70, Math.min(turned, 360 - turned));
+  const span = Math.min(turned, limit - turned);
+  const along = 0.11 * across * smoothstep(0, 70, span);
   pose.shift += along;
   for (const leg of ["FL", "FR", "HL", "HR"] as const) pose[`paw${leg}X`] += along;
 }
@@ -712,6 +722,20 @@ function applyClipRecipe(
       pose.eyes = Math.min(pose.eyes, 1 - 0.4 * over);
       break;
     }
+    case "turn_left":
+    case "turn_right": {
+      // The head and shoulders lead the half turn, the body leans into it, and the paws step in
+      // diagonal pairs; the `spin` channel does the whole-body rotation. Everything eases out to
+      // the resting stand at both ends.
+      const side = clip === "turn_left" ? -1 : 1;
+      const live = Math.sin(Math.PI * progress);
+      pose.headYaw += side * 16 * live;
+      pose.neck += side * 5 * live;
+      pose.spineYaw += side * 10 * live;
+      pose.roll += side * 3 * live;
+      treads(pose, TAU * 4 * progress, 0.9 * live);
+      break;
+    }
     case "tail_chase":
     case "tail_chase_back": {
       // He bends toward the tail he is after; the side matches the way he turns.
@@ -810,6 +834,9 @@ function motionProfile(clip: string): {
     case "tail_chase":
     case "tail_chase_back":
       return { arousal: 0.75, pleased: 0.85, wag: 1, attention: 1 };
+    case "turn_left":
+    case "turn_right":
+      return { arousal: 0.35, pleased: 0.5, wag: 0.4, attention: 0.8 };
     case "roll":
       return { arousal: 0.6, pleased: 0.8, wag: 0.4, attention: 0 };
     case "eat":
@@ -1118,7 +1145,7 @@ export function applyActivity(
   applyGait(pose, spec, phase, growth);
   // The body turn is root motion, not a joint channel; the bake applies it to the whole dog.
   pose.spin += spinAt(clip, spec, phase);
-  if (spec.posture === "stand") centreTurn(pose);
+  if (spec.posture === "stand") centreTurn(pose, clip === "turn_left" || clip === "turn_right");
 
   if (look) {
     const gaze = look[1] as Gaze;

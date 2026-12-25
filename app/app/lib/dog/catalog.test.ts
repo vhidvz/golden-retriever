@@ -40,4 +40,18 @@ describe("catalog", () => {
     expect(transitionClip("sit", "sit")).toBeNull();
     expect(transitionClip("sleep_side", "sleep_curl")).toBeNull();
   });
+
+  it("defines the two drawn turns as short standing one-shots", () => {
+    for (const name of ["turn_left", "turn_right"] as const) {
+      const clip = CLIPS[name]!;
+      expect(clip, name).toBeDefined();
+      expect(clip.posture, name).toBe("stand");
+      expect(clip.gaze, name).toBe("front");
+      expect(clip.loop, name).toBe(false);
+      expect(clip.fps, name).toBe(30);
+      expect(clip.ground_speed, name).toBeNull();
+      expect(clip.seconds, name).toBeGreaterThanOrEqual(0.8);
+      expect(clip.seconds, name).toBeLessThanOrEqual(1.0);
+    }
+  });
 });

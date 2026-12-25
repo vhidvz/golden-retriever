@@ -87,7 +87,31 @@ export const FINISHED_CLIPS: ReadonlySet<string> = new Set([
   "roll",
   "tail_chase",
   "tail_chase_back",
+  "turn_left",
+  "turn_right",
 ]);
+
+/** The drawn turn clips (OQ-28); one-shot half turns of the standing posture. */
+export const TURN_CLIPS: ReadonlySet<string> = new Set(["turn_left", "turn_right"]);
+
+/**
+ * Activities during which a change of facing earns a drawn turn: he is on his feet and free to
+ * turn (standing, walking, or running zoomies). Sitting, lying, sleeping, eating and a one-shot
+ * movement keep their clip and mirror instead.
+ */
+export const TURN_ACTIVITIES: ReadonlySet<string> = new Set(["stand", "walk", "zoomies"]);
+
+/**
+ * The drawn turn for a change of facing direction, or null when the direction did not change.
+ * With +1 facing right and -1 facing left, right→left plays `turn_left` and left→right
+ * `turn_right`, matching the sign of the clip's own `spin`.
+ */
+export function turnClip(fromFacing: number, toFacing: number): string | null {
+  const from = fromFacing < 0 ? -1 : 1;
+  const to = toFacing < 0 ? -1 : 1;
+  if (from === to) return null;
+  return to < from ? "turn_left" : "turn_right";
+}
 
 /** The locomotion clip the core's activity and variant name (dog-motion.md 4.4). */
 export function paceClip(activity: string, variant: number): string {
@@ -139,6 +163,8 @@ export interface NextClipInput {
   previousElapsed: number;
   lookUntil: number;
   lookGaze: Gaze;
+  /** A drawn turn waiting to play for a facing change, or null/absent. */
+  turn?: string | null;
 }
 
 function spec(name: string) {
@@ -197,6 +223,7 @@ export function targetClip(state: StateMsg, restingPosture: Posture, now: number
  */
 export function nextClip(input: NextClipInput): ClipChoice {
   const { state, now, previous, previousElapsed, lookUntil, lookGaze } = input;
+  const turn = input.turn ?? null;
   const previousPosture = previous === null ? "stand" : spec(previous).posture;
   const target = targetClip(state, previousPosture, now);
   const targetSpec = spec(target.clip);
@@ -212,8 +239,35 @@ export function nextClip(input: NextClipInput): ClipChoice {
       && baseClip(state.activity, state.variant, previousPosture) === previous
       && !spec(previous).loop;
     // A drawn transition is always finished. Cut off half way, he would jump back to a posture
-    // he has already left.
-    if (own || TRANSITIONS.has(previous)) return { clip: previous, posture: previousPosture };
+    // he has already left. A drawn turn is likewise played once to its end rather than looping.
+    if (own || TRANSITIONS.has(previous) || TURN_CLIPS.has(previous)) {
+      return { clip: previous, posture: previousPosture };
+    }
+  }
+
+  // A posture change plays its drawn transition first, then the target (7.4). Where none is
+  // drawn the way leads through the lie, as it does for a dog.
+  if (previousPosture !== target.posture) {
+    const from = lyingBase(previousPosture);
+    const to = lyingBase(target.posture);
+    const transition = transitionClip(from, to) ?? transitionClip(from, "lie");
+    if (transition !== null) return { clip: transition, posture: spec(transition).posture };
+  }
+
+  // A drawn turn wins once he is settled on his feet and no other one-shot movement is still
+  // playing; it plays once, then the activity's clip resumes. A look waits for the turn.
+  const busyOneShot = previous !== null
+    && previousElapsed < spec(previous).seconds
+    && FINISHED_CLIPS.has(previous);
+  if (
+    turn !== null &&
+    TURN_CLIPS.has(turn) &&
+    TURN_ACTIVITIES.has(state.activity) &&
+    previousPosture === "stand" &&
+    target.posture === "stand" &&
+    !busyOneShot
+  ) {
+    return { clip: turn, posture: spec(turn).posture };
   }
 
   // A look wins only once he is settled in the target resting posture: stand, sit and lie
@@ -227,15 +281,6 @@ export function nextClip(input: NextClipInput): ClipChoice {
     previousPosture === target.posture
   ) {
     return { clip: lookClip(lookGaze, target.posture), posture: target.posture };
-  }
-
-  // A posture change plays its drawn transition first, then the target (7.4). Where none is
-  // drawn the way leads through the lie, as it does for a dog.
-  if (previousPosture !== target.posture) {
-    const from = lyingBase(previousPosture);
-    const to = lyingBase(target.posture);
-    const transition = transitionClip(from, to) ?? transitionClip(from, "lie");
-    if (transition !== null) return { clip: transition, posture: spec(transition).posture };
   }
 
   return target;

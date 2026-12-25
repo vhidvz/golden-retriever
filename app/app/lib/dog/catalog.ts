@@ -228,15 +228,30 @@ const TRANSITION_CLIPS: readonly ClipSpec[] = TRANSITIONS.map(([from, to]) =>
   clip(transitionName(from, to), to, TRANSITION_SECONDS[transitionName(from, to)]!, 30, false),
 );
 
+/**
+ * The two drawn turns (OQ-28): a short one-shot half turn on the spot, played when the core
+ * changes `facing` while he is on his feet. `turn_left` spins negative and `turn_right`
+ * positive, matching the sign of the `spin` channel (negative yaw is screen-left). They are
+ * baked from the stand pose and start and end in it; the engine holds the old mirror flag while
+ * the clip runs, so its last frame already faces the new direction and lines up with the
+ * mirrored activity clip that follows. 0.9 s at 30 fps is 27 frames.
+ */
+const TURN_SECONDS = 0.9;
+const TURN_CLIPS: readonly ClipSpec[] = [
+  clip("turn_left", "stand", TURN_SECONDS, 30, false),
+  clip("turn_right", "stand", TURN_SECONDS, 30, false),
+];
+
 function byName(specs: readonly ClipSpec[]): Record<string, ClipSpec> {
   const clips: Record<string, ClipSpec> = {};
   for (const spec of specs) clips[spec.name] = spec;
   return clips;
 }
 
-/** Every clip the bake produces, keyed by name: 36 base clips, 15 looks, 8 transitions. */
+/** Every clip the bake produces, keyed by name: 36 base clips, 15 looks, 8 transitions, 2 turns. */
 export const CLIPS: Record<string, ClipSpec> = byName([
   ...BASE_CLIPS,
   ...LOOK_CLIPS,
   ...TRANSITION_CLIPS,
+  ...TURN_CLIPS,
 ]);

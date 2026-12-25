@@ -233,4 +233,106 @@ describe("DogEngine", () => {
     const shot = engine.advance(0.05, state({ activity: "greet", variant: 1, started: now, planned_secs: 8 }), []);
     expect(shot.clip).toBe("greet");
   });
+
+  it("plays turn_left once on a right-to-left change, holding the old facing through it", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const right = state({ activity: "stand", facing: 1 });
+    expect(engine.advance(1 / 30, right, []).clip).toBe("stand_idle");
+
+    const left = state({ activity: "stand", facing: -1 });
+    let shot = engine.advance(1 / 30, left, []);
+    expect(shot.clip).toBe("turn_left");
+    // He is still drawn facing the old way while the turn clip runs.
+    expect(shot.mirrored).toBe(false);
+
+    let framesInTurn = 1;
+    for (let i = 0; i < 120; i += 1) {
+      shot = engine.advance(1 / 30, left, []);
+      if (shot.clip !== "turn_left") break;
+      framesInTurn += 1;
+      expect(shot.mirrored).toBe(false);
+    }
+    expect(framesInTurn).toBeGreaterThan(20);
+    expect(shot.clip).toBe("stand_idle");
+    expect(shot.mirrored).toBe(true);
+
+    // The turn is not repeated once it has finished and the new facing is settled.
+    for (let i = 0; i < 120; i += 1) {
+      shot = engine.advance(1 / 30, left, []);
+      expect(shot.clip).not.toBe("turn_left");
+      expect(shot.mirrored).toBe(true);
+    }
+  });
+
+  it("plays turn_right once on a left-to-right change while walking", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const left = state({ activity: "walk", facing: -1, speed_px: 231 });
+    expect(engine.advance(1 / 30, left, []).clip).toBe("walk");
+
+    const right = state({ activity: "walk", facing: 1, speed_px: 231 });
+    let shot = engine.advance(1 / 30, right, []);
+    expect(shot.clip).toBe("turn_right");
+    expect(shot.mirrored).toBe(true);
+
+    let framesInTurn = 1;
+    for (let i = 0; i < 120; i += 1) {
+      shot = engine.advance(1 / 30, right, []);
+      if (shot.clip !== "turn_right") break;
+      framesInTurn += 1;
+      expect(shot.mirrored).toBe(true);
+    }
+    expect(framesInTurn).toBeGreaterThan(20);
+    expect(shot.clip).toBe("walk");
+    expect(shot.mirrored).toBe(false);
+  });
+
+  it("does not turn on the first shot or while asleep or lying", () => {
+    const first = new DogEngine({ seed: 1, clock: () => 1_000 });
+    expect(first.advance(1 / 30, state({ activity: "stand", facing: -1 }), []).clip).toBe("stand_idle");
+
+    for (const activity of ["sleep", "lie"] as const) {
+      const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+      const before = state({ activity, variant: 0, facing: 1 });
+      expect(engine.advance(1 / 30, before, []).clip).not.toMatch(/^turn_/);
+      const after = state({ activity, variant: 0, facing: -1 });
+      const shot = engine.advance(1 / 30, after, []);
+      expect(shot.clip, activity).not.toMatch(/^turn_/);
+      expect(shot.mirrored, activity).toBe(true);
+      let later = shot;
+      for (let i = 0; i < 60; i += 1) later = engine.advance(1 / 30, after, []);
+      expect(later.clip, activity).not.toMatch(/^turn_/);
+    }
+  });
+
+  it("does not interrupt a one-shot movement with a turn", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const greet = state({ activity: "greet", variant: 0, facing: 1, started: 1_000, planned_secs: 3 });
+    expect(engine.advance(1 / 30, greet, []).clip).toBe("greet");
+    const greetingLeft = { ...greet, facing: -1 };
+    let shot = engine.advance(1 / 30, greetingLeft, []);
+    expect(shot.clip).toBe("greet");
+    for (let i = 0; i < 30; i += 1) {
+      shot = engine.advance(1 / 30, greetingLeft, []);
+      expect(shot.clip).not.toMatch(/^turn_/);
+    }
+  });
+
+  it("waits for a called-off one-shot to play out before turning", () => {
+    const engine = new DogEngine({ seed: 1, clock: () => 1_000 });
+    const shaking = state({ activity: "shake", variant: 0, facing: 1, started: 1_000, planned_secs: 2 });
+    let shot = engine.advance(1 / 30, shaking, []);
+    for (let i = 0; i < 10; i += 1) shot = engine.advance(1 / 30, shaking, []);
+    expect(shot.clip).toBe("shake");
+
+    const standingLeft = state({ activity: "stand", facing: -1 });
+    shot = engine.advance(1 / 30, standingLeft, []);
+    expect(shot.clip).toBe("shake");
+    let sawTurn = false;
+    for (let i = 0; i < 200 && !sawTurn; i += 1) {
+      shot = engine.advance(1 / 30, standingLeft, []);
+      if (shot.clip === "turn_left") sawTurn = true;
+    }
+    expect(sawTurn).toBe(true);
+    expect(shot.mirrored).toBe(false);
+  });
 });

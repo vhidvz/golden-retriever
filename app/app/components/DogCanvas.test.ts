@@ -599,6 +599,48 @@ describe("DogCanvas", () => {
     wrapper.unmount();
   });
 
+  it("holds the old facing through a drawn turn and takes the new facing when it ends", async () => {
+    fetchMock.mockImplementation((url: string) =>
+      url.endsWith("/manifest.json")
+        ? Promise.resolve(jsonResponse(FIXTURE))
+        : Promise.reject(new Error("not baked")),
+    );
+    const context = fakeContext();
+    contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");
+    contextSpy.mockReturnValue(context as unknown as CanvasRenderingContext2D);
+
+    const wrapper = mount(DogCanvas);
+    await flushPromises();
+    const start = performance.now();
+    nextFrame()(start);
+    await flushPromises();
+    context.scale.mockClear();
+
+    // The picture is missing, so the vector fallback draws every frame; its horizontal scale
+    // reports the shot's facing. Flipping the core's facing queues the 0.9 s turn_left clip.
+    listener("buddy-state")({ payload: state({ activity: "stand", facing: -1 }) });
+    for (let i = 1; i <= 10; i += 1) {
+      nextFrame()(start + i * 16);
+      await flushPromises();
+    }
+    const scales = (): [number, number][] =>
+      context.scale.mock.calls
+        .map(([x, y]) => [x, y] as [number, number])
+        .filter(([x, y]) => y === 1 && (x === 1 || x === -1));
+    const during = scales();
+    expect(during.length).toBeGreaterThan(0);
+    expect(during.every(([x]) => x === 1)).toBe(true);
+
+    // Past the clip's end he is drawn on the core's new left-facing side.
+    for (let i = 11; i <= 80; i += 1) {
+      nextFrame()(start + i * 16);
+      await flushPromises();
+    }
+    expect(scales().some(([x]) => x === -1)).toBe(true);
+
+    wrapper.unmount();
+  });
+
   it("draws a listening cue only while the shell's listen event is active", async () => {
     const context = fakeContext();
     contextSpy = vi.spyOn(HTMLCanvasElement.prototype, "getContext");

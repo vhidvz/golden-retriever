@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { lookForEvent, nextClip, paceClip, targetClip } from "./selection";
+import { lookForEvent, nextClip, paceClip, targetClip, turnClip } from "./selection";
 import { state } from "./__fixtures__/state";
 
 describe("paceClip", () => {
@@ -8,6 +8,15 @@ describe("paceClip", () => {
     expect(paceClip("walk", 1)).toBe("trot");
     expect(paceClip("walk", 2)).toBe("walk_sniff");
     expect(paceClip("walk", 0)).toBe("walk");
+  });
+});
+
+describe("turnClip", () => {
+  it("names the drawn turn for a change of facing direction", () => {
+    expect(turnClip(1, -1)).toBe("turn_left");
+    expect(turnClip(-1, 1)).toBe("turn_right");
+    expect(turnClip(1, 1)).toBeNull();
+    expect(turnClip(-1, -1)).toBeNull();
   });
 });
 
@@ -132,5 +141,37 @@ describe("nextClip", () => {
     expect(nextClip(input).clip).toBe("stand_to_sit");
     expect(nextClip({ ...input, previous: "stand_to_sit", previousElapsed: 1.6 }).clip)
       .toBe("look_front_sit");
+  });
+
+  it("plays a pending drawn turn once he is standing or walking, ahead of a look", () => {
+    const stand = { state: state({ activity: "stand" }), now: 5, previous: "stand_idle",
+      previousElapsed: 2, lookUntil: 12, lookGaze: "left" as const, turn: "turn_left" };
+    expect(nextClip(stand)).toEqual({ clip: "turn_left", posture: "stand" });
+
+    const walk = { state: state({ activity: "walk", speed_px: 231 }), now: 5, previous: "walk",
+      previousElapsed: 1, lookUntil: 0, lookGaze: "front" as const, turn: "turn_right" };
+    expect(nextClip(walk)).toEqual({ clip: "turn_right", posture: "stand" });
+
+    // It is held for its whole authored length and not restarted or cut by a look; once done
+    // the waiting look (or the activity) resumes.
+    const midTurn = { ...stand, previous: "turn_left", previousElapsed: 0.2, turn: null };
+    expect(nextClip(midTurn).clip).toBe("turn_left");
+    expect(nextClip({ ...midTurn, previousElapsed: 1 }).clip).toBe("look_left_stand");
+    expect(nextClip({ ...midTurn, lookUntil: 0, previousElapsed: 1 }).clip).toBe("stand_idle");
+  });
+
+  it("does not turn while sitting, lying, asleep or in a one-shot movement", () => {
+    for (const activity of ["sit", "lie", "sleep"] as const) {
+      const clip = nextClip({ state: state({ activity }), now: 5, previous: "stand_idle",
+        previousElapsed: 60, lookUntil: 0, lookGaze: "front", turn: "turn_left" });
+      expect(clip.clip, activity).not.toBe("turn_left");
+    }
+    // A one-shot still playing delays the turn; the posture transition comes first too.
+    const busy = nextClip({ state: state({ activity: "stand" }), now: 5, previous: "shake",
+      previousElapsed: 0.5, lookUntil: 0, lookGaze: "front", turn: "turn_left" });
+    expect(busy.clip).not.toBe("turn_left");
+    const transition = nextClip({ state: state({ activity: "stand" }), now: 5,
+      previous: "sit_idle", previousElapsed: 60, lookUntil: 0, lookGaze: "front", turn: "turn_left" });
+    expect(transition.clip).toBe("sit_to_stand");
   });
 });

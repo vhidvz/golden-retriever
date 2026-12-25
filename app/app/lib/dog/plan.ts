@@ -14,7 +14,9 @@ import { CLIPS } from "./catalog";
 import { GROWTH_TOLERANCE, chooseSet, clipByName } from "./manifest";
 import type { AssetSet, ClipInfo, Manifest, Shot } from "./types";
 
-/** One frame to draw in CSS pixels: the picture, its rectangle, weight and facing. */
+/** One frame to draw in CSS pixels: the picture, its rectangle, weight and facing. The facing
+ * comes from the shot, which holds the old side while a drawn turn clip plays and switches to
+ * the core's new facing when it ends. */
 export interface DrawFrame {
   /** The numbered frame's path below the manifest base (`g09/walk/007.webp`). */
   url: string;
@@ -125,7 +127,7 @@ function planSet(
       dw,
       dh,
       alpha,
-      mirrored: state.facing < 0,
+      mirrored: shot.mirrored,
     },
   ];
 }

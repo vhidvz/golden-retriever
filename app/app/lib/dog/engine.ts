@@ -14,10 +14,13 @@ import {
   PLAYBACK_MIN,
   PROGRESS_CLIPS,
   REPEAT_CLIPS,
+  TURN_ACTIVITIES,
+  TURN_CLIPS,
   activityElapsed,
   lookForEvent,
   nextClip,
   targetClip,
+  turnClip,
 } from "./selection";
 import type { LookAt } from "./selection";
 import type { DogEvent, Gaze, Shot } from "./types";
@@ -53,6 +56,10 @@ export interface DogEngineOptions {
 }
 
 const LOOK_TARGETS: readonly LookAt[] = ["you", "screen", "notification", "sound", "down"];
+
+function isTurnClip(clip: string | null): boolean {
+  return clip !== null && TURN_CLIPS.has(clip);
+}
 
 function lookTarget(value: unknown): LookAt | null {
   return typeof value === "string" && (LOOK_TARGETS as readonly string[]).includes(value)
@@ -92,6 +99,14 @@ export class DogEngine {
   private pace = 1;
   /** Where in the activity a progress clip took over, so it plays from its own beginning. */
   private progressFrom = 0;
+  /** The facing the core last reported (+1 right, -1 left), or null before the first shot. */
+  private lastFacing: number | null = null;
+  /** The facing the renderer mirrors by; held at the old side while a turn is pending or running. */
+  private shownFacing = 1;
+  /** The drawn turn waiting to play for the latest change of facing, if any. */
+  private pendingTurn: string | null = null;
+  /** The side he was showing when the running turn clip began. */
+  private turnFromFacing: number | null = null;
 
   constructor(options: DogEngineOptions = {}) {
     this.clock = options.clock ?? (() => Date.now() / 1000);
@@ -121,6 +136,36 @@ export class DogEngine {
       this.lookGaze = lookForEvent(at, state.seed);
     }
 
+    // A change of facing while he is on his feet queues a drawn turn. The first shot only
+    // adopts the facing, and an ineligible moment (sitting, lying, asleep) mirrors at once.
+    // Until the turn clip starts and while it runs, the old facing is held so the picture does
+    // not snap to the mirror while he turns; when the clip is done the new facing takes over.
+    const facing = state.facing < 0 ? -1 : 1;
+    if (this.lastFacing === null) {
+      this.lastFacing = facing;
+      this.shownFacing = facing;
+    } else if (facing !== this.lastFacing) {
+      this.lastFacing = facing;
+      if (isTurnClip(this.clip)) {
+        // A turn is already playing; it finishes and then takes the core's current facing.
+        this.pendingTurn = null;
+      } else if (TURN_ACTIVITIES.has(state.activity)) {
+        this.pendingTurn = facing === this.shownFacing ? null : turnClip(this.shownFacing, facing);
+      } else {
+        this.pendingTurn = null;
+        this.shownFacing = facing;
+      }
+    }
+    if (!isTurnClip(this.clip)) {
+      if (this.pendingTurn !== null && !TURN_ACTIVITIES.has(state.activity)) {
+        this.pendingTurn = null;
+      }
+      if (this.pendingTurn === null) this.shownFacing = this.lastFacing;
+    }
+    if (isTurnClip(this.clip) && this.turnFromFacing !== null) {
+      this.shownFacing = this.turnFromFacing;
+    }
+
     // On the first shot, seed the selector with the activity's own clip: an overlay that
     // mounted mid-activity resumes that clip instead of playing a posture change he never
     // made. The synthetic previous posture is the target's, so no transition is chosen,
@@ -144,12 +189,15 @@ export class DogEngine {
       previousElapsed,
       lookUntil: this.lookUntil,
       lookGaze: this.lookGaze,
+      turn: this.pendingTurn,
     });
     const activitySeconds = activityElapsed(state, this.now);
 
+    let switched = false;
     if (this.clip === null) {
       this.clip = choice.clip;
       this.progressFrom = 0;
+      switched = true;
     } else if (this.leave(choice.clip, step, activitySeconds ?? 0)) {
       this.fadeFrom = this.clip;
       this.fadeFromElapsed = this.elapsed;
@@ -158,6 +206,19 @@ export class DogEngine {
       this.elapsed = 0;
       this.leaving = false;
       this.progressFrom = activitySeconds ?? 0;
+      switched = true;
+    }
+    if (switched && isTurnClip(choice.clip)) {
+      const from = this.shownFacing;
+      this.turnFromFacing = from;
+      if (this.pendingTurn === choice.clip) this.pendingTurn = null;
+      this.shownFacing = from;
+    }
+    if (!isTurnClip(this.clip)) {
+      this.turnFromFacing = null;
+      if (this.pendingTurn === null && this.lastFacing !== null) this.shownFacing = this.lastFacing;
+    } else if (this.turnFromFacing !== null) {
+      this.shownFacing = this.turnFromFacing;
     }
     const clip = this.clip;
     const spec = CLIPS[clip];
@@ -197,7 +258,7 @@ export class DogEngine {
       fadeFrom: this.fadeFrom,
       fadeFromElapsed: this.fadeFromElapsed,
       fade: this.fade,
-      mirrored: state.facing < 0,
+      mirrored: this.shownFacing < 0,
     };
   }
 
@@ -213,6 +274,10 @@ export class DogEngine {
     this.fade = 0;
     this.leaving = false;
     this.progressFrom = 0;
+    this.lastFacing = null;
+    this.shownFacing = 1;
+    this.pendingTurn = null;
+    this.turnFromFacing = null;
   }
 
   /** How long the clip on screen needs to come back to its resting posture, in seconds. */

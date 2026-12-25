@@ -43,10 +43,30 @@ describe("planDraw", () => {
     expect(frames[0]!.dy + frames[0]!.dh * SET_G09.ground).toBeCloseTo(500 - 2 - 0.042 * 420);
   });
 
-  it("mirrors for a left-facing dog and does not move the anchor", () => {
-    const frames = planDraw({ ...base, state: state({ facing: -1 }), shownX: 400 });
+  it("mirrors when the shot faces left and does not move the anchor", () => {
+    const frames = planDraw({ ...base, shot: { ...SHOT, mirrored: true }, shownX: 400 });
     expect(frames[0]!.mirrored).toBe(true);
     expect(frames[0]!.dx + frames[0]!.dw / 2).toBeCloseTo(400);
+  });
+
+  it("takes the facing from the shot rather than the state", () => {
+    // The engine holds the old side in Shot.mirrored while a drawn turn clip plays, even
+    // though the state already names the new facing.
+    const held = planDraw({ ...base, state: state({ facing: -1 }), shot: { ...SHOT, mirrored: false } });
+    expect(held[0]!.mirrored).toBe(false);
+  });
+
+  it("keeps each faded shot's own facing through a crossfade", () => {
+    const frames = planDraw({
+      ...base,
+      state: state({ facing: -1 }),
+      shot: { ...SHOT, mirrored: true, fade: 0.4 },
+      previousSet: SET_G09,
+      previousShot: { ...SHOT, mirrored: false },
+    });
+    expect(frames).toHaveLength(2);
+    expect(frames[0]!.mirrored).toBe(true);
+    expect(frames[1]!.mirrored).toBe(false);
   });
 
   it("draws the previous set behind the new one during a growth change", () => {
