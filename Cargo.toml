@@ -65,6 +65,7 @@ buddy-account = { path = "crates/buddy-account" }
 buddy-ai = { path = "crates/buddy-ai" }
 buddy-identity = { path = "crates/buddy-identity" }
 buddy-mcp = { path = "crates/buddy-mcp" }
+buddy-runtime = { path = "crates/buddy-runtime" }
 buddy-usage = { path = "crates/buddy-usage" }
 gateway-models = { path = "crates/gateway-models" }
 gateway-payments = { path = "crates/gateway-payments" }

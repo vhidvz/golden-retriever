@@ -846,6 +846,32 @@ export interface UpdateView {
   installer_path: string | null;
 }
 
+export interface ModelOfferView {
+  name: string;
+  min_ram_gb: number;
+  size_gb: number;
+  license: string;
+  fits: boolean;
+  accepted: boolean;
+  installed: boolean;
+}
+
+export interface RuntimeView {
+  platform: string;
+  supported: boolean;
+  pinned_version: string | null;
+  download_size: number | null;
+  license_name: string | null;
+  license_accepted: boolean;
+  installed_version: string | null;
+  installed: boolean;
+  port: number | null;
+  state: "unsupported" | "working" | "failed" | "license_required" | "not_set_up" | "running" | "stopped" | string;
+  error: string | null;
+  ram_gb: number;
+  offers: ModelOfferView[];
+}
+
 export interface MonitorOption {
   id: string;
   name: string | null;
@@ -1032,4 +1058,13 @@ export const api = {
   updateCheck: () => invoke<UpdateView>("update_check"),
   updateDownload: () => invoke<UpdateView>("update_download"),
   updateOpenInstaller: () => invoke<UpdateView>("update_open_installer"),
+  runtimeState: () => invoke<RuntimeView>("runtime_state"),
+  runtimeAcceptLicense: (accepted: boolean) => invoke<RuntimeView>("runtime_accept_license", { accepted }),
+  runtimeAcceptModel: (name: string, accepted: boolean) => invoke<RuntimeView>("runtime_accept_model", { name, accepted }),
+  runtimeSetup: () => invoke<RuntimeView>("runtime_setup"),
+  runtimeStart: () => invoke<RuntimeView>("runtime_start"),
+  runtimeStop: () => invoke<RuntimeView>("runtime_stop"),
+  runtimeRemove: () => invoke<RuntimeView>("runtime_remove"),
+  runtimePullModel: (name: string) => invoke<RuntimeView>("runtime_pull_model", { name }),
+  runtimePruneModel: (name: string, confirm: boolean) => invoke<RuntimeView>("runtime_prune_model", { name, confirm }),
 };

@@ -88,10 +88,13 @@ async fn refresh_capabilities(state: &AppState, force: bool) {
             // Ask the runtime about every local model at once; asking one by one made the
             // first Senses visit wait several seconds on a machine with many models.
             let names: Vec<String> = models::cached_local_models(state).into_iter().map(|model| model.name).collect();
-            let local = &state.ai.local;
-            let answers = futures_util::future::join_all(names.into_iter().map(|name| async move {
-                let capabilities = local.capabilities(&name).await.unwrap_or_default();
-                (name, capabilities)
+            let local = state.ai.local();
+            let answers = futures_util::future::join_all(names.into_iter().map(|name| {
+                let local = local.clone();
+                async move {
+                    let capabilities = local.capabilities(&name).await.unwrap_or_default();
+                    (name, capabilities)
+                }
             }))
             .await;
             map.extend(answers);
@@ -650,7 +653,7 @@ pub async fn voice_loop(state: Arc<AppState>, handle: AppHandle) {
                 })
                 .ok()
         });
-        match state.ai.local.transcribe(&settings.audio_model, wav).await {
+        match state.ai.local().transcribe(&settings.audio_model, wav).await {
             Ok(text) => {
                 if let (Some(store), Some(id)) = (&state.usage, &usage_id)
                     && let Err(error) = store.close(id, RequestState::Completed, Some("stop"), state.now_unix())

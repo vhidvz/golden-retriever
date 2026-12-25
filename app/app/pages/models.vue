@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, errorCode, type AiOverview, type SpendingQuoteView, type UsageRecordView } from "~/lib/api";
-import { fill, formatCents, formatMicroUsd, formatNumber } from "~/lib/i18n";
+import { api, errorCode, type AiOverview, type RuntimeView, type SpendingQuoteView, type UsageRecordView } from "~/lib/api";
+import { fill, formatCents, formatMicroUsd, formatNumber, isolate } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Target = { route: "local" | "remote"; model: string };
@@ -27,6 +27,10 @@ const spendingBusy = ref(false);
 // Totals across the turn's rounds: a tool turn asks the model more than once.
 const totals = ref({ prompt: 0, completion: 0, cost: 0, costKnown: true, seen: false });
 let requestId: string | null = null;
+const runtime = ref<RuntimeView | null>(null);
+const runtimeBusy = ref(false);
+const runtimeError = ref<string | null>(null);
+const pendingPrune = ref<string | null>(null);
 
 const usageLine = computed(() => {
   const sum = totals.value;
@@ -65,6 +69,7 @@ function refresh(): void {
       busy.value = false;
     });
   loadRecent();
+  loadRuntime();
 }
 
 /**
@@ -82,6 +87,65 @@ function adoptRefreshedList(): void {
     .catch(() => {});
 }
 
+function loadRuntime(): void {
+  if (typeof api.runtimeState !== "function") return;
+  Promise.resolve(api.runtimeState())
+    .then((value) => {
+      if (value) runtime.value = value;
+    })
+    .catch(() => {});
+}
+
+async function runtimeAction(action: () => Promise<RuntimeView>): Promise<void> {
+  if (runtimeBusy.value) return;
+  runtimeBusy.value = true;
+  runtimeError.value = null;
+  try {
+    runtime.value = await action();
+  } catch (error) {
+    runtimeError.value = errorCode(error);
+  } finally {
+    runtimeBusy.value = false;
+  }
+}
+
+function acceptRuntimeLicense(event: Event): void {
+  const accepted = (event.target as HTMLInputElement).checked;
+  void runtimeAction(() => api.runtimeAcceptLicense(accepted));
+}
+
+function acceptOfferLicense(name: string, event: Event): void {
+  const accepted = (event.target as HTMLInputElement).checked;
+  void runtimeAction(() => api.runtimeAcceptModel(name, accepted));
+}
+
+function setupRuntime(): void {
+  void runtimeAction(() => (runtime.value?.state === "stopped" ? api.runtimeStart() : api.runtimeSetup()));
+}
+
+function stopRuntime(): void {
+  void runtimeAction(() => api.runtimeStop());
+}
+
+function removeRuntime(): void {
+  void runtimeAction(() => api.runtimeRemove());
+}
+
+function pullModel(name: string): void {
+  void runtimeAction(() => api.runtimePullModel(name));
+}
+
+function pruneModel(name: string): void {
+  pendingPrune.value = null;
+  void runtimeAction(() => api.runtimePruneModel(name, true));
+}
+
+function runtimeErrorText(): string {
+  const code = runtimeError.value ?? runtime.value?.error;
+  if (!code) return "";
+  return t.value.models.runtimeErrors[code] ?? t.value.errors[code] ?? t.value.errors.internal ?? code;
+}
+
 onMounted(() => {
   api
     .aiOverview()
@@ -92,6 +156,7 @@ onMounted(() => {
       failure.value = "internal";
     });
   refresh();
+  loadRuntime();
 });
 
 const localModels = computed(() => overview.value?.local.models.filter((m) => !m.remote) ?? []);
@@ -301,6 +366,75 @@ function tokensLine(record: UsageRecordView): string {
       <p class="muted">{{ t.models.intro }}</p>
       <button :disabled="busy" @click="refresh">{{ busy ? t.common.loading : t.common.refresh }}</button>
     </header>
+
+    <section v-if="runtime" class="card">
+      <h2>{{ t.models.managedRuntime }}</h2>
+      <p class="muted">{{ t.models.managedRuntimeInfo }}</p>
+      <p v-if="!runtime.supported" class="warn">{{ t.models.runtimeUnsupported }}</p>
+      <template v-else>
+        <p class="small">
+          {{ fill(t.models.runtimeVersion, {
+            version: isolate(runtime.pinned_version ?? ""),
+            size: formatNumber(lang, Math.round((runtime.download_size ?? 0) / 1_048_576)),
+            ram: formatNumber(lang, runtime.ram_gb),
+          }) }}
+        </p>
+        <p v-if="runtime.state === 'working'" class="muted">{{ t.models.runtimeWorking }}</p>
+        <p v-if="runtime.state === 'failed' || runtime.error" role="alert" class="warn small">{{ runtimeErrorText() }}</p>
+        <label v-if="!runtime.license_accepted" class="field-row">
+          <input type="checkbox" :disabled="runtimeBusy" @change="acceptRuntimeLicense" />
+          <span>{{ fill(t.models.runtimeLicense, { name: runtime.license_name ?? "" }) }}</span>
+        </label>
+        <div class="actions">
+          <button
+            v-if="runtime.license_accepted && runtime.state !== 'running' && runtime.state !== 'working'"
+            :disabled="runtimeBusy"
+            @click="setupRuntime"
+          >
+            {{ runtime.state === 'stopped' ? t.models.runtimeStart : t.models.runtimeSetup }}
+          </button>
+          <button v-if="runtime.state === 'running'" :disabled="runtimeBusy" @click="stopRuntime">
+            {{ t.models.runtimeStop }}
+          </button>
+          <button v-if="runtime.state === 'running' || runtime.state === 'stopped'" :disabled="runtimeBusy" @click="setupRuntime">
+            {{ t.models.runtimeRepair }}
+          </button>
+          <button v-if="runtime.installed" :disabled="runtimeBusy" @click="removeRuntime">
+            {{ t.models.runtimeRemove }}
+          </button>
+        </div>
+        <p v-if="runtimeError && !runtime.error" role="alert" class="warn small">{{ runtimeErrorText() }}</p>
+
+        <h3>{{ t.models.runtimeCatalogue }}</h3>
+        <ul class="models">
+          <li v-for="offer in runtime.offers" :key="offer.name">
+            <strong dir="ltr">{{ offer.name }}</strong>
+            <span class="muted small">{{ fill(t.models.runtimeOfferSize, { size: formatNumber(lang, offer.size_gb), ram: formatNumber(lang, offer.min_ram_gb) }) }}</span>
+            <span v-if="!offer.fits" class="warn small">{{ fill(t.models.runtimeNeedsRam, { ram: formatNumber(lang, offer.min_ram_gb) }) }}</span>
+            <span v-if="offer.installed" class="muted small">{{ t.models.runtimeInstalled }}</span>
+            <label v-if="!offer.accepted" class="field-row">
+              <input type="checkbox" :disabled="runtimeBusy" @change="acceptOfferLicense(offer.name, $event)" />
+              <span class="small">{{ fill(t.models.runtimeOfferLicense, { name: offer.license }) }}</span>
+            </label>
+            <button
+              v-if="!offer.installed"
+              :disabled="runtimeBusy || !offer.fits || !offer.accepted || runtime.state !== 'running'"
+              @click="pullModel(offer.name)"
+            >
+              {{ t.models.runtimePull }}
+            </button>
+            <template v-else>
+              <button v-if="pendingPrune !== offer.name" :disabled="runtimeBusy" @click="pendingPrune = offer.name">
+                {{ t.models.runtimePrune }}
+              </button>
+              <button v-else :disabled="runtimeBusy" @click="pruneModel(offer.name)">
+                {{ t.models.runtimePruneConfirm }}
+              </button>
+            </template>
+          </li>
+        </ul>
+      </template>
+    </section>
 
     <section class="card">
       <h2>{{ t.models.local }}</h2>

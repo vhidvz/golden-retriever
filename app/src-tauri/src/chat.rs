@@ -95,8 +95,9 @@ pub async fn run_turn(state: &AppState, turn: ChatTurn, send: &(dyn Fn(ModelEven
     send(ModelEvent::Started { route: turn.route, model: turn.model.clone() });
 
     let registry = if turn.tools { crate::tools::registry(state) } else { ToolRegistry::default() };
+    let local_runtime = state.ai.local();
     let inner: Box<dyn RoundDriver + '_> = if turn.route == Route::Local {
-        Box::new(LocalDriver::new(&state.ai.local, turn.model.clone()))
+        Box::new(LocalDriver::new(&local_runtime, turn.model.clone()))
     } else {
         match gateway {
             Some(gateway) => Box::new(RemoteDriver::new(state, gateway, turn.model.clone(), MAX_TOKENS)),

@@ -73,6 +73,23 @@ impl Paths {
         self.data_dir.join("updates")
     }
 
+    /// The managed local runtime's own folder, its model store and its small state files.
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.data_dir.join("runtime")
+    }
+
+    pub fn runtime_models_dir(&self) -> PathBuf {
+        self.data_dir.join("models")
+    }
+
+    pub fn runtime_state_file(&self) -> PathBuf {
+        self.runtime_dir().join("current.json")
+    }
+
+    pub fn runtime_accepted_file(&self) -> PathBuf {
+        self.runtime_dir().join("accepted.json")
+    }
+
     /// The connection settings file: an explicit test path, otherwise `BUDDY_GATEWAYS_FILE`,
     /// otherwise `<config>/gateways.json`.
     pub fn settings_file(&self) -> PathBuf {

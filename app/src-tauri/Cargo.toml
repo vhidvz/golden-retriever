@@ -21,7 +21,11 @@ buddy-ai.workspace = true
 buddy-core.workspace = true
 buddy-identity.workspace = true
 buddy-mcp.workspace = true
+buddy-runtime.workspace = true
 buddy-usage.workspace = true
+tar = "0.4.46"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+zstd = "0.13"
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 base64.workspace = true
 cpal.workspace = true

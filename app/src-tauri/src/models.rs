@@ -15,7 +15,7 @@ use buddy_usage::{RequestState, Settlement, UsageRecord, UsageRoute};
 use gateway_models::{AccessClass, ChatMessage, ErrorKind, ModelRecord};
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tauri::ipc::Channel;
 use tauri::{AppHandle, Manager, State};
@@ -65,9 +65,25 @@ fn failed_catalogue(cache: &mut Cache, key: &str, kind: ErrorKind) {
 }
 
 pub struct Ai {
-    pub local: LocalRuntime,
+    local: RwLock<LocalRuntime>,
     cache: Mutex<Cache>,
     running: Mutex<HashMap<String, Arc<Notify>>>,
+}
+
+impl Ai {
+    /// A snapshot of the local runtime client: the configured fallback or the managed one.
+    /// `LocalRuntime` is cheap to clone (a URL and an HTTP client handle).
+    pub(crate) fn local(&self) -> LocalRuntime {
+        self.local.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    /// Points the local route at the managed runtime's loopback port (or back at the fallback).
+    pub(crate) fn set_local_url(&self, url: &str) -> Result<(), String> {
+        let runtime = LocalRuntime::new(url).map_err(|e| e.to_string())?;
+        *self.local.write().unwrap_or_else(|p| p.into_inner()) = runtime;
+        self.cache().refreshed = false;
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -178,7 +194,8 @@ pub(crate) async fn ensure_refreshed(state: &AppState) {
 /// The reflection page and its nightly run use local models only and never touch a gateway.
 pub(crate) async fn refresh_local(state: &AppState) {
     let ai = &state.ai;
-    let (version, models) = tokio::join!(ai.local.version(), ai.local.models());
+    let local = ai.local();
+    let (version, models) = tokio::join!(local.version(), local.models());
     let mut cache = ai.cache();
     match version {
         Ok(v) => {
@@ -329,7 +346,7 @@ impl Ai {
             warning!("local runtime address {url:?} refused ({e}); using the default");
             LocalRuntime::new(buddy_ai::local::DEFAULT_URL).expect("the default local address is valid")
         });
-        Ai { local, cache: Mutex::new(Cache::default()), running: Mutex::new(HashMap::new()) }
+        Ai { local: RwLock::new(local), cache: Mutex::new(Cache::default()), running: Mutex::new(HashMap::new()) }
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, Cache> {
@@ -395,7 +412,8 @@ pub(crate) fn plan_for(state: &AppState, route: &str, model: &str) -> Result<(Ro
 /// Reads the local runtime and the remote catalogue into the cache.
 pub(crate) async fn refresh(state: &AppState) {
     let ai = &state.ai;
-    let (version, models) = tokio::join!(ai.local.version(), ai.local.models());
+    let local = ai.local();
+    let (version, models) = tokio::join!(local.version(), local.models());
     let connections = state.connections();
     let remote = match &connections.model_gateway {
         Some(gateway) => Some((gateway_key(gateway), gateway.list_models().await)),
@@ -480,7 +498,7 @@ pub(crate) fn overview(state: &AppState) -> AiOverview {
     };
     AiOverview {
         local: LocalView {
-            url: state.ai.local.base_url().to_owned(),
+            url: state.ai.local().base_url().to_owned(),
             running: cache.local_running,
             version: cache.local_version.clone(),
             models: cache.local_models.clone(),

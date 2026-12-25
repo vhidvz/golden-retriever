@@ -151,6 +151,7 @@ struct LocalRound {
     completion_tokens: u64,
 }
 
+#[derive(Clone)]
 pub struct LocalRuntime {
     base: Url,
     http: reqwest::Client,
@@ -220,6 +221,29 @@ impl LocalRuntime {
                 }
             })
             .collect())
+    }
+
+    /// `POST /api/pull`: downloads a model into this runtime's store. The model name is data,
+    /// never a shell word, and the request is bounded by a long timeout for a multi-GB pull.
+    pub async fn pull_model(&self, name: &str) -> Result<(), LocalError> {
+        let name = valid_model_name(name)?;
+        let body = json!({ "model": name, "stream": false });
+        let resp = self.http.post(self.url("api/pull")).json(&body).timeout(Duration::from_secs(3600)).send().await.map_err(transport)?;
+        let _ = checked(resp).await?;
+        Ok(())
+    }
+
+    /// `DELETE /api/delete`: removes one model from this runtime's store. A 404 is a missing
+    /// model, as with chat.
+    pub async fn delete_model(&self, name: &str) -> Result<(), LocalError> {
+        let name = valid_model_name(name)?;
+        let body = json!({ "model": name });
+        let resp = self.http.delete(self.url("api/delete")).json(&body).timeout(Duration::from_secs(30)).send().await.map_err(transport)?;
+        if resp.status().as_u16() == 404 {
+            return Err(LocalError::ModelMissing(name.to_owned()));
+        }
+        let _ = checked(resp).await?;
+        Ok(())
     }
 
     /// `POST /api/chat` with streaming. Emits `Started`, `Delta`s, `Usage` (tokens, no cost)
@@ -543,6 +567,17 @@ fn transport(e: reqwest::Error) -> LocalError {
     } else {
         LocalError::Interrupted(e.to_string())
     }
+}
+
+/// A model name for a pull or delete: trimmed, non-empty, bounded and free of control bytes.
+/// It is sent as JSON, never as a shell argument, but a blank or absurd value is refused
+/// before it reaches the runtime.
+fn valid_model_name(name: &str) -> Result<&str, LocalError> {
+    let name = name.trim();
+    if name.is_empty() || name.len() > 200 || name.chars().any(|c| c.is_control()) {
+        return Err(LocalError::Protocol("invalid model name".into()));
+    }
+    Ok(name)
 }
 
 async fn checked(resp: reqwest::Response) -> Result<reqwest::Response, LocalError> {

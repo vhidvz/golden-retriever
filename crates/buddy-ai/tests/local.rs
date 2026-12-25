@@ -60,6 +60,20 @@ fn state_tools() -> Vec<ToolSpec> {
 const SHOW_TOOLS: &str = r#"{"capabilities":["completion","tools"]}"#;
 
 #[tokio::test]
+async fn a_model_can_be_pulled_and_deleted_through_the_runtime_api() {
+    let stub = Stub::start(vec![Reply::json(200, r#"{"status":"success"}"#), Reply::json(200, r#"{"status":"success"}"#)]).await;
+    let rt = LocalRuntime::new(&stub.base).unwrap();
+    rt.pull_model("  gemma4:e4b ").await.unwrap();
+    rt.delete_model("gemma4:e4b").await.unwrap();
+    let requests = stub.requests();
+    assert_eq!((requests[0].method.as_str(), requests[0].path.as_str()), ("POST", "/api/pull"));
+    assert_eq!(serde_json::from_slice::<Value>(&requests[0].body).unwrap(), json!({"model": "gemma4:e4b", "stream": false}));
+    assert_eq!((requests[1].method.as_str(), requests[1].path.as_str()), ("DELETE", "/api/delete"));
+    assert_eq!(serde_json::from_slice::<Value>(&requests[1].body).unwrap(), json!({"model": "gemma4:e4b"}));
+    assert_eq!(rt.pull_model("   ").await.unwrap_err(), LocalError::Protocol("invalid model name".into()));
+}
+
+#[tokio::test]
 async fn lists_models_and_marks_cloud_entries_remote() {
     let tags = r#"{"models":[
         {"name":"gemma4:e4b","size":6600000000,"details":{"family":"gemma","parameter_size":"8.0B","quantization_level":"Q4_K_M"}},

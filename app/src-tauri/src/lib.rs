@@ -24,6 +24,7 @@ mod purchase;
 mod reconcile;
 mod reflection;
 mod roles;
+mod runtime;
 mod senses;
 mod session_end;
 mod settings;
@@ -81,6 +82,8 @@ pub struct AppState {
     pub watch: std::sync::Mutex<watch::Tracker>,
     /// Update check state (FR-UPD-1): checked only when asked, never polled or installed silently.
     pub updates: update::Updates,
+    /// Managed local runtime state (FR-AI-8): its files and licence live under the data folder.
+    pub runtime: runtime::RuntimeHost,
     clock: Arc<dyn Clock>,
 }
 
@@ -142,6 +145,7 @@ impl AppState {
             reflection: reflection::ReflectionHost::default(),
             watch: std::sync::Mutex::new(watch::Tracker::default()),
             updates: update::Updates::new(env!("CARGO_PKG_VERSION"), update_file, update_download_dir),
+            runtime: runtime::RuntimeHost::default(),
             clock,
         })
     }
@@ -491,6 +495,15 @@ pub fn run() {
             update::update_check,
             update::update_download,
             update::update_open_installer,
+            runtime::runtime_state,
+            runtime::runtime_accept_license,
+            runtime::runtime_accept_model,
+            runtime::runtime_setup,
+            runtime::runtime_start,
+            runtime::runtime_stop,
+            runtime::runtime_remove,
+            runtime::runtime_pull_model,
+            runtime::runtime_prune_model,
             sign_in,
             sign_in_cancel,
             sign_out,

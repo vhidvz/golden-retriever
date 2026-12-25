@@ -14,6 +14,9 @@ pub const LICENSE_NAME: &str = "MIT";
 pub const LICENSE_URL: &str = "https://github.com/ollama/ollama/blob/v0.40.26/LICENSE";
 pub const DEFAULT_PORT: u16 = 11435;
 pub const SERVICE_NAME: &str = "golden-retriever-runtime";
+/// Environment variables the pinned runtime reads for its store and loopback address.
+pub const MODELS_ENV: &str = "OLLAMA_MODELS";
+pub const HOST_ENV: &str = "OLLAMA_HOST";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
