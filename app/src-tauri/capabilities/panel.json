@@ -72,6 +72,8 @@
     "allow-marketplace-listing",
     "allow-marketplace-entitlements",
     "allow-marketplace-grant-free",
+    "allow-marketplace-buy",
+    "allow-marketplace-purchase-attempts",
     "allow-marketplace-publish-apply",
     "allow-marketplace-publisher-applications",
     "allow-marketplace-publisher-earnings",

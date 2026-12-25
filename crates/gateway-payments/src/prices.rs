@@ -92,11 +92,14 @@ impl Serialize for Offer {
     }
 }
 
-/// The line a checkout is created for: a plan's price id, or a top-up's product and amount.
+/// The line a checkout is created for: a plan's price id, a top-up's product and amount, or
+/// a paid skill whose amount the server owns. The optional skill `price_cents` is only a
+/// consistency check; omitting it still charges the server's published price.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CheckoutLine {
     Price { id: String },
     Amount { product: String, amount_cents: i64 },
+    Skill { price_cents: Option<i64> },
 }
 
 impl Catalogue {

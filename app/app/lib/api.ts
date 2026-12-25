@@ -969,7 +969,10 @@ export type Plan =
   | { key: string; months: number; state: "offered"; price_id: string; amount_cents: number }
   | { key: string; months: number; state: "not_offered"; reason: NotOffered };
 
-export type Purchase = { kind: "time_pass"; plan: string } | { kind: "top_up"; amount_cents: number };
+export type Purchase =
+  | { kind: "time_pass"; plan: string }
+  | { kind: "top_up"; amount_cents: number }
+  | { kind: "skill"; listing_id: string; version_id: string | null };
 /** Every attempt state a purchase row can show; the dictionary words each one (T2.6). */
 export const attemptStates = ["creating", "awaiting_payment", "confirmed", "expired", "failed", "refused"] as const;
 export type AttemptState =
@@ -1165,6 +1168,11 @@ export const api = {
   marketplaceListing: (listingId: string) => invoke<MarketplaceListing>("marketplace_listing", { listingId }),
   marketplaceEntitlements: () => invoke<MarketplaceEntitlement[]>("marketplace_entitlements"),
   marketplaceGrantFree: (listingId: string) => invoke<MarketplaceEntitlement>("marketplace_grant_free", { listingId }),
+  /** Starts or resumes the one idempotent checkout attempt for a paid skill listing. */
+  marketplaceBuy: (listingId: string, versionId: string | null = null) =>
+    invoke<Attempt>("marketplace_buy", { listingId, versionId }),
+  /** The signed-in account's persisted paid-skill attempts, newest first. */
+  marketplacePurchaseAttempts: () => invoke<Attempt[]>("marketplace_purchase_attempts"),
   marketplacePublishApply: (request: MarketplacePublishApply) =>
     invoke<MarketplaceApplication>("marketplace_publish_apply", { request }),
   marketplacePublisherApplications: () => invoke<MarketplaceApplication[]>("marketplace_publisher_applications"),

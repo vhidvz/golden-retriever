@@ -75,6 +75,8 @@ const COMMANDS: &[&str] = &[
     "marketplace_listing",
     "marketplace_entitlements",
     "marketplace_grant_free",
+    "marketplace_buy",
+    "marketplace_purchase_attempts",
     "marketplace_publish_apply",
     "marketplace_publisher_applications",
     "marketplace_publisher_earnings",

@@ -58,6 +58,13 @@ impl PaymentError {
         PaymentError { kind, status: Some(status), retry_after, detail }
     }
 
+    /// A skill checkout refused because the account already holds a granted entitlement.
+    /// The server currently reports this as a 400 with that sentence and no stable code, so
+    /// the app maps it to its own `already_owned` wording without showing the raw message.
+    pub fn is_already_owned(&self) -> bool {
+        self.kind == PaymentErrorKind::InvalidRequest && self.detail.to_ascii_lowercase().contains("already owns")
+    }
+
     /// Whether retrying the same call (with the same idempotency key) can succeed. A
     /// transport failure during creation leaves the outcome unknown, and the idempotency key
     /// is exactly what makes retrying it safe.

@@ -28,6 +28,10 @@ const apiMock = vi.hoisted(() => ({
   marketplaceListing: vi.fn(),
   marketplaceEntitlements: vi.fn(),
   marketplaceGrantFree: vi.fn(),
+  marketplaceBuy: vi.fn(),
+  marketplacePurchaseAttempts: vi.fn(),
+  pollPurchase: vi.fn(),
+  resumePurchase: vi.fn(),
   marketplacePublishApply: vi.fn(),
   marketplacePublisherApplications: vi.fn(),
   marketplacePublisherEarnings: vi.fn(),
@@ -59,6 +63,10 @@ vi.mock("~/lib/api", () => ({
     marketplaceListing: apiMock.marketplaceListing,
     marketplaceEntitlements: apiMock.marketplaceEntitlements,
     marketplaceGrantFree: apiMock.marketplaceGrantFree,
+    marketplaceBuy: apiMock.marketplaceBuy,
+    marketplacePurchaseAttempts: apiMock.marketplacePurchaseAttempts,
+    pollPurchase: apiMock.pollPurchase,
+    resumePurchase: apiMock.resumePurchase,
     marketplacePublishApply: apiMock.marketplacePublishApply,
     marketplacePublisherApplications: apiMock.marketplacePublisherApplications,
     marketplacePublisherEarnings: apiMock.marketplacePublisherEarnings,
@@ -251,6 +259,24 @@ const EMPTY_EARNINGS = {
   payouts: [],
 };
 
+const SKILL_AWAITING = {
+  id: "attempt-1",
+  purchase: { kind: "skill", listing_id: PAID_ROW.id, version_id: null },
+  created_at: 1,
+  state: "awaiting_payment",
+  session_id: "cs_1",
+  checkout_url: "https://checkout.pay.buddy.app/c/cs_1",
+  expires_at: 1_900_000_000,
+};
+
+const SKILL_CONFIRMED = {
+  id: "attempt-1",
+  purchase: { kind: "skill", listing_id: PAID_ROW.id, version_id: null },
+  created_at: 1,
+  state: "confirmed",
+  session_id: "cs_1",
+};
+
 const PREPARED = {
   listing_id: FREE_ROW.id,
   skill_id: FREE_ROW.skill_id,
@@ -353,6 +379,10 @@ beforeEach(() => {
   apiMock.marketplaceListing.mockResolvedValue(LISTING_DETAIL);
   apiMock.marketplaceEntitlements.mockResolvedValue([]);
   apiMock.marketplaceGrantFree.mockResolvedValue(GRANTED);
+  apiMock.marketplaceBuy.mockResolvedValue(SKILL_AWAITING);
+  apiMock.marketplacePurchaseAttempts.mockResolvedValue([]);
+  apiMock.pollPurchase.mockResolvedValue(SKILL_CONFIRMED);
+  apiMock.resumePurchase.mockResolvedValue(SKILL_AWAITING);
   apiMock.marketplacePublishApply.mockResolvedValue(PENDING_APPLICATION);
   apiMock.marketplacePublisherApplications.mockResolvedValue([]);
   apiMock.marketplacePublisherEarnings.mockResolvedValue(EMPTY_EARNINGS);
@@ -848,8 +878,8 @@ describe("Skills", () => {
     expect(paidRow.text()).toContain("Price: 2.00 EUR");
     const buy = paidRow.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!;
     expect(buy).toBeDefined();
-    expect((buy.element as HTMLButtonElement).disabled).toBe(true);
-    expect(paidRow.text()).toContain("Buying paid skills is not available yet.");
+    expect((buy.element as HTMLButtonElement).disabled).toBe(false);
+    expect(paidRow.text()).not.toContain("Buying paid skills is not available yet.");
     expect(paidRow.text().indexOf("Paid helper")).toBeLessThan(paidRow.text().indexOf("A paid described skill"));
     expect(paidRow.text().indexOf("A paid described skill")).toBeLessThan(paidRow.text().indexOf("Buy for 2.00 EUR"));
 
@@ -983,10 +1013,193 @@ describe("Skills", () => {
     expect(row.text()).toMatch(/[۰-۹]/);
     const buy = row.findAll("button").find((button) => button.text().includes(formatAmount("fa", 2_000_000)))!;
     expect(buy).toBeDefined();
-    expect((buy.element as HTMLButtonElement).disabled).toBe(true);
+    expect((buy.element as HTMLButtonElement).disabled).toBe(false);
     wrapper.unmount();
 
     await setLanguage("English");
+  });
+
+  it("buys a paid skill through checkout and shows awaiting, resume and check states", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    const buy = row.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!;
+    await buy.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceBuy).toHaveBeenCalledWith(PAID_ROW.id, null);
+    expect(row.text()).toContain("Waiting for payment in your browser");
+    const reopen = row.findAll("button").find((button) => button.text() === "Open payment page again")!;
+    expect(reopen).toBeDefined();
+    await reopen.trigger("click");
+    await flushPromises();
+    expect(apiMock.resumePurchase).toHaveBeenCalledWith("attempt-1");
+
+    apiMock.marketplaceEntitlements.mockResolvedValue([
+      { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: PAID_ROW.version, kind: "paid" },
+    ]);
+    const check = row.findAll("button").find((button) => button.text() === "Check payment")!;
+    expect(check).toBeDefined();
+    await check.trigger("click");
+    await flushPromises();
+    expect(apiMock.pollPurchase).toHaveBeenCalledWith("attempt-1");
+    expect(apiMock.marketplaceEntitlements).toHaveBeenCalledTimes(2);
+    expect(row.text()).toContain("Included");
+    wrapper.unmount();
+  });
+
+  it("shows creating, confirmed, failed and expired checkout states and resumes a persisted attempt", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplacePurchaseAttempts.mockResolvedValue([{ ...SKILL_AWAITING, state: "creating" }]);
+    let wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    let row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Preparing the payment page…");
+    expect(row.findAll("button").find((button) => button.text() === "Try again")).toBeDefined();
+    wrapper.unmount();
+
+    for (const [attempt, sentence] of [
+      [{ ...SKILL_AWAITING, state: "failed", session_id: "cs_1" }, "The payment did not go through."],
+      [{ ...SKILL_AWAITING, state: "expired", session_id: "cs_1" }, "The payment page expired without payment."],
+    ] as const) {
+      apiMock.marketplacePurchaseAttempts.mockResolvedValue([attempt]);
+      wrapper = await mountSuspended(App, { route: "/skills" });
+      await flushPromises();
+      row = marketplaceCard(wrapper).find(".marketplace-row");
+      expect(row.text()).toContain(sentence);
+      expect(row.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")).toBeDefined();
+      wrapper.unmount();
+    }
+
+    apiMock.marketplacePurchaseAttempts.mockResolvedValue([SKILL_CONFIRMED]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([]);
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Payment received. Your access updates when the server confirms it.");
+    expect(row.text()).not.toContain("Included");
+    wrapper.unmount();
+  });
+
+  it("words signed-out, not-configured, refused and already-owned purchase outcomes", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceState.mockResolvedValue({ ...MARKETPLACE_STATE, signed_in: false, state: "signed_out" });
+    let wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    let row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Sign in to buy this skill.");
+    expect(row.findAll("a").find((anchor) => anchor.text() === "Sign in")).toBeDefined();
+    wrapper.unmount();
+
+    apiMock.marketplaceState.mockResolvedValue(MARKETPLACE_STATE);
+    apiMock.marketplaceBuy.mockRejectedValueOnce({ code: "payments_not_configured" });
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!.trigger("click");
+    await flushPromises();
+    expect(row.text()).toContain("Payment is not set up yet.");
+    wrapper.unmount();
+
+    apiMock.marketplaceBuy.mockRejectedValueOnce({ code: "already_owned" });
+    apiMock.marketplaceEntitlements.mockResolvedValueOnce([]).mockResolvedValue([
+      { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: PAID_ROW.version, kind: "paid" },
+    ]);
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!.trigger("click");
+    await flushPromises();
+    expect(row.text()).toContain("You already own this skill.");
+    expect(row.text()).toContain("Included");
+    wrapper.unmount();
+  });
+
+  it("shows revoked, expired, unknown and update states and only fetches an update on the explicit action", async () => {
+    const paidEntitlement = { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: 1, kind: "paid" };
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([paidEntitlement]);
+    let wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    let row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Included");
+    expect(row.text()).toContain("Version 2 is available. Fetch it explicitly to update.");
+    expect(apiMock.marketplacePrepare).not.toHaveBeenCalled();
+    await row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplacePrepare).toHaveBeenCalledWith(PAID_ROW.id, 2);
+    wrapper.unmount();
+
+    apiMock.marketplaceEntitlements.mockResolvedValue([{ ...paidEntitlement, state: "revoked" }]);
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Revoked or refunded");
+    expect(row.text()).not.toContain("Fetch encrypted skill");
+    wrapper.unmount();
+
+    apiMock.marketplaceEntitlements.mockResolvedValue([{ ...paidEntitlement, state: "expired" }]);
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Expired");
+    wrapper.unmount();
+
+    apiMock.marketplaceEntitlements.mockRejectedValue({ code: "unavailable" });
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Entitlement unknown");
+    expect(row.text()).not.toContain("Included");
+    wrapper.unmount();
+  });
+
+  it("treats a listing missing from a later successful entitlement read as revoked, never free", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValueOnce([
+      { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: PAID_ROW.version, kind: "paid" },
+    ]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Included");
+    apiMock.marketplacePrepare.mockRejectedValueOnce({ code: "entitlement_required" });
+    apiMock.marketplaceEntitlements.mockResolvedValueOnce([]);
+    await row.findAll("button").find((button) => button.text() === "Fetch encrypted skill")!.trigger("click");
+    await flushPromises();
+    expect(row.text()).toContain("Revoked or refunded");
+    expect(row.text()).not.toContain("Included");
+    wrapper.unmount();
+  });
+
+  it("shows a yanked entitled version when the listing detail no longer offers it", async () => {
+    const paidEntitlement = { ...GRANTED, listing_id: PAID_ROW.id, skill_id: PAID_ROW.skill_id, version: 1, kind: "paid" };
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    apiMock.marketplaceEntitlements.mockResolvedValue([paidEntitlement]);
+    apiMock.marketplaceListing.mockResolvedValue({
+      listing: { ...PAID_ROW, review_status: "approved" },
+      versions: [
+        {
+          version: 2,
+          permissions: ["storage.read"],
+          review_status: "approved",
+          changelog: "Second version",
+          min_buddy_version: "",
+          published_at: "2026-12-25T10:00:00+00:00",
+          artifact_size: 142,
+        },
+      ],
+    });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    await row.findAll("button").find((button) => button.text() === "Details")!.trigger("click");
+    await flushPromises();
+    expect(row.text()).toContain("Your version 1 is no longer offered.");
+    expect(row.text()).toContain("Version 2 is available. Fetch it explicitly to update.");
+    wrapper.unmount();
   });
 
   it("publishes a private skill with the form fields and shows it pending", async () => {

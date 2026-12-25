@@ -207,7 +207,7 @@ fn pass_allowance(allowance: Option<Allowance>) -> Option<PassAllowance> {
 }
 
 /// An attempt as the interface sees it: no idempotency key, no account id.
-#[derive(Serialize)]
+#[derive(Debug, Serialize)]
 pub struct AttemptView {
     id: String,
     purchase: Purchase,

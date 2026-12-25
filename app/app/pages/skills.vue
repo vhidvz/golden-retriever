@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref } from "vue";
+import { computed, onMounted, onUnmounted, reactive, ref } from "vue";
 import {
   api,
   errorCode,
+  type Attempt,
   type HabitAnswerView,
   type HelperPreview,
   type HelperView,
@@ -60,6 +61,15 @@ const marketplaceRows = ref<MarketplaceRow[]>([]);
 const entitlements = ref<MarketplaceEntitlement[]>([]);
 const entitlementsLoaded = ref(false);
 const grantedLocally = ref<Record<string, boolean>>({});
+// The last server-granted version seen per listing. A later successful read that no longer
+// grants the listing reads as revoked/refunded, never as free; a failed read stays unknown.
+const knownGranted = ref<Record<string, number>>({});
+// Paid skill checkout attempts, shown and resumed per listing. The attempt store is the
+// shell's persisted one; the page never decides access from an attempt state.
+const skillAttempts = ref<Record<string, Attempt>>({});
+const buying = ref<string | null>(null);
+const checking = ref<string | null>(null);
+const purchaseErrors = ref<Record<string, string>>({});
 const selectedListing = ref<MarketplaceListing | null>(null);
 const detailLoading = ref<string | null>(null);
 const detailError = ref<string | null>(null);
@@ -406,12 +416,22 @@ function reviewText(raw: string | null | undefined): string {
   return review[key] ?? review.unknown ?? "";
 }
 
-type EntitlementStatus = "granted" | "unknown" | "signed_out" | "none";
+type EntitlementStatus = "granted" | "revoked" | "expired" | "unknown" | "signed_out" | "none";
+
+function entitlementRecord(row: MarketplaceRow): MarketplaceEntitlement | undefined {
+  return entitlements.value.find((item) => item.listing_id === row.id);
+}
 
 function entitlementStatus(row: MarketplaceRow): EntitlementStatus {
-  if (grantedLocally.value[row.id] || entitlements.value.some((item) => item.listing_id === row.id && item.state === "granted")) {
-    return "granted";
+  if (grantedLocally.value[row.id]) return "granted";
+  const record = entitlementRecord(row);
+  if (record) {
+    if (record.state === "granted") return "granted";
+    if (record.state === "revoked") return "revoked";
+    if (record.state === "expired") return "expired";
+    return "unknown";
   }
+  if (knownGranted.value[row.id] !== undefined && entitlementsLoaded.value) return "revoked";
   if (!marketplace.value?.signed_in) return "signed_out";
   if (!entitlementsLoaded.value) return "unknown";
   return "none";
@@ -420,8 +440,163 @@ function entitlementStatus(row: MarketplaceRow): EntitlementStatus {
 function entitlementBadge(row: MarketplaceRow): string | null {
   const status = entitlementStatus(row);
   if (status === "granted") return t.value.skills.marketplace.badges.included;
+  if (status === "revoked") return t.value.skills.marketplace.badges.revoked;
+  if (status === "expired") return t.value.skills.marketplace.badges.expired;
   if (status === "unknown") return t.value.skills.marketplace.badges.entitlementUnknown;
   return null;
+}
+
+function entitlementVersion(row: MarketplaceRow): number | null {
+  const record = entitlementRecord(row);
+  if (record && record.state === "granted") return record.version;
+  const known = knownGranted.value[row.id];
+  return typeof known === "number" ? known : null;
+}
+
+function updateAvailable(row: MarketplaceRow): boolean {
+  if (entitlementStatus(row) !== "granted") return false;
+  const owned = entitlementVersion(row);
+  return owned !== null && owned > 0 && owned < row.version;
+}
+
+function entitlementVersionYanked(row: MarketplaceRow): boolean {
+  if (entitlementStatus(row) !== "granted") return false;
+  if (selectedListing.value?.listing.id !== row.id) return false;
+  const owned = entitlementVersion(row);
+  if (owned === null) return false;
+  return !selectedListing.value.versions.some((version) => version.version === owned);
+}
+
+function entitlementNote(row: MarketplaceRow): string {
+  const purchase = t.value.skills.marketplace.purchase;
+  const status = entitlementStatus(row);
+  if (status === "revoked") return purchase.revoked;
+  if (status === "expired") return purchase.expiredEntitlement;
+  if (status !== "granted") return "";
+  const owned = entitlementVersion(row);
+  const notes: string[] = [];
+  if (owned !== null && entitlementVersionYanked(row)) {
+    notes.push(fill(purchase.yanked, { n: formatNumber(lang.value, owned) }));
+  }
+  if (updateAvailable(row)) {
+    notes.push(fill(purchase.updateAvailable, { n: formatNumber(lang.value, row.version) }));
+  }
+  if (notes.length > 0) return notes.join(" ");
+  if (owned !== null) return fill(purchase.versionLabel, { n: formatNumber(lang.value, owned) });
+  return "";
+}
+
+function attemptFor(row: MarketplaceRow): Attempt | undefined {
+  const attempt = skillAttempts.value[row.id];
+  if (!attempt || attempt.purchase.kind !== "skill" || attempt.purchase.listing_id !== row.id) return undefined;
+  return attempt;
+}
+
+function openAttempt(row: MarketplaceRow): boolean {
+  const state = attemptFor(row)?.state;
+  return state === "creating" || state === "awaiting_payment";
+}
+
+function attemptStateTextFor(row: MarketplaceRow): string {
+  const attempt = attemptFor(row);
+  if (!attempt) return "";
+  const states = t.value.skills.marketplace.purchase.states;
+  return states[attempt.state] ?? t.value.common.unknown;
+}
+
+function closedAttemptNote(row: MarketplaceRow): string {
+  const attempt = attemptFor(row);
+  if (!attempt) return "";
+  if (openAttempt(row) || attempt.state === "refused" || attempt.state === "confirmed") return "";
+  return attemptStateTextFor(row);
+}
+
+function refusedAttemptText(row: MarketplaceRow): string {
+  const attempt = attemptFor(row);
+  if (!attempt || attempt.state !== "refused") return "";
+  return marketplaceErrorText(attempt.reason);
+}
+
+function applyEntitlements(items: MarketplaceEntitlement[]): void {
+  const nextKnown = { ...knownGranted.value };
+  for (const item of items) {
+    if (item.state === "granted" && typeof item.version === "number") {
+      nextKnown[item.listing_id] = item.version;
+    }
+  }
+  knownGranted.value = nextKnown;
+  entitlements.value = items;
+  entitlementsLoaded.value = true;
+}
+
+/** Reads the server's entitlement list. A failure is unknown, never free or revoked. */
+async function refreshEntitlements(): Promise<void> {
+  if (!marketplace.value?.signed_in) {
+    entitlements.value = [];
+    entitlementsLoaded.value = false;
+    return;
+  }
+  try {
+    const items = await api.marketplaceEntitlements();
+    applyEntitlements(items);
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+      knownGranted.value = {};
+    }
+    entitlements.value = [];
+    entitlementsLoaded.value = false;
+  }
+}
+
+function adoptAttempts(items: Attempt[]): void {
+  const next: Record<string, Attempt> = {};
+  for (const item of items) {
+    if (item.purchase.kind !== "skill") continue;
+    const listingId = item.purchase.listing_id;
+    const existing = next[listingId];
+    if (!existing || item.created_at >= existing.created_at) next[listingId] = item;
+  }
+  skillAttempts.value = next;
+  startSkillPolling();
+}
+
+function rememberAttempt(row: MarketplaceRow, attempt: Attempt): void {
+  if (attempt.purchase.kind !== "skill") return;
+  skillAttempts.value = { ...skillAttempts.value, [row.id]: attempt };
+  startSkillPolling();
+}
+
+let skillPollTimer: number | undefined;
+
+function stopSkillPolling(): void {
+  if (skillPollTimer !== undefined) {
+    window.clearInterval(skillPollTimer);
+    skillPollTimer = undefined;
+  }
+}
+
+/** While a hosted skill checkout is awaiting payment, read its outcome like Account does. */
+function startSkillPolling(): void {
+  stopSkillPolling();
+  const open = Object.values(skillAttempts.value).filter((attempt) => attempt.state === "awaiting_payment");
+  if (open.length === 0) return;
+  skillPollTimer = window.setInterval(() => {
+    for (const attempt of open) {
+      if (attempt.purchase.kind !== "skill") continue;
+      const listingId = attempt.purchase.listing_id;
+      api
+        .pollPurchase(attempt.id)
+        .then((next) => {
+          if (next.purchase.kind !== "skill" || next.purchase.listing_id !== listingId) return;
+          skillAttempts.value = { ...skillAttempts.value, [listingId]: next };
+          if (next.state === "confirmed") void refreshEntitlements();
+          startSkillPolling();
+        })
+        .catch(() => {});
+    }
+  }, 5000);
 }
 
 async function loadMarketplace(): Promise<void> {
@@ -432,10 +607,12 @@ async function loadMarketplace(): Promise<void> {
   applicationsError.value = null;
   earningsError.value = null;
   publishError.value = null;
+  purchaseErrors.value = {};
   selectedListing.value = null;
   prepared.value = {};
   preparingKey.value = null;
   prepareErrors.value = {};
+  stopSkillPolling();
   try {
     const snapshot = await api.marketplaceState();
     marketplace.value = snapshot;
@@ -444,6 +621,7 @@ async function loadMarketplace(): Promise<void> {
       marketplaceCatalogTried.value = false;
       entitlements.value = [];
       entitlementsLoaded.value = false;
+      skillAttempts.value = {};
       applications.value = [];
       applicationsLoaded.value = false;
       earnings.value = null;
@@ -452,11 +630,13 @@ async function loadMarketplace(): Promise<void> {
     }
     const catalogRequest = api.marketplaceCatalog();
     const entitlementsRequest = snapshot.signed_in ? api.marketplaceEntitlements() : Promise.resolve<MarketplaceEntitlement[] | null>(null);
+    const attemptsRequest = snapshot.signed_in ? api.marketplacePurchaseAttempts() : Promise.resolve<Attempt[] | null>(null);
     const applicationsRequest = snapshot.signed_in ? api.marketplacePublisherApplications() : Promise.resolve<MarketplaceApplication[] | null>(null);
     const earningsRequest = snapshot.signed_in ? api.marketplacePublisherEarnings() : Promise.resolve<MarketplaceEarnings | null>(null);
-    const [catalogResult, entitlementsResult, applicationsResult, earningsResult] = await Promise.allSettled([
+    const [catalogResult, entitlementsResult, attemptsResult, applicationsResult, earningsResult] = await Promise.allSettled([
       catalogRequest,
       entitlementsRequest,
+      attemptsRequest,
       applicationsRequest,
       earningsRequest,
     ]);
@@ -472,23 +652,30 @@ async function loadMarketplace(): Promise<void> {
       const code = errorCode(result.reason);
       if (code === "not_signed_in" || code === "unauthorized") {
         marketplace.value = { ...snapshot, signed_in: false, state: "signed_out" };
+        knownGranted.value = {};
       }
     };
     if (!snapshot.signed_in) {
       entitlements.value = [];
       entitlementsLoaded.value = false;
+      skillAttempts.value = {};
       applications.value = [];
       applicationsLoaded.value = false;
       earnings.value = null;
       earningsLoaded.value = false;
     } else {
       if (entitlementsResult.status === "fulfilled" && entitlementsResult.value !== null) {
-        entitlements.value = entitlementsResult.value;
-        entitlementsLoaded.value = true;
+        applyEntitlements(entitlementsResult.value);
       } else {
         entitlements.value = [];
         entitlementsLoaded.value = false;
         markSignedOutIfNeeded(entitlementsResult);
+      }
+      if (attemptsResult.status === "fulfilled" && attemptsResult.value !== null) {
+        adoptAttempts(attemptsResult.value);
+      } else {
+        skillAttempts.value = {};
+        markSignedOutIfNeeded(attemptsResult);
       }
       if (applicationsResult.status === "fulfilled" && applicationsResult.value !== null) {
         applications.value = applicationsResult.value;
@@ -517,8 +704,76 @@ async function loadMarketplace(): Promise<void> {
     marketplace.value = null;
     marketplaceError.value = errorCode(e);
     marketplaceRows.value = [];
+    skillAttempts.value = {};
   } finally {
     marketplaceLoading.value = false;
+  }
+}
+
+async function buySkill(row: MarketplaceRow): Promise<void> {
+  if (buying.value) return;
+  buying.value = row.id;
+  const nextErrors = { ...purchaseErrors.value };
+  delete nextErrors[row.id];
+  purchaseErrors.value = nextErrors;
+  try {
+    const attempt = await api.marketplaceBuy(row.id, null);
+    rememberAttempt(row, attempt);
+    if (attempt.state === "confirmed") await refreshEntitlements();
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    // The server says the account already owns it: read the entitlements, never grant locally.
+    if (code === "already_owned") await refreshEntitlements();
+    purchaseErrors.value = { ...purchaseErrors.value, [row.id]: code };
+  } finally {
+    buying.value = null;
+  }
+}
+
+async function pollSkillAttempt(row: MarketplaceRow): Promise<void> {
+  const attempt = attemptFor(row);
+  if (!attempt || checking.value) return;
+  checking.value = row.id;
+  const nextErrors = { ...purchaseErrors.value };
+  delete nextErrors[row.id];
+  purchaseErrors.value = nextErrors;
+  try {
+    const next = await api.pollPurchase(attempt.id);
+    rememberAttempt(row, next);
+    if (next.state === "confirmed") await refreshEntitlements();
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    purchaseErrors.value = { ...purchaseErrors.value, [row.id]: code };
+  } finally {
+    checking.value = null;
+  }
+}
+
+async function resumeSkillAttempt(row: MarketplaceRow): Promise<void> {
+  const attempt = attemptFor(row);
+  if (!attempt || checking.value) return;
+  checking.value = row.id;
+  const nextErrors = { ...purchaseErrors.value };
+  delete nextErrors[row.id];
+  purchaseErrors.value = nextErrors;
+  try {
+    const next = await api.resumePurchase(attempt.id);
+    rememberAttempt(row, next);
+    if (next.state === "confirmed") await refreshEntitlements();
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    purchaseErrors.value = { ...purchaseErrors.value, [row.id]: code };
+  } finally {
+    checking.value = null;
   }
 }
 
@@ -547,6 +802,7 @@ async function grantFree(row: MarketplaceRow): Promise<void> {
     const entitlement = await api.marketplaceGrantFree(row.id);
     if (entitlement.state === "granted") {
       grantedLocally.value = { ...grantedLocally.value, [row.id]: true };
+      knownGranted.value = { ...knownGranted.value, [row.id]: entitlement.version ?? row.version };
       entitlements.value = [...entitlements.value.filter((item) => item.listing_id !== row.id), entitlement];
       entitlementsLoaded.value = true;
     } else {
@@ -582,6 +838,7 @@ async function prepareSkill(row: MarketplaceRow): Promise<void> {
     if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
       marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
     }
+    if (code === "entitlement_required") await refreshEntitlements();
     prepareErrors.value = { ...prepareErrors.value, [key]: code };
   } finally {
     preparingKey.value = null;
@@ -592,6 +849,8 @@ onMounted(() => {
   void load();
   void loadMarketplace();
 });
+
+onUnmounted(stopSkillPolling);
 
 async function apply(work: Promise<SkillsState>): Promise<void> {
   busy.value = true;
@@ -949,15 +1208,44 @@ async function confirmHelper(): Promise<void> {
                         </template>
                         <NuxtLink v-else to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
                       </template>
-                      <template v-else>
-                        <button disabled>{{ fill(t.skills.marketplace.buy, { price: priceText(row) }) }}</button>
-                        <span class="small muted">{{ t.skills.marketplace.buyUnavailable }}</span>
+                      <template v-else-if="!marketplace.signed_in">
+                        <span class="small muted">{{ t.skills.marketplace.buySignIn }}</span>
+                        <NuxtLink to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
                       </template>
+                      <template v-else-if="openAttempt(row)">
+                        <span class="small muted">{{ attemptStateTextFor(row) }}</span>
+                        <button class="link" :disabled="checking === row.id" @click="resumeSkillAttempt(row)">
+                          {{ attemptFor(row)?.state === "awaiting_payment" ? t.skills.marketplace.purchase.open : t.common.retry }}
+                        </button>
+                        <button
+                          v-if="attemptFor(row)?.state === 'awaiting_payment'"
+                          class="link"
+                          :disabled="checking === row.id"
+                          @click="pollSkillAttempt(row)"
+                        >
+                          {{ t.skills.marketplace.purchase.check }}
+                        </button>
+                      </template>
+                      <template v-else>
+                        <button :disabled="busy || buying === row.id" @click="buySkill(row)">
+                          {{ buying === row.id ? t.skills.marketplace.purchase.states.creating : fill(t.skills.marketplace.buy, { price: priceText(row) }) }}
+                        </button>
+                      </template>
+                      <span v-if="attemptFor(row)?.state === 'confirmed'" class="small ok">{{ attemptStateTextFor(row) }}</span>
+                      <span v-if="attemptFor(row)?.state === 'confirmed'" class="small">
+                        <button class="link" :disabled="checking === row.id" @click="refreshEntitlements">
+                          {{ t.skills.marketplace.purchase.refresh }}
+                        </button>
+                      </span>
+                      <span v-if="closedAttemptNote(row)" class="small muted">{{ closedAttemptNote(row) }}</span>
+                      <span v-if="refusedAttemptText(row)" role="alert" class="warn">{{ refusedAttemptText(row) }}</span>
                     </template>
                     <template v-else>
                       <button disabled>{{ t.skills.marketplace.useSoon }}</button>
                     </template>
                   </div>
+                  <p v-if="entitlementNote(row)" class="small muted">{{ entitlementNote(row) }}</p>
+                  <p v-if="purchaseErrors[row.id]" role="alert" class="warn">{{ marketplaceErrorText(purchaseErrors[row.id] ?? "") }}</p>
                   <p v-if="prepareErrors[marketplaceKey(row)]" role="alert" class="warn">
                     {{ marketplaceErrorText(prepareErrors[marketplaceKey(row)] ?? "") }}
                   </p>

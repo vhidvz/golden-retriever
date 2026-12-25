@@ -8,11 +8,12 @@ const props = defineProps<{ attempt: Attempt }>();
 const emit = defineEmits<{ change: [attempt: Attempt] }>();
 const { lang, t } = useI18n();
 
-const what = computed(() =>
-  props.attempt.purchase.kind === "time_pass"
-    ? t.value.account.pass
-    : `${t.value.account.credit} ${formatCents(lang.value, props.attempt.purchase.amount_cents)}`,
-);
+const what = computed(() => {
+  const purchase = props.attempt.purchase;
+  if (purchase.kind === "time_pass") return t.value.account.pass;
+  if (purchase.kind === "top_up") return `${t.value.account.credit} ${formatCents(lang.value, purchase.amount_cents)}`;
+  return fill(t.value.account.skillPurchase, { id: purchase.listing_id });
+});
 
 // Awaiting, confirmed, expired and failed attempts carry the payment session's reference; a
 // creating or refused attempt has none, so the attempt's own id is the reference.

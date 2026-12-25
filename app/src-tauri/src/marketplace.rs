@@ -31,7 +31,7 @@ use gateway_marketplace::{
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::State;
+use tauri::{AppHandle, State};
 
 /// The shared connection's setup state, with the app's `not_set_up` spelling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -233,6 +233,17 @@ struct Observation {
     catalog_ok: Option<bool>,
 }
 
+/// The last server entitlement read, kept only for display and age. It never grants access:
+/// every Prepare and cache use still checks the server.
+#[derive(Default)]
+struct EntitlementMemory {
+    source: Option<String>,
+    account_id: Option<String>,
+    known: bool,
+    items: Vec<MarketplaceEntitlementView>,
+    last_success: Option<f64>,
+}
+
 /// Where the marketplace device private key lives between launches. The app ships
 /// [`KeyringDeviceStore`], matching the identity refresh token's OS credential store pattern;
 /// tests substitute an in-memory store so no real keyring is touched.
@@ -314,6 +325,7 @@ struct CachedFiles {
 /// lives in memory only; a changed shared address ignores an older observation.
 pub struct MarketplaceHost {
     observation: Mutex<Option<Observation>>,
+    entitlements: Mutex<EntitlementMemory>,
     device_store: Arc<dyn DeviceKeyStore>,
     device: Mutex<Option<DeviceSlot>>,
     /// Serializes device registration so two Prepare actions cannot register twice.
@@ -322,7 +334,58 @@ pub struct MarketplaceHost {
 
 impl MarketplaceHost {
     pub fn new(device_store: Arc<dyn DeviceKeyStore>) -> MarketplaceHost {
-        MarketplaceHost { observation: Mutex::new(None), device_store, device: Mutex::new(None), device_lock: tokio::sync::Mutex::new(()) }
+        MarketplaceHost {
+            observation: Mutex::new(None),
+            entitlements: Mutex::new(EntitlementMemory::default()),
+            device_store,
+            device: Mutex::new(None),
+            device_lock: tokio::sync::Mutex::new(()),
+        }
+    }
+
+    /// Records a successful server entitlement reading under its source and account. A
+    /// different source or account starts a fresh age instead of reusing the old one.
+    fn entitlements_succeeded(&self, source: &str, account_id: Option<&str>, items: Vec<MarketplaceEntitlementView>, mono: f64) {
+        let mut guard = self.entitlements.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.source.as_deref() != Some(source) || guard.account_id.as_deref() != account_id {
+            *guard = EntitlementMemory::default();
+            guard.source = Some(source.to_owned());
+            guard.account_id = account_id.map(str::to_owned);
+        }
+        guard.known = true;
+        guard.items = items;
+        guard.last_success = Some(mono);
+    }
+
+    /// A failed read is unknown, never empty and never free; the last successful read's age is
+    /// kept for display if there was one.
+    fn entitlements_failed(&self, source: &str, account_id: Option<&str>, error: &MarketplaceError) {
+        let mut guard = self.entitlements.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.source.as_deref() != Some(source) || guard.account_id.as_deref() != account_id {
+            *guard = EntitlementMemory::default();
+            guard.source = Some(source.to_owned());
+            guard.account_id = account_id.map(str::to_owned);
+        }
+        guard.known = false;
+        guard.items.clear();
+        if error.is_signed_out() {
+            guard.last_success = None;
+        }
+    }
+
+    /// The remembered entitlement state for tests: known, items, and the last read's age.
+    #[cfg(test)]
+    pub(crate) fn remembered_entitlements_at(
+        &self,
+        source: &str,
+        account_id: Option<&str>,
+        mono: f64,
+    ) -> (bool, Vec<MarketplaceEntitlementView>, Option<f64>) {
+        let guard = self.entitlements.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.source.as_deref() != Some(source) || guard.account_id.as_deref() != account_id {
+            return (false, Vec::new(), None);
+        }
+        (guard.known, guard.items.clone(), guard.last_success.map(|at| (mono - at).max(0.0)))
     }
 
     fn record(&self, source: &str, catalog: bool, outcome: Result<(), &MarketplaceError>) {
@@ -900,15 +963,41 @@ pub(crate) async fn listing_in(state: &AppState, listing_id: &str) -> Result<Mar
 
 pub(crate) async fn entitlements_in(state: &AppState) -> Result<Vec<MarketplaceEntitlementView>, CmdError> {
     let (client, source) = client_for(state)?;
+    let account_id = state.session().map(|session| session.account_id);
     match client.entitlements().await {
         Ok(items) => {
             state.marketplace.record(&source, false, Ok(()));
-            Ok(items.into_iter().map(entitlement_view).collect())
+            let views: Vec<MarketplaceEntitlementView> = items.into_iter().map(entitlement_view).collect();
+            state.marketplace.entitlements_succeeded(&source, account_id.as_deref(), views.clone(), state.mono());
+            Ok(views)
         }
         Err(error) => {
             state.marketplace.record(&source, false, Err(&error));
+            state.marketplace.entitlements_failed(&source, account_id.as_deref(), &error);
             log_failure("entitlements", &error);
             Err(cmd_error(&error))
+        }
+    }
+}
+
+/// Refreshes the marketplace entitlements after a paid skill checkout confirms. The payment
+/// gateway's "paid" is not access: only this server read decides what the person owns, and a
+/// failed read leaves the remembered state unknown.
+pub(crate) async fn refresh_entitlements_after_payment(state: &AppState) {
+    let Ok((client, source)) = client_for(state) else {
+        return;
+    };
+    let account_id = state.session().map(|session| session.account_id);
+    match client.entitlements().await {
+        Ok(items) => {
+            state.marketplace.record(&source, false, Ok(()));
+            let views: Vec<MarketplaceEntitlementView> = items.into_iter().map(entitlement_view).collect();
+            state.marketplace.entitlements_succeeded(&source, account_id.as_deref(), views, state.mono());
+        }
+        Err(error) => {
+            state.marketplace.record(&source, false, Err(&error));
+            state.marketplace.entitlements_failed(&source, account_id.as_deref(), &error);
+            log_failure("entitlements after payment", &error);
         }
     }
 }
@@ -1112,12 +1201,14 @@ fn read_cached_view(
     )))
 }
 
+/// The server grants access per listing; its entitlement row may still name the version the
+/// person first bought, while a newer published version is an explicit update on the same
+/// listing. The server itself decides which versions are offered and refuses yanked ones.
 async fn granted_entitlement(
     state: &AppState,
     client: &MarketplaceClient,
     source: &str,
     listing_id: uuid::Uuid,
-    version: u32,
     scope: &str,
 ) -> Result<Entitlement, CmdError> {
     let items = match client.entitlements().await {
@@ -1131,13 +1222,11 @@ async fn granted_entitlement(
             return Err(prepare_error(&error));
         }
     };
-    let granted = items.into_iter().find(|entitlement| {
-        entitlement.state.is_granted()
-            && uuid::Uuid::parse_str(entitlement.listing_id.trim()).ok() == Some(listing_id)
-            && entitlement.version == Some(version)
-    });
+    let granted = items
+        .into_iter()
+        .find(|entitlement| entitlement.state.is_granted() && uuid::Uuid::parse_str(entitlement.listing_id.trim()).ok() == Some(listing_id));
     granted.ok_or_else(|| {
-        info!("marketplace {scope}: no granted entitlement for this version");
+        info!("marketplace {scope}: no granted entitlement for this listing");
         CmdError::new("entitlement_required")
     })
 }
@@ -1148,7 +1237,7 @@ pub(crate) async fn prepare_in(state: &AppState, listing_id: &str, version: u32)
     }
     let id = listing_uuid(listing_id)?;
     let (client, source) = client_for(state)?;
-    let entitlement = granted_entitlement(state, &client, &source, id, version, "prepare").await?;
+    let entitlement = granted_entitlement(state, &client, &source, id, "prepare").await?;
     let entitlement_id = uuid::Uuid::parse_str(entitlement.id.trim()).map_err(|_| CmdError::new("invalid"))?;
     let detail = match client.listing_detail(id).await {
         Ok(detail) => {
@@ -1215,12 +1304,12 @@ pub(crate) async fn prepare_in(state: &AppState, listing_id: &str, version: u32)
 }
 
 /// Reads the encrypted cache for a test or a later execution slice only while the server still
-/// reports the entitlement as granted for this exact version.
+/// reports the listing's entitlement as granted.
 #[cfg(test)]
 async fn cache_read_in(state: &AppState, listing_id: &str, version: u32) -> Result<MarketplacePreparedView, CmdError> {
     let id = listing_uuid(listing_id)?;
     let (client, source) = client_for(state)?;
-    let _ = granted_entitlement(state, &client, &source, id, version, "cache").await?;
+    let _ = granted_entitlement(state, &client, &source, id, "cache").await?;
     read_cached_view(state, id, version, None)?.ok_or_else(|| CmdError::new("not_found"))
 }
 
@@ -1253,6 +1342,55 @@ pub async fn marketplace_entitlements(state: State<'_, Arc<AppState>>) -> Result
 #[tauri::command]
 pub async fn marketplace_grant_free(state: State<'_, Arc<AppState>>, listing_id: String) -> Result<MarketplaceEntitlementView, CmdError> {
     grant_free_in(&state, &listing_id).await
+}
+
+/// Starts or resumes one paid skill checkout through the existing payment gateway config and
+/// account identity. The server owns the price and fulfilment; nothing is granted locally.
+pub(crate) async fn buy_in(
+    state: &AppState,
+    opener: &dyn crate::ports::Opener,
+    listing_id: &str,
+    version_id: Option<&str>,
+) -> Result<crate::account::AttemptView, CmdError> {
+    let listing = listing_uuid(listing_id)?;
+    let version = match version_id.map(str::trim).filter(|value| !value.is_empty()) {
+        Some(text) => {
+            let version = uuid::Uuid::parse_str(text).map_err(|_| CmdError::new("invalid_request"))?;
+            Some(version.to_string())
+        }
+        None => None,
+    };
+    let purchase = gateway_payments::Purchase::Skill { listing_id: listing.to_string(), version_id: version };
+    crate::purchase::start_purchase(state, opener, purchase).await
+}
+
+/// Paid skill attempts for the signed-in account, newest first, so the Skills page can show
+/// and resume a persisted attempt after a refresh. It never grants access.
+pub(crate) async fn purchase_attempts_in(state: &AppState) -> Vec<crate::account::AttemptView> {
+    let account_id = state.session().map(|session| session.account_id);
+    let attempts = state.account.lock_attempts().await;
+    let mut selected: Vec<&gateway_payments::PurchaseAttempt> = attempts
+        .iter()
+        .filter(|attempt| matches!(attempt.purchase, gateway_payments::Purchase::Skill { .. }) && Some(&attempt.account_id) == account_id.as_ref())
+        .collect();
+    selected.sort_by_key(|attempt| std::cmp::Reverse(attempt.created_at));
+    selected.into_iter().map(crate::account::AttemptView::from).collect()
+}
+
+#[tauri::command]
+pub async fn marketplace_buy(
+    app: AppHandle,
+    state: State<'_, Arc<AppState>>,
+    listing_id: String,
+    version_id: Option<String>,
+) -> Result<crate::account::AttemptView, CmdError> {
+    let opener = crate::ports::AppOpener::new(app);
+    buy_in(&state, &opener, &listing_id, version_id.as_deref()).await
+}
+
+#[tauri::command]
+pub async fn marketplace_purchase_attempts(state: State<'_, Arc<AppState>>) -> Result<Vec<crate::account::AttemptView>, CmdError> {
+    Ok(purchase_attempts_in(&state).await)
 }
 
 #[tauri::command]
@@ -2041,6 +2179,22 @@ mod tests {
         invalid.manifest = serde_json::json!({"nested": [{"client_secret": "nope"}]});
         assert_eq!(publish_apply_in(&state, invalid).await.unwrap_err().code, "secret");
         assert!(stub.requests().is_empty(), "locally refused publish requests send nothing");
+    }
+
+    // T8.3: an entitlement is per listing; a newer published version on the same listing is an
+    // explicit update, while the server still decides whether that version is offered.
+    #[tokio::test]
+    async fn a_granted_listing_entitlement_covers_an_explicit_newer_version() {
+        let stub = Stub::start(vec![Reply::json(200, &entitlements_reply("granted", 1))]).await;
+        let temp = Temp::new();
+        let paths = configured(&temp, &stub.base);
+        let state = state_with_devices(paths, Some(session("session-token")), Arc::new(MemoryDeviceStore::default()));
+        let (client, source) = client_for(&state).unwrap();
+        let id = uuid::Uuid::parse_str(LISTING_ID).unwrap();
+        let entitlement = granted_entitlement(&state, &client, &source, id, "update-test").await.unwrap();
+        assert_eq!(entitlement.listing_id, LISTING_ID);
+        assert_eq!(entitlement.version, Some(1), "the server's owned version is carried through untouched");
+        assert_eq!(stub.requests().len(), 1);
     }
 
     #[tokio::test]

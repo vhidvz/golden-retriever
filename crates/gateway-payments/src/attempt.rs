@@ -20,6 +20,9 @@ pub enum Purchase {
     TimePass { plan: String },
     /// Credit of a chosen amount, in cents of the configured currency.
     TopUp { amount_cents: i64 },
+    /// A paid marketplace skill. The server decides the amount from the published listing
+    /// price; `version_id` is the optional server version UUID, never the display number.
+    Skill { listing_id: String, version_id: Option<String> },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -391,6 +394,43 @@ mod tests {
         still_open.status = Some("open".into());
         a.observe(&still_open).unwrap();
         assert!(matches!(a.state, AttemptState::AwaitingPayment { .. }), "an open checkout at requires_payment_method may still be paid");
+    }
+
+    #[test]
+    fn a_skill_purchase_keeps_its_listing_version_and_lifecycle() {
+        let mut a = PurchaseAttempt::new(Purchase::Skill { listing_id: "listing-1".into(), version_id: Some("version-1".into()) }, "acct_1", 1_000);
+        let json = serde_json::to_value(&a).unwrap();
+        assert_eq!(
+            json["purchase"],
+            serde_json::json!({"kind":"skill","listing_id":"listing-1","version_id":"version-1"}),
+            "the persisted attempt names the listing and optional version"
+        );
+        let back: PurchaseAttempt = serde_json::from_value(json).unwrap();
+        assert_eq!(back.purchase, a.purchase);
+        assert_eq!(back.idempotency_key, a.idempotency_key);
+
+        let mut session = open();
+        session.url = Some("https://checkout.pay.buddy.app/c/cs_1".into());
+        session.metadata.insert("purchase".into(), "skill".into());
+        session.metadata.insert("listing_id".into(), "listing-1".into());
+        a.created(&session).unwrap();
+        assert!(matches!(a.state, AttemptState::AwaitingPayment { .. }));
+
+        let mut expired = session.clone();
+        expired.status = Some("expired".into());
+        a.observe(&expired).unwrap();
+        assert_eq!(a.state, AttemptState::Expired { session_id: "cs_1".into() });
+        assert!(!a.is_open(), "an expired checkout allows a fresh purchase attempt");
+
+        let mut failed = PurchaseAttempt::new(Purchase::Skill { listing_id: "listing-1".into(), version_id: None }, "acct_1", 1_000);
+        failed.created(&session).unwrap();
+        let mut delayed = session.clone();
+        delayed.status = Some("complete".into());
+        delayed.payment_status = Some("unpaid".into());
+        delayed.payment_intent = Some(crate::session::PaymentIntentRef { status: Some("requires_payment_method".into()) });
+        failed.observe(&delayed).unwrap();
+        assert_eq!(failed.state, AttemptState::Failed { session_id: "cs_1".into() });
+        assert!(!failed.is_open());
     }
 
     #[test]

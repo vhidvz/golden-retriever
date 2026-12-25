@@ -95,6 +95,27 @@ impl PaymentGateway {
                 f.push(("line_items[0][price_data][unit_amount]".into(), amount_cents.to_string()));
                 f.push(("metadata[purchase]".into(), "credit_top_up".into()));
             }
+            (CheckoutLine::Skill { price_cents }, Purchase::Skill { listing_id, version_id }) => {
+                let listing_id = listing_id.trim();
+                if listing_id.is_empty() {
+                    return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "a skill listing id is required"));
+                }
+                // The server owns the amount and refuses wallet fields on a skill purchase.
+                // A consistency price, when supplied, is only compared against that amount.
+                if let Some(cents) = price_cents
+                    && *cents <= 0
+                {
+                    return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "a skill price must be positive"));
+                }
+                if let Some(cents) = price_cents {
+                    f.push(("line_items[0][price]".into(), cents.to_string()));
+                }
+                f.push(("metadata[purchase]".into(), "skill".into()));
+                f.push(("metadata[listing_id]".into(), listing_id.to_owned()));
+                if let Some(version_id) = version_id.as_deref().map(str::trim).filter(|value| !value.is_empty()) {
+                    f.push(("metadata[version_id]".into(), version_id.to_owned()));
+                }
+            }
             _ => {
                 return Err(PaymentError::new(PaymentErrorKind::InvalidRequest, "the checkout line does not match the purchase"));
             }

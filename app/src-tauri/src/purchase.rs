@@ -132,8 +132,12 @@ async fn advance_purchase_once(state: &AppState, opener: &dyn Opener, attempt_id
     result?;
     match &attempt.state {
         AttemptState::AwaitingPayment { .. } if reopen => open_checkout(opener, &attempt),
-        // Paid: the server fulfils on its signed event; fetch what it now says.
-        AttemptState::Confirmed { .. } => state.account.refresh_entitlements(state).await,
+        // Paid: the server fulfils on its signed event; fetch what it now says. A paid skill
+        // is granted by the marketplace server, never by the AI wallet or by this app.
+        AttemptState::Confirmed { .. } => match &attempt.purchase {
+            Purchase::Skill { .. } => crate::marketplace::refresh_entitlements_after_payment(state).await,
+            _ => state.account.refresh_entitlements(state).await,
+        },
         _ => {}
     }
     Ok((&attempt).into())
@@ -208,6 +212,11 @@ enum CheckoutLineError {
 /// Reads the catalogue and turns the purchase into the line its checkout uses: a plan's
 /// returned price id, or the top-up's returned product and the chosen amount.
 async fn checkout_line(gateway: &PaymentGateway, purchase: &Purchase) -> Result<CheckoutLine, CheckoutLineError> {
+    // A skill's price belongs to the marketplace listing, not the pass/top-up catalogue; the
+    // server computes the amount, so no catalogue read or client price is sent.
+    if matches!(purchase, Purchase::Skill { .. }) {
+        return Ok(CheckoutLine::Skill { price_cents: None });
+    }
     let keys = lookup_keys();
     let prices = gateway.prices(&keys).await.map_err(CheckoutLineError::Gateway)?;
     let currency = gateway.config().currency.as_str();
@@ -223,6 +232,7 @@ async fn checkout_line(gateway: &PaymentGateway, purchase: &Purchase) -> Result<
             let product = top_up_product(&prices, currency).ok_or(CheckoutLineError::NotOffered)?;
             Ok(CheckoutLine::Amount { product, amount_cents: *amount_cents })
         }
+        Purchase::Skill { .. } => unreachable!("skill purchases return before the catalogue read"),
     }
 }
 
@@ -256,6 +266,9 @@ async fn create(gateway: &PaymentGateway, line: &CheckoutLine, attempt: &mut Pur
 
 fn failure(e: &PaymentError) -> CmdError {
     warning!("payment gateway: {:?} {}", e.kind, e.detail);
+    if e.is_already_owned() {
+        return CmdError::new("already_owned");
+    }
     CmdError::from(e)
 }
 
@@ -620,6 +633,210 @@ mod tests {
         assert_eq!(attempts.len(), 2);
         let old = attempts.iter().find(|a| a.session_id() == Some("cs_test_1")).expect("the replayed attempt is kept");
         assert_eq!(old.state, AttemptState::Expired { session_id: "cs_test_1".into() });
+    }
+
+    const SKILL_LISTING: &str = "11111111-1111-4111-8111-111111111111";
+
+    /// Points both the payment gateway and the shared marketplace server at one loopback stub.
+    fn skill_settings(paths: &Paths, base_url: &str) {
+        let text = format!(
+            r#"{{ "model_gateway": {{ "base_url": "{base_url}/v1", "contract": "v1" }},
+              "payment_gateway": {{ "base_url": "{base_url}", "api_version": "2026-11-18.endive",
+              "success_url": "https://pay.buddy.app/done", "cancel_url": "https://pay.buddy.app/cancelled",
+              "currency": "USD" }} }}"#
+        );
+        std::fs::write(paths.settings_file(), text).unwrap();
+    }
+
+    fn skill() -> Purchase {
+        Purchase::Skill { listing_id: SKILL_LISTING.into(), version_id: None }
+    }
+
+    fn entitlement_payload(state: &str) -> String {
+        serde_json::json!({
+            "data": [{
+                "id": "44444444-4444-4444-8444-444444444444",
+                "listing_id": SKILL_LISTING,
+                "skill_id": "paid-skill",
+                "title": "Paid helper",
+                "version": 1,
+                "kind": "paid",
+                "state": state,
+                "granted_at": "2026-12-25T10:00:00+00:00"
+            }]
+        })
+        .to_string()
+    }
+
+    // T8.3: a paid skill checkout sends the contract's skill fields, no wallet fields, reads no
+    // price catalogue, resumes one open attempt, and refreshes the server's entitlements when
+    // paid. Only the server's entitlement read grants anything.
+    #[tokio::test]
+    async fn paid_skill_checkout_uses_the_contract_and_refreshes_server_entitlements() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let stub = Stub::start(vec![
+            Reply::json(200, &open_session("cs_skill_1")),
+            Reply::json(200, &reading("cs_skill_1", "open", "unpaid", None)),
+            Reply::json(200, &reading("cs_skill_1", "complete", "paid", None)),
+            Reply::json(200, &entitlement_payload("granted")),
+        ])
+        .await;
+        skill_settings(&paths, &stub.base);
+        let state = state_with(paths);
+        let opener = TestOpener::new();
+
+        let first = start_purchase(&state, &opener, skill()).await.unwrap();
+        assert_eq!(state_of(&first), "awaiting_payment");
+        let second = start_purchase(&state, &opener, skill()).await.unwrap();
+        assert_eq!(id_of(&first), id_of(&second), "one idempotent attempt for the listing/version");
+        let id = id_of(&first);
+
+        let confirmed = advance_purchase(&state, &opener, &id, false).await.unwrap();
+        assert_eq!(state_of(&confirmed), "confirmed");
+
+        let requests = stub.requests();
+        assert_eq!(requests.iter().filter(|r| r.method == "POST" && r.path == "/v1/checkout/sessions").count(), 1);
+        assert!(requests.iter().all(|r| !r.path.starts_with("/v1/prices")), "a skill checkout never reads the pass/top-up catalogue");
+        let post = requests.iter().find(|r| r.method == "POST").expect("the creation");
+        let f: std::collections::BTreeMap<String, String> = url::form_urlencoded::parse(&post.body).into_owned().collect();
+        assert_eq!(f["mode"], "payment");
+        assert_eq!(f["client_reference_id"], "acct-test");
+        assert_eq!(f["line_items[0][quantity]"], "1");
+        assert_eq!(f["metadata[purchase]"], "skill");
+        assert_eq!(f["metadata[listing_id]"], SKILL_LISTING);
+        assert_eq!(f["metadata[attempt]"], id);
+        assert_eq!(f["success_url"], "https://pay.buddy.app/done");
+        assert_eq!(f["cancel_url"], "https://pay.buddy.app/cancelled");
+        for absent in [
+            "metadata[plan]",
+            "metadata[version_id]",
+            "line_items[0][price]",
+            "line_items[0][price_data][currency]",
+            "line_items[0][price_data][product]",
+            "line_items[0][price_data][unit_amount]",
+        ] {
+            assert!(!f.contains_key(absent), "no wallet or guessed amount field: {absent}");
+        }
+        let entitlements = format!("{}/v1", stub.base);
+        let (known, items, _) = state.marketplace.remembered_entitlements_at(&entitlements, Some("acct-test"), state.mono());
+        assert!(known, "the confirmation refreshed the server's entitlements");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].state, "granted");
+        assert_eq!(items[0].listing_id, SKILL_LISTING);
+        assert_eq!(requests.iter().filter(|r| r.path == "/v1/marketplace/entitlements" && r.method == "GET").count(), 1);
+        assert_eq!(open_urls(&opener).len(), 2, "both Buy presses end on the hosted page");
+        let attempts = state.account.lock_attempts().await;
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0].purchase, skill());
+    }
+
+    fn open_urls(opener: &TestOpener) -> Vec<url::Url> {
+        opener.opened()
+    }
+
+    // The server is the only authority: a payment confirmation refreshes entitlements, and an
+    // empty entitlement list stays empty (nothing granted locally); a revoked read is shown as
+    // revoked, never as access.
+    #[tokio::test]
+    async fn paid_skill_confirmation_never_grants_without_the_server() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let stub = Stub::start(vec![
+            Reply::json(200, &open_session("cs_skill_1")),
+            Reply::json(200, &reading("cs_skill_1", "complete", "paid", None)),
+            Reply::json(200, &entitlement_payload("revoked")),
+        ])
+        .await;
+        skill_settings(&paths, &stub.base);
+        let state = state_with(paths);
+        let opener = TestOpener::new();
+        let started = start_purchase(&state, &opener, skill()).await.unwrap();
+        let id = id_of(&started);
+        let confirmed = advance_purchase(&state, &opener, &id, false).await.unwrap();
+        assert_eq!(state_of(&confirmed), "confirmed");
+        let entitlements = format!("{}/v1", stub.base);
+        let (known, items, _) = state.marketplace.remembered_entitlements_at(&entitlements, Some("acct-test"), state.mono());
+        assert!(known);
+        assert_eq!(items[0].state, "revoked");
+        assert_ne!(items[0].state, "granted", "a revoked entitlement is never access");
+    }
+
+    #[tokio::test]
+    async fn paid_skill_checkout_maps_already_owned_and_conflict_refusals() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let stub = Stub::start(vec![
+            Reply::json(400, r#"{"error":{"code":"invalid_request","message":"the account already owns this skill"}}"#),
+            Reply::json(409, r#"{"error":{"code":"idempotency_conflict","message":"the client key was reused with a different checkout"}}"#),
+            Reply::json(400, r#"{"error":{"code":"invalid_request","message":"the skill price does not match the server's listing"}}"#),
+        ])
+        .await;
+        skill_settings(&paths, &stub.base);
+        let state = state_with(paths);
+        let opener = TestOpener::new();
+
+        let owned = start_purchase(&state, &opener, skill()).await.unwrap_err();
+        assert_eq!(owned.code, "already_owned", "a server already-owned refusal has its own words");
+        assert_eq!(stub.requests().len(), 1);
+        let conflict = start_purchase(&state, &opener, skill()).await.unwrap_err();
+        assert_eq!(conflict.code, "protocol");
+        let mismatch = start_purchase(&state, &opener, skill()).await.unwrap_err();
+        assert_eq!(mismatch.code, "invalid_request");
+        let attempts = state.account.lock_attempts().await;
+        assert_eq!(attempts.len(), 3, "each refused attempt is closed and a new Buy starts a new one");
+        assert!(attempts.iter().all(|a| matches!(a.state, AttemptState::Refused { .. })));
+        assert_eq!(attempts[0].state, AttemptState::Refused { reason: "already_owned".into() });
+        assert!(opener.opened().is_empty(), "a refused checkout opens no page and grants nothing");
+    }
+
+    // Expired and failed skill checkouts close the persisted attempt so a fresh Buy starts a
+    // new checkout; a creating attempt resumes with its fixed key.
+    #[tokio::test]
+    async fn paid_skill_expired_failed_and_resume_states() {
+        let dir = TempDir::new();
+        let paths = dir.paths();
+        let stub = Stub::start(vec![
+            Reply::json(200, &open_session("cs_skill_1")),
+            Reply::json(200, &reading("cs_skill_1", "expired", "unpaid", None)),
+            Reply::json(200, &open_session("cs_skill_2")),
+            Reply::json(200, &reading("cs_skill_2", "complete", "unpaid", Some("requires_payment_method"))),
+            Reply::json(200, &open_session("cs_skill_3")),
+        ])
+        .await;
+        skill_settings(&paths, &stub.base);
+        let state = state_with(paths);
+        let opener = TestOpener::new();
+
+        let first = start_purchase(&state, &opener, skill()).await.unwrap();
+        let first_id = id_of(&first);
+        let expired = advance_purchase(&state, &opener, &first_id, false).await.unwrap();
+        assert_eq!(state_of(&expired), "expired");
+        assert_eq!(serde_json::to_value(&expired).unwrap()["session_id"], "cs_skill_1");
+
+        let second = start_purchase(&state, &opener, skill()).await.unwrap();
+        assert_ne!(id_of(&second), first_id);
+        let second_id = id_of(&second);
+        let failed = advance_purchase(&state, &opener, &second_id, false).await.unwrap();
+        assert_eq!(state_of(&failed), "failed");
+        assert_eq!(serde_json::to_value(&failed).unwrap()["session_id"], "cs_skill_2");
+
+        let third = start_purchase(&state, &opener, skill()).await.unwrap();
+        assert_ne!(id_of(&third), second_id);
+        assert_eq!(state_of(&third), "awaiting_payment");
+
+        let attempts = state.account.lock_attempts().await;
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].state, AttemptState::Expired { session_id: "cs_skill_1".into() });
+        assert_eq!(attempts[1].state, AttemptState::Failed { session_id: "cs_skill_2".into() });
+        assert_eq!(
+            attempts[2].state,
+            AttemptState::AwaitingPayment {
+                session_id: "cs_skill_3".into(),
+                checkout_url: "https://checkout.pay.buddy.app/c/cs_skill_3".into(),
+                expires_at: Some(1_900_000_000),
+            }
+        );
     }
 
     // A closed `Failed` attempt is part of the purchase record: a restart reads it back as
