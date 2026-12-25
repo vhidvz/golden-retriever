@@ -27,6 +27,10 @@ AGES = {
                head=1.03, muzzle=0.93, ear=1.02, eye=1.02, tail=0.90, plume=0.74, coat=0.4),
     1.00: dict(leg=1.0, girth=1.0, paw=1.0, long=1.0, deep=1.0, wide=1.0, neck=1.0,
                head=1.0, muzzle=1.0, ear=1.0, eye=1.0, tail=1.0, plume=1.0, coat=0.0),
+    # Old age keeps the grown height and adds the heavier trunk, softer ears and lower tail of a
+    # senior dog; the grey muzzle comes from age_body.grey_muzzle.
+    1.35: dict(leg=0.98, girth=1.03, paw=1.0, long=1.0, deep=1.03, wide=1.04, neck=0.97,
+               head=1.0, muzzle=1.0, ear=1.04, eye=0.98, tail=0.97, plume=0.94, coat=0.0),
 }
 NEWBORN_SCALE = 0.45  # the core's rule: standing height = 0.45 + 0.55 x growth of the adult's
 
@@ -104,12 +108,13 @@ def _weld(co):
     return first, inverse.ravel()
 
 
-def shape(body, armature, growth, adult_height, eyes):
+def shape(body, armature, growth, adult_height, eyes, old=False):
     """Reshape the body and the rig to an age. `eyes` are the painted eyes' centres and half
-    widths. Returns the new standing height."""
-    if growth >= 0.999:
+    widths. Returns the new standing height. `old` applies the senior proportions at the grown
+    height instead of scaling an age below adult size."""
+    if growth >= 0.999 and not old:
         return adult_height
-    p = proportions(growth)
+    p = proportions(1.35 if old else growth)
     scale = _scales(p)
     bones = armature.data.bones
     old = {b.name: np.array(b.head_local) for b in bones}
@@ -170,7 +175,7 @@ def shape(body, armature, growth, adult_height, eyes):
     # Down onto the ground, then to the standing height the core gives this age.
     floor = np.percentile(moved[:, 2], 0.02)
     tall = moved[:, 2].max() - floor
-    target = adult_height * (NEWBORN_SCALE + (1 - NEWBORN_SCALE) * growth)
+    target = adult_height if old else adult_height * (NEWBORN_SCALE + (1 - NEWBORN_SCALE) * growth)
     size = target / tall
     shift = np.array([0.0, 0.0, -floor])
     moved = (moved + shift) * size
@@ -192,28 +197,77 @@ def shape(body, armature, growth, adult_height, eyes):
     return target
 
 
-def colour(body, growth):
+def colour(body, growth, old=False):
     """A young coat is lighter and softer than the grown dog's gold, and just as warm: pulled
-    toward grey or cream paint, he looks lifeless."""
+    toward grey or cream paint, he looks lifeless. Old age greys the muzzle and the area around
+    the eyes through a vertex mask, leaving the golden coat underneath."""
     tree = body.data.materials[0].node_tree
     shader = next(n for n in tree.nodes if n.type == "BSDF_PRINCIPLED")
     socket = shader.inputs["Base Color"]
     young = 1 - min(1.0, max(0.0, (growth - 0.12) / 0.75))
-    if not socket.links or young <= 0:
-        return
-    tint = tree.nodes.new("ShaderNodeHueSaturation")
-    tint.inputs["Saturation"].default_value = 1 - 0.16 * young
-    tint.inputs["Value"].default_value = 1 + 0.10 * young
-    tint.inputs["Hue"].default_value = 0.5 + 0.012 * young
-    tree.links.new(socket.links[0].from_socket, tint.inputs["Color"])
-    tree.links.new(tint.outputs["Color"], socket)
-    normal = next((n for n in tree.nodes if n.type == "NORMAL_MAP"), None)
-    if normal is not None:
-        strength = normal.inputs["Strength"]
-        soft = tree.nodes.new("ShaderNodeMath")  # over the eyelids' own say, when there are lids
-        soft.operation = "MULTIPLY"
-        soft.inputs[0].default_value = strength.default_value
-        soft.inputs[1].default_value = 1 - 0.35 * young
-        if strength.links:
-            tree.links.new(strength.links[0].from_socket, soft.inputs[0])
-        tree.links.new(soft.outputs[0], strength)
+    if socket.links and young > 0:
+        tint = tree.nodes.new("ShaderNodeHueSaturation")
+        tint.inputs["Saturation"].default_value = 1 - 0.16 * young
+        tint.inputs["Value"].default_value = 1 + 0.10 * young
+        tint.inputs["Hue"].default_value = 0.5 + 0.012 * young
+        tree.links.new(socket.links[0].from_socket, tint.inputs["Color"])
+        tree.links.new(tint.outputs["Color"], socket)
+        normal = next((n for n in tree.nodes if n.type == "NORMAL_MAP"), None)
+        if normal is not None:
+            strength = normal.inputs["Strength"]
+            soft = tree.nodes.new("ShaderNodeMath")  # over the eyelids' own say, when there are lids
+            soft.operation = "MULTIPLY"
+            soft.inputs[0].default_value = strength.default_value
+            soft.inputs[1].default_value = 1 - 0.35 * young
+            if strength.links:
+                tree.links.new(strength.links[0].from_socket, soft.inputs[0])
+            tree.links.new(soft.outputs[0], strength)
+    if old:
+        _grey_muzzle(body, tree, socket)
+
+
+def _grey_muzzle(body, tree, socket):
+    """Paint a grey mask over the snout and around the eyes and mix it into the base colour."""
+    count = len(body.data.vertices)
+    co = np.empty(count * 3)
+    body.data.vertices.foreach_get("co", co)
+    co = co.reshape(-1, 3)
+    head_groups = {g.index for g in body.vertex_groups if g.name == "head" or g.name.startswith("jaw")}
+    head = np.zeros(count)
+    for vertex in body.data.vertices:
+        for group in vertex.groups:
+            if group.group in head_groups:
+                head[vertex.index] += group.weight
+    mask = np.zeros(count)
+    front = head > 0.35
+    if front.any():
+        ys = co[front, 1]
+        y_high = float(np.percentile(ys, 99.5))
+        y_low = float(np.percentile(ys, 5))
+        span = max(y_high - y_low, 1e-4)
+        # The snout is the front part of the head; the fade reaches back toward the eyes.
+        forward = np.clip((co[:, 1] - (y_high - 0.30 * span)) / (0.16 * span), 0, 1)
+        forward = forward * forward * (3 - 2 * forward)
+        mask = forward * np.clip(head, 0, 1)
+        # A little grey around the eyes, symmetric on both sides of the head.
+        z = co[:, 2]
+        eyes_z = float(np.percentile(z[front], 72))
+        near_eyes = np.exp(-((z - eyes_z) / (0.035 * span * 4)) ** 2) * head
+        mask = np.maximum(mask, 0.65 * near_eyes * (co[:, 1] > y_high - 0.55 * span))
+    attribute = body.data.color_attributes.get("old_grey")
+    if attribute is None:
+        attribute = body.data.color_attributes.new(name="old_grey", type="FLOAT_COLOR", domain="POINT")
+    values = np.ones((count, 4), dtype=np.float32)
+    values[:, 0] = values[:, 1] = values[:, 2] = mask
+    attribute.data.foreach_set("color", values.ravel())
+    node = tree.nodes.new("ShaderNodeAttribute")
+    node.attribute_name = "old_grey"
+    separate = tree.nodes.new("ShaderNodeSeparateColor")
+    tree.links.new(node.outputs["Color"], separate.inputs["Color"])
+    mix = tree.nodes.new("ShaderNodeMixRGB")
+    mix.blend_type = "MIX"
+    mix.inputs["Color2"].default_value = (0.56, 0.52, 0.48, 1.0)
+    tree.links.new(separate.outputs["Red"], mix.inputs["Fac"])
+    if socket.links:
+        tree.links.new(socket.links[0].from_socket, mix.inputs["Color1"])
+        tree.links.new(mix.outputs["Color"], socket)

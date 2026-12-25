@@ -88,11 +88,16 @@ export function setFor(
   manifest: Manifest,
   growth: number,
   previous: AssetSet | null,
+  old = false,
 ): AssetSet {
-  if (previous !== null && Math.abs(previous.growth - growth) <= GROWTH_TOLERANCE) {
+  if (
+    previous !== null &&
+    Boolean(previous.old) === old &&
+    Math.abs(previous.growth - growth) <= GROWTH_TOLERANCE
+  ) {
     return previous;
   }
-  return chooseSet(manifest, growth);
+  return chooseSet(manifest, growth, old);
 }
 
 /** The frames one set contributes for its shot, or [] when the set lacks the clip. */

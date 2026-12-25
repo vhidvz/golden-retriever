@@ -116,6 +116,7 @@ def parse_args(argv):
     parser.add_argument("--clips", default=None,
                         help="comma-separated clip names to bake from the poses file")
     parser.add_argument("--stage", type=float, default=None, help="growth override, 0..1")
+    parser.add_argument("--old", action="store_true", help="write the senior set manifest (id -old, old: true)")
     parser.add_argument("--fps", type=float, default=None, help="override each clip's rate")
     parser.add_argument("--frames", type=int, default=None, help="override each clip's count")
     parser.add_argument("--adult-height", type=int, default=672,
@@ -617,7 +618,7 @@ def bake(args):
         manifest_clips.append(_manifest_clip(clip, fps, count))
 
     manifest = {
-        "id": f"g{int(round(growth * 100)):03d}",
+        "id": f"g{int(round(growth * 100)):03d}" + ("-old" if args.old else ""),
         "growth": growth,
         "bake_height_px": round(bake_height_px, 3),
         "frame": {"width": res_x, "height": res_y},
@@ -625,6 +626,8 @@ def bake(args):
         "complete": False,
         "clips": manifest_clips,
     }
+    if args.old:
+        manifest["old"] = True
     # The recorder and the checker rely on this: the manifest exists first, claiming no more
     # than the frames that are about to be written, and turns complete only at the end.
     _write_manifest(args.out, manifest)

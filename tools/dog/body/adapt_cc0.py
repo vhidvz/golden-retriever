@@ -28,6 +28,7 @@ ap.add_argument("--model", required=True)
 ap.add_argument("--out", required=True)
 ap.add_argument("--bone-map", required=True)
 ap.add_argument("--growth", type=float, default=1.0, help="0 newborn .. 1 adult")
+ap.add_argument("--old", action="store_true", help="bake the senior body at grown height with a grey muzzle")
 a = ap.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else sys.argv[1:])
 
 bpy.ops.wm.read_factory_settings(use_empty=True)
@@ -103,8 +104,8 @@ import mouth  # noqa: E402
 adult_height = max_z - min_z
 eyes = eyelids.add(body, armature)
 jaw_axis = mouth.add(body, armature)
-height = age_body.shape(body, armature, a.growth, adult_height, eyes)
-age_body.colour(body, a.growth)
+height = age_body.shape(body, armature, a.growth, adult_height, eyes, old=a.old)
+age_body.colour(body, a.growth, old=a.old)
 paws = [armature.data.bones[n].head_local for n in ("frontFoot.L", "frontFoot.R")]
 
 body.parent = armature

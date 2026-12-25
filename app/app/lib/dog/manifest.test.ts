@@ -34,6 +34,13 @@ describe("chooseSet", () => {
   it("falls back to the nearest set outside the tolerance rather than throwing", () => {
     expect(chooseSet(FIXTURE, 0.45).id).toBe("g09"); // both sets are 0.45 away; newer wins
   });
+
+  it("chooses the old-age set only in the mature stage and keeps the adult set otherwise", () => {
+    const old = { ...SET_G09, id: "g100-old", old: true };
+    const manifest = { version: 1 as const, sets: [SET_G00, SET_G09, old] };
+    expect(chooseSet(manifest, 1.0, false).id).toBe("g09");
+    expect(chooseSet(manifest, 1.0, true).id).toBe("g100-old");
+  });
 });
 
 describe("clipByName", () => {

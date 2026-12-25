@@ -26,6 +26,7 @@ model="$root/assets/dog/cc0/golden-retriever-rigged.glb"
 # growth : standing height in pixels, 420 x (0.45 + 0.55 x growth). They stand for about three
 # weeks, twelve weeks, five and a half months, and the grown dog; manifest.ts picks the nearest.
 ages=("0.12:217" "0.40:281" "0.70:351" "1.00:420")
+old="1.0:420:g100-old:--old"
 
 stop="$root/$build/STOP"
 if [ "${1:-}" = "--stop" ]; then
@@ -43,24 +44,28 @@ run_blender() {
 }
 
 prepare() {
-  local growth="$1" name="$2" source fresh=1
+  local growth="$1" name="$2" oldflag="${3:-}" source fresh=1
   # A saved .blend differs byte for byte every time, and the bake's resume key covers it: the
   # body is rebuilt only when something it is made from is newer.
   for source in "$model" tools/dog/body/{adapt_cc0,age_body,eyelids,mouth}.py; do
     [ "$build/$name.json" -nt "$source" ] || fresh=0
   done
+  local extra=()
+  [ "$oldflag" = "--old" ] && extra=(--old)
   [ "$fresh" = 1 ] || run_blender --python-exit-code 1 --python tools/dog/body/adapt_cc0.py -- \
-    --model "$model" --out "$build/$name.blend" --bone-map "$build/$name.json" --growth "$growth"
+    --model "$model" --out "$build/$name.blend" --bone-map "$build/$name.json" --growth "$growth" "${extra[@]}"
   (cd app && pnpm exec tsx ../tools/dog/record.ts --all --growth "$growth" \
     --out "../$build/poses_$name.json")
 }
 
 bake_age() {
-  local height="$1" name="$2" clips="$3" part="$4"
+  local height="$1" name="$2" clips="$3" part="$4" oldflag="${5:-}"
+  local extra=()
+  [ "$oldflag" = "--old" ] && extra=(--old)
   run_blender --python-exit-code 1 --python tools/dog/bake.py -- \
     --poses "$build/poses_$name.json" --out "$build/sets/$name-$part" \
     --model "$build/$name.blend" --bone-map "$build/$name.json" \
-    --clips "$clips" --adult-height "$height" --engine eevee --samples 8 --resume --stop-file "$stop" && return
+    --clips "$clips" --adult-height "$height" --engine eevee --samples 8 --resume --stop-file "$stop" "${extra[@]}" && return
   # 255 keeps xargs from starting the next part of a bake that was asked to stop.
   [ -e "$stop" ] && return 255
   return 1
@@ -68,6 +73,8 @@ bake_age() {
 
 sets=()
 for age in "${ages[@]}"; do sets+=("$(tag "${age%%:*}")"); done
+old_growth="${old%%:*}"; old_rest="${old#*:}"; old_height="${old_rest%%:*}"; old_name="${old_rest#*:}"; old_name="${old_name%%:*}"; old_flag="${old##*:}"
+sets+=("$old_name")
 
 if [ "${1:-}" != "--install-only" ]; then
   [ -f "$model" ] || tools/dog/body/fetch_cc0.sh
@@ -76,6 +83,7 @@ if [ "${1:-}" != "--install-only" ]; then
   for age in "${ages[@]}"; do
     prepare "${age%%:*}" "$(tag "${age%%:*}")"
   done
+  prepare "$old_growth" "$old_name" "$old_flag"
   # Two halves per age, so that two renders keep each other company to the end.
   names="$(cd app && pnpm exec tsx -e 'import("./app/lib/dog/catalog.ts").then((m) => {
     const clips = Object.values(m.CLIPS).sort((a, b) => b.seconds * b.fps - a.seconds * a.fps);
@@ -88,9 +96,13 @@ if [ "${1:-}" != "--install-only" ]; then
   export -f run_blender bake_age
   for age in "${ages[@]}"; do
     for part in 0 1; do
-      printf '%s\0%s\0%s\0%s\0' "${age##*:}" "$(tag "${age%%:*}")" "${halves[$part]}" "$part"
+      printf '%s\0%s\0%s\0%s\0\0' "${age##*:}" "$(tag "${age%%:*}")" "${halves[$part]}" "$part"
     done
-  done | xargs -0 -n 4 -P "${JOBS:-1}" bash -c 'bake_age "$@"' _
+  done > "$build/bake-jobs"
+  for part in 0 1; do
+    printf '%s\0%s\0%s\0%s\0%s\0' "$old_height" "$old_name" "${halves[$part]}" "$part" "$old_flag" >> "$build/bake-jobs"
+  done
+  xargs -0 -n 5 -P "${JOBS:-1}" bash -c 'bake_age "$@"' _ < "$build/bake-jobs"
   for name in "${sets[@]}"; do
     node tools/dog/merge.mjs --set "$build/sets/$name-0" --set "$build/sets/$name-1" \
       --out "$build/sets/$name"

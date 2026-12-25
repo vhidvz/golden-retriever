@@ -24,6 +24,8 @@ export interface AssetSet {
   frame: { width: number; height: number };
   ground: number; // 0..1: where the paws sit in the frame
   complete: boolean;
+  /** An old-age set (grey muzzle, heavier gait), selected only in the mature stage. */
+  old?: boolean;
   clips: ClipInfo[];
 }
 

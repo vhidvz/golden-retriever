@@ -488,7 +488,7 @@ function draw(now: number): void {
   const oldSet = set;
   let setChanged = false;
   if (manifest !== null) {
-    const next = setFor(manifest, s.growth, set);
+    const next = setFor(manifest, s.growth, set, s.stage === "mature");
     if (set === null) {
       set = next;
     } else if (next !== set) {

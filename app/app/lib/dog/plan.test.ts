@@ -114,6 +114,14 @@ describe("setFor", () => {
   it("chooses the nearest set when there is no previous set", () => {
     expect(setFor(manifest, 0.9, null).id).toBe("g09");
   });
+
+  it("switches to the old-age set only when the mature flag is on", () => {
+    const old = { ...SET_G09, id: "g100-old", old: true };
+    const withOld: Manifest = { version: 1, sets: [SET_G00, SET_G09, old] };
+    expect(setFor(withOld, 1.0, SET_G09, false).id).toBe("g09");
+    expect(setFor(withOld, 1.0, SET_G09, true).id).toBe("g100-old");
+    expect(setFor(withOld, 1.0, old, false).id).toBe("g09");
+  });
 });
 
 describe("framesAhead", () => {

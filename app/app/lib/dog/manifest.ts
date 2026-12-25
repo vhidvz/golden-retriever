@@ -151,10 +151,11 @@ function parseSet(value: unknown, path: string): AssetSet {
     max: 1,
   });
   const complete = boolean(raw.complete, `${path}.complete`);
+  const old = raw.old === undefined ? false : boolean(raw.old, `${path}.old`);
   const clips = array(raw.clips, `${path}.clips`).map((clip, index) =>
     parseClip(clip, `${path}.clips[${index}]`),
   );
-  return { id, growth, bake_height_px: bakeHeight, frame, ground, complete, clips };
+  return { id, growth, bake_height_px: bakeHeight, frame, ground, complete, old, clips };
 }
 
 /**
@@ -182,9 +183,12 @@ export function parseManifest(json: unknown): Manifest {
  * newer (higher-growth) set, so a boundary never flickers. Outside GROWTH_TOLERANCE the nearest
  * set is still returned; an unknown growth never throws.
  */
-export function chooseSet(manifest: Manifest, growth: number): AssetSet {
-  const complete = manifest.sets.filter((set) => set.complete);
-  const candidates = complete.length > 0 ? complete : manifest.sets;
+export function chooseSet(manifest: Manifest, growth: number, old = false): AssetSet {
+  const nonOld = manifest.sets.filter((set) => !set.old);
+  const oldSets = manifest.sets.filter((set) => set.old);
+  const pool = old ? (oldSets.length > 0 ? oldSets : manifest.sets) : nonOld.length > 0 ? nonOld : manifest.sets;
+  const complete = pool.filter((set) => set.complete);
+  const candidates = complete.length > 0 ? complete : pool;
   const first = candidates[0];
   if (first === undefined) throw new ManifestError("manifest.sets must contain at least one set");
   let best = first;
