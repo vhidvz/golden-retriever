@@ -149,6 +149,11 @@ pub trait Platform: Send + Sync {
     fn capture_screen(&self) -> Result<capture::ScreenFrame, String>;
     fn capture_camera(&self) -> Result<capture::CameraFrame, String>;
     fn foreground(&self) -> Option<capture::Foreground>;
+    /// The current pointer position in screen pixels, when the platform can read it.
+    /// `None` means "cannot tell", never "did not move".
+    fn pointer_position(&self) -> Option<(i32, i32)> {
+        None
+    }
     /// The focused application's name only, for the habit engine.
     fn focus_app(&self) -> Option<String> {
         self.foreground().map(|foreground| foreground.app)
@@ -223,6 +228,9 @@ impl Platform for RealPlatform {
     }
     fn foreground(&self) -> Option<capture::Foreground> {
         capture::foreground()
+    }
+    fn pointer_position(&self) -> Option<(i32, i32)> {
+        input::pointer_position()
     }
     fn focus_app(&self) -> Option<String> {
         capture::focus_app()

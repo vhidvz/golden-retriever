@@ -1165,6 +1165,7 @@ export const en = {
       action_failed: "One of the actions failed.",
       no_progress: "The screen did not change; he stopped.",
       round_limit: "He did not finish within the rounds and stopped.",
+      mouse_moved: "You moved the mouse, so he stopped.",
       model_failed: "The model did not answer.",
       transcription_failed: "The speech could not be transcribed.",
       no_pending_approval: "There is no plan waiting for approval.",

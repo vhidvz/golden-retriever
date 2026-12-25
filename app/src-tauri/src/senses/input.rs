@@ -77,6 +77,12 @@ fn sleep_cancellable(ms: u64, cancel: &(dyn Fn() -> bool + Send + Sync)) -> Resu
     Ok(())
 }
 
+/// The current pointer position, or `None` where the platform cannot read it.
+pub fn pointer_position() -> Option<(i32, i32)> {
+    let enigo = Enigo::new(&Settings::default()).ok()?;
+    enigo.location().ok()
+}
+
 /// Releases modifiers and mouse buttons. Called on stop, on every error path and at task end.
 pub fn release_all() {
     let Ok(mut enigo) = Enigo::new(&Settings::default()) else { return };

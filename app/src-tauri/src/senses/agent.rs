@@ -18,7 +18,8 @@ use gateway_models::ChatMessage;
 use serde_json::json;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
 
@@ -35,6 +36,53 @@ fn hash_text(text: &str) -> u64 {
     let mut hasher = DefaultHasher::new();
     text.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Where an action leaves the pointer, when it moves it. `None` for actions that leave the
+/// pointer where it was (typing, keys, scrolling without a position, waiting).
+fn pointer_target(action: &DesktopAction) -> Option<(i32, i32)> {
+    match action {
+        DesktopAction::Move { x, y }
+        | DesktopAction::Click { x, y, .. }
+        | DesktopAction::DoubleClick { x, y }
+        | DesktopAction::RightClick { x, y } => Some((*x as i32, *y as i32)),
+        DesktopAction::Drag { to_x, to_y, .. } => Some((*to_x as i32, *to_y as i32)),
+        DesktopAction::Scroll { x: Some(x), y: Some(y), .. } => Some((*x as i32, *y as i32)),
+        _ => None,
+    }
+}
+
+/// Tracks the pointer the agent itself has left behind. When the person moves the mouse
+/// during a task, the position differs and the task stops (roadmap: physical-takeover
+/// behaviour without a low-level hook). An unreadable pointer is never treated as a move.
+struct PointerTrack {
+    expected: Mutex<Option<(i32, i32)>>,
+}
+
+impl PointerTrack {
+    fn start(platform: &dyn Platform) -> Self {
+        Self { expected: Mutex::new(platform.pointer_position()) }
+    }
+
+    fn reset(&self, platform: &dyn Platform) {
+        *self.expected.lock().unwrap_or_else(|p| p.into_inner()) = platform.pointer_position();
+    }
+
+    fn after_action(&self, action: &DesktopAction) {
+        let mut expected = self.expected.lock().unwrap_or_else(|p| p.into_inner());
+        if expected.is_some()
+            && let Some(target) = pointer_target(action)
+        {
+            *expected = Some(target);
+        }
+    }
+
+    fn moved(&self, platform: &dyn Platform) -> bool {
+        let expected = *self.expected.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(expected) = expected else { return false };
+        let Some(actual) = platform.pointer_position() else { return false };
+        (actual.0 - expected.0).abs() > 1 || (actual.1 - expected.1).abs() > 1
+    }
 }
 
 async fn sleep_cancellable(ms: u64, cancel: &(dyn Fn() -> bool + Send + Sync)) -> bool {
@@ -189,6 +237,7 @@ fn outcome_code(state: AgentState, error: &Option<String>) -> &'static str {
             "round_limit" => "round_limit",
             "unknown_model" => "unknown_model",
             "spending_ceiling" => "spending_ceiling",
+            "mouse_moved" => "mouse_moved",
             _ => "model_failed",
         };
     }
@@ -262,6 +311,7 @@ async fn run_inner(
     if app.is_some() {
         tokio::time::sleep(Duration::from_millis(150)).await;
     }
+    let pointer = PointerTrack::start(platform.as_ref());
     let mut rounds = 0;
     let mut actions_run = 0usize;
     let mut history: Vec<String> = Vec::new();
@@ -283,6 +333,9 @@ async fn run_inner(
         }
         if !settings.senses.screen {
             return (AgentState::Error, Some("screen_sense_off".into()), rounds, actions_run);
+        }
+        if pointer.moved(platform.as_ref()) {
+            return (AgentState::Stopped, Some("mouse_moved".into()), rounds, actions_run);
         }
         let screen = match platform.capture_screen() {
             Ok(frame) => frame,
@@ -339,6 +392,9 @@ async fn run_inner(
                     return (AgentState::Error, Some(failure.code), rounds, actions_run);
                 }
             };
+            if pointer.moved(platform.as_ref()) {
+                return (AgentState::Stopped, Some("mouse_moved".into()), rounds, actions_run);
+            }
             match plan::validate_plan(&text, screen.image_width, screen.image_height, screen.screen_width, screen.screen_height) {
                 Ok(parsed) => {
                     plan = Some(parsed);
@@ -372,17 +428,28 @@ async fn run_inner(
             if app.is_some() {
                 tokio::time::sleep(Duration::from_millis(120)).await;
             }
+            // The person's approval click may have moved the pointer; the agent starts its
+            // own pointer watch from where it is now.
+            pointer.reset(platform.as_ref());
         }
         host.set_state(task_id, AgentState::Executing);
         let mut done_say: Option<String> = None;
         let mut ask_question: Option<String> = None;
         let mut stopped = false;
+        let mouse_moved = AtomicBool::new(false);
         let cancel_check = || {
             if cancel.is_stopped() {
                 return true;
             }
             let settings = state.life.settings();
-            settings.privacy_mode || !settings.desktop_control || !settings.senses.screen
+            if settings.privacy_mode || !settings.desktop_control || !settings.senses.screen {
+                return true;
+            }
+            if pointer.moved(platform.as_ref()) {
+                mouse_moved.store(true, Ordering::SeqCst);
+                return true;
+            }
+            false
         };
         for action in &plan.actions {
             if cancel_check() {
@@ -447,12 +514,16 @@ async fn run_inner(
                     }
                     if let Err(error) = platform.execute(action, &cancel_check) {
                         if error == "stopped" || cancel_check() {
+                            if mouse_moved.load(Ordering::SeqCst) {
+                                return (AgentState::Stopped, Some("mouse_moved".into()), rounds, actions_run);
+                            }
                             stopped = true;
                             break;
                         }
                         warning!("desktop action failed: {error}");
                         return (AgentState::Error, Some("action_failed".into()), rounds, actions_run);
                     }
+                    pointer.after_action(action);
                     actions_run += 1;
                     if changing {
                         rewind.changed = true;
@@ -487,6 +558,9 @@ async fn run_inner(
             return (AgentState::Done, None, rounds, actions_run);
         }
         if stopped {
+            if mouse_moved.load(Ordering::SeqCst) {
+                return (AgentState::Stopped, Some("mouse_moved".into()), rounds, actions_run);
+            }
             return (AgentState::Stopped, None, rounds, actions_run);
         }
         if let Some(say) = done_say {
@@ -544,6 +618,9 @@ mod tests {
         focused_reads: AtomicUsize,
         set_calls: Mutex<Vec<(crate::senses::accessibility::ControlTarget, String)>>,
         focus_calls: Mutex<Vec<(String, String)>>,
+        pointer: Mutex<Option<(i32, i32)>>,
+        /// When set, the person moves the pointer right after the next synthetic action.
+        person_move_after_action: Mutex<Option<(i32, i32)>>,
     }
 
     impl FakePlatform {
@@ -557,6 +634,8 @@ mod tests {
                 focused_reads: AtomicUsize::new(0),
                 set_calls: Mutex::new(Vec::new()),
                 focus_calls: Mutex::new(Vec::new()),
+                pointer: Mutex::new(Some((0, 0))),
+                person_move_after_action: Mutex::new(None),
             })
         }
         fn actions(&self) -> Vec<DesktopAction> {
@@ -574,11 +653,31 @@ mod tests {
         fn foreground(&self) -> Option<Foreground> {
             self.foreground.lock().unwrap_or_else(|p| p.into_inner()).clone()
         }
+        fn pointer_position(&self) -> Option<(i32, i32)> {
+            *self.pointer.lock().unwrap_or_else(|p| p.into_inner())
+        }
         fn execute(&self, action: &DesktopAction, cancel: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), String> {
             if cancel() {
                 return Err("stopped".into());
             }
             self.actions.lock().unwrap_or_else(|p| p.into_inner()).push(action.clone());
+            let target = match action {
+                DesktopAction::Move { x, y }
+                | DesktopAction::Click { x, y, .. }
+                | DesktopAction::DoubleClick { x, y }
+                | DesktopAction::RightClick { x, y } => Some((*x as i32, *y as i32)),
+                DesktopAction::Drag { to_x, to_y, .. } => Some((*to_x as i32, *to_y as i32)),
+                DesktopAction::Scroll { x: Some(x), y: Some(y), .. } => Some((*x as i32, *y as i32)),
+                _ => None,
+            };
+            if let Some(target) = target {
+                *self.pointer.lock().unwrap_or_else(|p| p.into_inner()) = Some(target);
+            }
+            let person = *self.person_move_after_action.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(person) = person {
+                *self.person_move_after_action.lock().unwrap_or_else(|p| p.into_inner()) = None;
+                *self.pointer.lock().unwrap_or_else(|p| p.into_inner()) = Some(person);
+            }
             Ok(())
         }
         fn release(&self) {
@@ -680,6 +779,28 @@ mod tests {
         assert!(first["messages"][0]["content"].as_str().unwrap().contains("Image: 100x100 px; screen: 100x100 px."));
         let second: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
         assert!(second["messages"][0]["content"].as_str().unwrap().contains("Previous rounds:"));
+    }
+
+    #[tokio::test]
+    async fn moving_the_mouse_stops_the_task_before_its_next_action() {
+        let stub = Stub::start(vec![chat_reply(
+            r#"{"say":"Click two","actions":[{"action":"click","x":50,"y":50},{"action":"click","x":60,"y":60},{"action":"done"}]}"#,
+        )])
+        .await;
+        let platform = FakePlatform::new("gnome-text-editor", "notes.txt");
+        *platform.person_move_after_action.lock().unwrap_or_else(|p| p.into_inner()) = Some((90, 90));
+        let (_dir, state) = state_with(Arc::clone(&platform), &stub.base);
+        let (task_id, cancel) = state.senses.begin_task().unwrap();
+        let state_run = Arc::clone(&state);
+        let handle = tokio::spawn(async move { run_task(state_run, "click both".into(), task_id, cancel, None).await });
+        wait_for_state(&state.senses, AgentState::AwaitingApproval).await;
+        assert!(state.senses.approve());
+        handle.await.unwrap();
+
+        let runtime = state.senses.runtime_view();
+        assert_eq!(runtime.state, AgentState::Stopped);
+        assert_eq!(runtime.last_error.as_deref(), Some("mouse_moved"));
+        assert_eq!(platform.actions().len(), 1, "the second action never ran after the person moved the mouse");
     }
 
     #[tokio::test]

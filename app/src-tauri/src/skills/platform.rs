@@ -63,10 +63,15 @@ pub fn find_app(wanted: &str) -> Option<Launcher> {
 
 /// The same lookup with explicit folders, so a test never reads the machine's applications.
 pub fn find_app_in(wanted: &str, dirs: &[PathBuf]) -> Option<Launcher> {
-    let mut wanted_text = normalise(wanted);
+    let original = normalise(wanted);
+    let mut wanted_texts = vec![original.clone()];
     for (persian, english) in PERSIAN_APP_WORDS {
-        if wanted_text.contains(&normalise(persian)) {
-            wanted_text = english.to_string();
+        if original.contains(&normalise(persian)) {
+            let rewritten = english.to_string();
+            if !wanted_texts.contains(&rewritten) {
+                wanted_texts.push(rewritten);
+            }
+            break;
         }
     }
     let all = launchers_in(dirs);
@@ -75,15 +80,35 @@ pub fn find_app_in(wanted: &str, dirs: &[PathBuf]) -> Option<Launcher> {
     if let Some(found) = all.iter().find(|l| l.path.file_stem().is_some_and(|stem| stem.to_string_lossy().to_lowercase() == id)) {
         return Some(found.clone());
     }
-    let words: Vec<&str> =
-        wanted_text.split(' ').filter(|word| !word.is_empty() && !matches!(*word, "the" | "app" | "application" | "برنامه")).collect();
-    if words.is_empty() {
+    best_launcher(&wanted_texts, &all)
+}
+
+/// The launcher that best fits any of the wording forms. The original person's word is tried
+/// alongside the English alias, so a program named only in Persian is still found.
+fn best_launcher(wanted_texts: &[String], all: &[Launcher]) -> Option<Launcher> {
+    let word_lists: Vec<Vec<&str>> = wanted_texts
+        .iter()
+        .map(|text| {
+            text.split(' ').filter(|word| !word.is_empty() && !matches!(*word, "the" | "app" | "application" | "برنامه")).collect()
+        })
+        .filter(|words: &Vec<&str>| !words.is_empty())
+        .collect();
+    if word_lists.is_empty() {
         return None;
     }
-    all.into_iter()
-        .filter(|launcher| words.iter().all(|word| launcher.searchable.split(' ').any(|part| part.starts_with(word))))
-        // An exact name beats a longer one that merely contains the word.
-        .min_by_key(|launcher| (normalise(&launcher.name) != wanted_text, launcher.name.len()))
+    all.iter()
+        .filter(|launcher| {
+            word_lists
+                .iter()
+                .any(|words| words.iter().all(|word| launcher.searchable.split(' ').any(|part| part.starts_with(word))))
+        })
+        // An exact name beats a longer one that merely contains the word; an exact match to
+        // the person's own words beats an exact match only through an alias.
+        .min_by_key(|launcher| {
+            let exact = wanted_texts.iter().position(|text| normalise(&launcher.name) == *text);
+            (exact.is_none(), exact.unwrap_or(usize::MAX), launcher.name.len())
+        })
+        .cloned()
 }
 
 fn launchers_in(dirs: &[PathBuf]) -> Vec<Launcher> {
@@ -361,6 +386,23 @@ mod tests {
         assert_eq!(find_app_in("browser", std::slice::from_ref(&dir)).unwrap().name, "Web Browser");
         assert!(find_app_in("hidden", std::slice::from_ref(&dir)).is_none(), "NoDisplay entries are not offered");
         assert!(find_app_in("nothing here", std::slice::from_ref(&dir)).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A launcher whose own displayed name is Persian is found by the Persian word itself,
+    /// not only by its English alias (status.md known gap, 2026-12-24).
+    #[cfg(unix)]
+    #[test]
+    fn an_app_whose_own_name_is_persian_is_found_by_that_word() {
+        let dir = temp("persian-launchers");
+        fs::write(
+            dir.join("calculator.desktop"),
+            "[Desktop Entry]\nType=Application\nName=ماشین حساب\nExec=gnome-calculator\n",
+        )
+        .unwrap();
+
+        let found = find_app_in("ماشین حساب", std::slice::from_ref(&dir)).expect("the Persian name itself matches");
+        assert_eq!(found.name, "ماشین حساب");
         let _ = fs::remove_dir_all(&dir);
     }
 

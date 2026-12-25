@@ -281,7 +281,10 @@ fn argv_for(
         return Err(SkillFailure::new("no_command", helper.name.clone()));
     }
     let source = helper.source.parent().unwrap_or(Path::new("."));
-    let program = resolve_program(source, &raw[0])?;
+    // Compare canonical paths on both sides: on Windows canonicalize adds a `\\?\` prefix
+    // that a plain manifest path does not carry, and a linked folder differs on Unix.
+    let source = source.canonicalize().unwrap_or_else(|_| source.to_path_buf());
+    let program = resolve_program(&source, &raw[0])?;
     let mut argv: Vec<String> = raw.iter().map(|word| substitute(word, values)).collect();
     argv[0] = program.to_string_lossy().into_owned();
     let cwd = match &helper.cwd {
@@ -586,6 +589,27 @@ mod tests {
         let error = run(&helper, &values, &Permissions::default()).unwrap_err();
         assert_eq!(error.code, "sandbox_unavailable");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_cwd_inside_the_helpers_own_folder_is_allowed_through_a_linked_path() {
+        // Windows canonicalize returns a `\\?\` path while the manifest folder is plain; a
+        // symlinked folder on Unix reproduces the same comparison (status.md hypothesis).
+        let real = sandbox("cwd-real");
+        fs::create_dir_all(real.join("sub")).unwrap();
+        let link = std::env::temp_dir().join(format!("gr-helpers-link-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let helper = manifest(&link, "echo", vec![echo_program(&real), "{word}"]);
+        let mut helper = helper;
+        helper.cwd = Some("sub".into());
+        let mut values = BTreeMap::new();
+        values.insert("word".into(), "x".into());
+        let preview = dry_run(&helper, &values, &Permissions::default()).expect("its own folder is allowed");
+        assert_eq!(Path::new(&preview.cwd).canonicalize().unwrap(), real.join("sub").canonicalize().unwrap());
+        let _ = fs::remove_dir_all(&link);
+        let _ = fs::remove_dir_all(&real);
     }
 
     #[test]

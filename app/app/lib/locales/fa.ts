@@ -1152,6 +1152,7 @@ export const fa: Dictionary = {
       action_failed: "اجرای یکی از کارها ناموفق بود.",
       no_progress: "صفحه تغییر نکرد؛ متوقف شد.",
       round_limit: "پس از چند دور به پایان نرسید؛ متوقف شد.",
+      mouse_moved: "ماوس را تکان دادید، پس متوقف شد.",
       model_failed: "مدل پاسخ نداد.",
       transcription_failed: "رونویسی گفتار ناموفق بود.",
       no_pending_approval: "برنامه‌ای برای تأیید نیست.",
