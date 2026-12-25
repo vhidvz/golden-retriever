@@ -5,6 +5,7 @@ members = [
     "crates/buddy-ai",
     "crates/buddy-identity",
     "crates/buddy-mcp",
+    "crates/buddy-runtime",
     "crates/buddy-usage",
     "crates/gateway-models",
     "crates/gateway-payments",
