@@ -17,9 +17,10 @@ use crate::error::CmdError;
 use crate::log::info;
 use anyhow::{Context, Result};
 use buddy_core::{Activity, Command, Settings, StateMsg};
+use serde::Serialize;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
-use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WebviewWindow, WebviewWindowBuilder};
+use tauri::{AppHandle, Manager, Monitor, PhysicalPosition, PhysicalSize, State, WebviewWindow, WebviewWindowBuilder};
 
 /// The strip's height in standing heights: a tail raised in a bow reaches 1.23 above the ground, and
 /// the paws nearest to the person come 0.08 below it.
@@ -263,6 +264,96 @@ pub fn remove(app: &AppHandle) {
     }
 }
 
+/// A monitor as the Settings page chooses from. `id` is stable across polls and launches:
+/// its platform name, or its work-area geometry when the platform gives no name.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MonitorOption {
+    pub id: String,
+    pub name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub primary: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Screen {
+    id: String,
+    name: Option<String>,
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    scale: f64,
+    primary: bool,
+}
+
+fn monitor_name(monitor: &Monitor) -> Option<String> {
+    monitor.name().filter(|name| !name.is_empty()).cloned()
+}
+
+fn monitor_id(monitor: &Monitor) -> String {
+    if let Some(name) = monitor_name(monitor) {
+        return format!("name:{name}");
+    }
+    let area = monitor.work_area();
+    format!("area:{}x{}@{},{}", area.size.width, area.size.height, area.position.x, area.position.y)
+}
+
+fn screen_from(monitor: &Monitor, primary: bool) -> Screen {
+    let area = monitor.work_area();
+    Screen { id: monitor_id(monitor), name: monitor_name(monitor), position: area.position, size: area.size, scale: monitor.scale_factor(), primary }
+}
+
+/// The monitors the app can see, with the effective main screen marked. Wayland names no
+/// primary monitor, so the current one (or the first) stands in as before.
+fn screens(app: &AppHandle, window: Option<&WebviewWindow>) -> Vec<Screen> {
+    let primary_monitor = app.primary_monitor().ok().flatten().or_else(|| window.and_then(|window| window.current_monitor().ok().flatten()));
+    let primary_id = primary_monitor.as_ref().map(monitor_id);
+    let mut monitors = app.available_monitors().unwrap_or_default();
+    if monitors.is_empty()
+        && let Some(primary) = &primary_monitor
+    {
+        monitors.push(primary.clone());
+    }
+    let mut list: Vec<Screen> = monitors
+        .iter()
+        .map(|monitor| {
+            let id = monitor_id(monitor);
+            let primary = primary_id.as_deref().is_some_and(|wanted| wanted == id);
+            screen_from(monitor, primary)
+        })
+        .collect();
+    if let Some(primary) = &primary_monitor
+        && !list.iter().any(|screen| Some(screen.id.as_str()) == primary_id.as_deref())
+    {
+        list.push(screen_from(primary, true));
+    }
+    list
+}
+
+/// The monitor the person picked, else the main screen, else the first one available. A
+/// chosen monitor that is gone falls back instead of failing, so unplugging it never breaks him.
+fn choose_screen<'a>(screens: &'a [Screen], wanted: &str) -> Option<&'a Screen> {
+    if !wanted.is_empty()
+        && let Some(chosen) = screens.iter().find(|screen| screen.id == wanted)
+    {
+        return Some(chosen);
+    }
+    screens.iter().find(|screen| screen.primary).or_else(|| screens.first())
+}
+
+/// The monitors the Settings page offers, in platform order.
+pub fn monitor_options(app: &AppHandle, window: Option<&WebviewWindow>) -> Vec<MonitorOption> {
+    screens(app, window)
+        .into_iter()
+        .map(|screen| MonitorOption {
+            id: screen.id,
+            name: screen.name,
+            width: screen.size.width,
+            height: screen.size.height,
+            primary: screen.primary,
+        })
+        .collect()
+}
+
 /// The strip in physical screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Strip {
@@ -303,17 +394,11 @@ pub async fn follow_displays(app: AppHandle) {
 }
 
 fn wanted_strip(app: &AppHandle, window: &WebviewWindow) -> Result<Strip> {
-    // Wayland names no primary monitor, and a hidden window has no current one.
-    let monitor = match window.primary_monitor()? {
-        Some(m) => m,
-        None => match window.current_monitor()? {
-            Some(m) => m,
-            None => window.available_monitors()?.into_iter().next().context("no monitor to live on")?,
-        },
-    };
-    let area = *monitor.work_area();
+    let list = screens(app, Some(window));
+    let wanted = app.state::<Arc<AppState>>().life.settings().dog_monitor;
+    let screen = choose_screen(&list, &wanted).context("no monitor to live on")?;
     let size_px = app.state::<Arc<AppState>>().life.status().state.size_px;
-    Ok(Strip::along(area.position, area.size, monitor.scale_factor(), size_px))
+    Ok(Strip::along(screen.position, screen.size, screen.scale, size_px))
 }
 
 pub fn place(app: &AppHandle) -> Result<()> {
@@ -360,6 +445,25 @@ mod tests {
         // The taskbar growing is a change; the same screen is none.
         assert_ne!(at(0, 0, 1920, 1040, 1.0), at(0, 0, 1920, 1000, 1.0));
         assert_eq!(at(0, 0, 1920, 1040, 1.0), at(0, 0, 1920, 1040, 1.0));
+    }
+
+    #[test]
+    fn the_chosen_monitor_wins_and_a_missing_one_falls_back_to_the_main_screen() {
+        let screen = |id: &str, x: i32, primary: bool| Screen {
+            id: id.into(),
+            name: Some(id.trim_start_matches("name:").into()),
+            position: PhysicalPosition::new(x, 0),
+            size: PhysicalSize::new(1920, 1080),
+            scale: 1.0,
+            primary,
+        };
+        let list = vec![screen("name:HDMI-1", 0, true), screen("name:DP-2", 1920, false)];
+        assert_eq!(choose_screen(&list, "name:DP-2").expect("the chosen screen").id, "name:DP-2");
+        assert_eq!(choose_screen(&list, "").expect("primary by default").id, "name:HDMI-1");
+        assert_eq!(choose_screen(&list, "name:GONE").expect("a stale choice falls back").id, "name:HDMI-1");
+        let no_primary = vec![screen("name:HDMI-1", 0, false), screen("name:DP-2", 1920, false)];
+        assert_eq!(choose_screen(&no_primary, "").expect("first screen when Wayland names none primary").id, "name:HDMI-1");
+        assert!(choose_screen(&[], "").is_none());
     }
 
     fn state(activity: Activity, x_frac: f64) -> StateMsg {

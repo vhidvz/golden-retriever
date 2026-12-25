@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, type Language, type SetupInfo } from "~/lib/api";
-import { fill, isolate } from "~/lib/i18n";
+import { api, type Language, type MonitorOption, type SetupInfo } from "~/lib/api";
+import { fill, formatNumber, isolate } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 const LANGUAGES: Array<{ code: Language; label: string }> = [
@@ -12,6 +12,8 @@ const LANGUAGES: Array<{ code: Language; label: string }> = [
 const { lang, t, setLanguage } = useI18n();
 const info = ref<SetupInfo | null>(null);
 const dogError = ref(false);
+const monitorError = ref(false);
+const monitors = computed(() => info.value?.monitors ?? []);
 
 /** The sentence for a known invalid reason; the raw reason code never reaches the person. */
 const paymentSetupDetail = computed(() => {
@@ -31,6 +33,28 @@ async function toggleDog(event: Event): Promise<void> {
     dogError.value = true;
     input.checked = info.value?.show_desktop_dog ?? !wanted;
   }
+}
+
+async function chooseMonitor(event: Event): Promise<void> {
+  const select = event.target as HTMLSelectElement;
+  const wanted = select.value;
+  monitorError.value = false;
+  try {
+    const saved = await api.setDogMonitor(wanted);
+    if (info.value) info.value.dog_monitor = saved;
+  } catch {
+    monitorError.value = true;
+    select.value = info.value?.dog_monitor ?? "";
+  }
+}
+
+function monitorLabel(monitor: MonitorOption, index: number): string {
+  if (monitor.name) return monitor.name;
+  return fill(t.value.settings.desktopDogMonitorDisplay, {
+    n: formatNumber(lang.value, index + 1),
+    width: formatNumber(lang.value, monitor.width),
+    height: formatNumber(lang.value, monitor.height),
+  });
 }
 
 onMounted(() => {
@@ -71,6 +95,16 @@ onMounted(() => {
       {{ t.settings.desktopDogShow }}
     </label>
     <p class="muted small">{{ t.settings.desktopDogHint }}</p>
+    <label v-if="monitors.length > 1" class="field-row">
+      <span>{{ t.settings.desktopDogMonitor }}</span>
+      <select :value="info.dog_monitor ?? ''" :aria-label="t.settings.desktopDogMonitor" @change="chooseMonitor">
+        <option value="">{{ t.settings.desktopDogMonitorPrimary }}</option>
+        <option v-for="(monitor, index) in monitors" :key="monitor.id" :value="monitor.id">
+          {{ monitorLabel(monitor, index) }}
+        </option>
+      </select>
+    </label>
+    <p v-if="monitorError" role="alert" class="warn small">{{ t.settings.desktopDogMonitorError }}</p>
     <p v-if="dogError" role="alert" class="warn small">{{ t.settings.desktopDogError }}</p>
     <p class="muted small">{{ t.settings.credits }}</p>
   </section>

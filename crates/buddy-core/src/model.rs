@@ -60,6 +60,10 @@ pub struct Settings {
     /// Draw him on the desktop: create and show the overlay window at launch (D-039). Off
     /// unless the person turns it back on; the panel and his life in it are unaffected.
     pub show_desktop_dog: bool,
+    /// Which monitor he lives on: empty means the primary screen, otherwise the stable screen
+    /// id the overlay builds (its name, or its work-area geometry when the platform has none).
+    #[serde(default)]
+    pub dog_monitor: String,
     /// The person's permission for synthetic mouse/keyboard input and the desktop agent
     /// (D-042). Off until they turn it on; privacy mode overrides it.
     #[serde(default)]
@@ -97,6 +101,7 @@ impl Default for Settings {
             night_shift_hours: 0.0,
             pictures: "away".into(),
             show_desktop_dog: true,
+            dog_monitor: String::new(),
             desktop_control: false,
             desktop_listen: false,
             camera_vision: false,
@@ -261,6 +266,17 @@ mod tests {
         assert_eq!(old.adult_days, 300.0, "the rest of the record is kept");
         let off: Settings = serde_json::from_value(serde_json::json!({ "show_desktop_dog": false })).unwrap();
         assert!(!off.show_desktop_dog, "the setting is parsed, not only defaulted");
+    }
+
+    // Roadmap "a choice of monitor": primary by default, an older record reads as primary,
+    // and an explicit choice survives reload.
+    #[test]
+    fn the_desktop_dog_monitor_defaults_to_primary_and_saves_a_choice() {
+        assert_eq!(Settings::default().dog_monitor, "");
+        let old: Settings = serde_json::from_value(serde_json::json!({ "adult_days": 300.0 })).unwrap();
+        assert_eq!(old.dog_monitor, "");
+        let chosen: Settings = serde_json::from_value(serde_json::json!({ "dog_monitor": "name:HDMI-1" })).unwrap();
+        assert_eq!(chosen.dog_monitor, "name:HDMI-1");
     }
 
     // D-042: desktop control, listening and camera vision are off by default; an older

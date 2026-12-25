@@ -10,6 +10,7 @@ const apiMock = vi.hoisted(() => ({
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
   setShowDesktopDog: vi.fn(),
+  setDogMonitor: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -20,6 +21,7 @@ vi.mock("~/lib/api", () => ({
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
     setShowDesktopDog: apiMock.setShowDesktopDog,
+    setDogMonitor: apiMock.setDogMonitor,
   },
   errorCode: () => "internal",
 }));
@@ -116,6 +118,40 @@ describe("Settings", () => {
     expect(apiMock.setShowDesktopDog).toHaveBeenCalledWith(false);
     expect((wrapper.find("input[type='checkbox']").element as HTMLInputElement).checked).toBe(false);
     expect(wrapper.text()).toContain("Grab3D");
+    wrapper.unmount();
+  });
+
+  it("lets the desktop dog move to another screen", async () => {
+    apiMock.setupInfo.mockResolvedValue({
+      settings_file: "/home/owner/.config/buddy/settings.json",
+      settings_file_exists: true,
+      model_gateway: { state: "configured" },
+      payment_gateway: { state: "configured" },
+      identity: { state: "configured" },
+      language: "en",
+      show_desktop_dog: true,
+      dog_monitor: "",
+      monitors: [
+        { id: "name:HDMI-1", name: "HDMI-1", width: 1920, height: 1080, primary: true },
+        { id: "name:DP-2", name: "DP-2", width: 2560, height: 1440, primary: false },
+      ],
+    });
+    apiMock.setLanguage.mockResolvedValue(undefined);
+    apiMock.setDogMonitor.mockResolvedValue("name:DP-2");
+    const wrapper = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
+    const en = wrapper.findAll("button[role='radio']").find((r) => r.text() === "English");
+    expect(en).toBeDefined();
+    await en!.trigger("click");
+    await flushPromises();
+
+    const select = wrapper.find("select");
+    expect(select.exists()).toBe(true);
+    expect(select.findAll("option").map((option) => option.text())).toEqual(["Main screen", "HDMI-1", "DP-2"]);
+    await select.setValue("name:DP-2");
+    await flushPromises();
+    expect(apiMock.setDogMonitor).toHaveBeenCalledWith("name:DP-2");
+    expect((select.element as HTMLSelectElement).value).toBe("name:DP-2");
     wrapper.unmount();
   });
 });

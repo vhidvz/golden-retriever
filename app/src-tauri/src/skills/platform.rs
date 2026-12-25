@@ -88,20 +88,14 @@ pub fn find_app_in(wanted: &str, dirs: &[PathBuf]) -> Option<Launcher> {
 fn best_launcher(wanted_texts: &[String], all: &[Launcher]) -> Option<Launcher> {
     let word_lists: Vec<Vec<&str>> = wanted_texts
         .iter()
-        .map(|text| {
-            text.split(' ').filter(|word| !word.is_empty() && !matches!(*word, "the" | "app" | "application" | "برنامه")).collect()
-        })
+        .map(|text| text.split(' ').filter(|word| !word.is_empty() && !matches!(*word, "the" | "app" | "application" | "برنامه")).collect())
         .filter(|words: &Vec<&str>| !words.is_empty())
         .collect();
     if word_lists.is_empty() {
         return None;
     }
     all.iter()
-        .filter(|launcher| {
-            word_lists
-                .iter()
-                .any(|words| words.iter().all(|word| launcher.searchable.split(' ').any(|part| part.starts_with(word))))
-        })
+        .filter(|launcher| word_lists.iter().any(|words| words.iter().all(|word| launcher.searchable.split(' ').any(|part| part.starts_with(word)))))
         // An exact name beats a longer one that merely contains the word; an exact match to
         // the person's own words beats an exact match only through an alias.
         .min_by_key(|launcher| {
@@ -395,11 +389,7 @@ mod tests {
     #[test]
     fn an_app_whose_own_name_is_persian_is_found_by_that_word() {
         let dir = temp("persian-launchers");
-        fs::write(
-            dir.join("calculator.desktop"),
-            "[Desktop Entry]\nType=Application\nName=ماشین حساب\nExec=gnome-calculator\n",
-        )
-        .unwrap();
+        fs::write(dir.join("calculator.desktop"), "[Desktop Entry]\nType=Application\nName=ماشین حساب\nExec=gnome-calculator\n").unwrap();
 
         let found = find_app_in("ماشین حساب", std::slice::from_ref(&dir)).expect("the Persian name itself matches");
         assert_eq!(found.name, "ماشین حساب");

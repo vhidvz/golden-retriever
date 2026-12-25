@@ -10,6 +10,7 @@
     "allow-setup-info",
     "allow-set-language",
     "allow-set-show-desktop-dog",
+    "allow-set-dog-monitor",
     "allow-sign-in",
     "allow-sign-in-cancel",
     "allow-sign-out",

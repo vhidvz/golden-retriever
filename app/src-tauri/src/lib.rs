@@ -252,12 +252,16 @@ struct SetupInfo {
     mcp_file_exists: bool,
     language: String,
     show_desktop_dog: bool,
+    dog_monitor: String,
+    monitors: Vec<overlay::MonitorOption>,
 }
 
 #[tauri::command]
-fn setup_info(state: State<'_, Arc<AppState>>) -> SetupInfo {
+fn setup_info(app: AppHandle, state: State<'_, Arc<AppState>>) -> SetupInfo {
     let c = state.connections();
     let mcp = settings::mcp_setup(&state.paths.mcp_file());
+    let settings = state.life.settings();
+    let panel = app.get_webview_window("panel");
     SetupInfo {
         settings_file: c.file.display().to_string(),
         settings_file_exists: c.file_exists,
@@ -268,7 +272,9 @@ fn setup_info(state: State<'_, Arc<AppState>>) -> SetupInfo {
         mcp_file: mcp.file.display().to_string(),
         mcp_file_exists: mcp.file_exists,
         language: state.life.language().filter(|l| l == "fa" || l == "en").unwrap_or_else(|| "en".into()),
-        show_desktop_dog: state.life.settings().show_desktop_dog,
+        show_desktop_dog: settings.show_desktop_dog,
+        dog_monitor: settings.dog_monitor,
+        monitors: overlay::monitor_options(&app, panel.as_ref()),
     }
 }
 
@@ -290,6 +296,32 @@ fn set_show_desktop_dog(app: AppHandle, state: State<'_, Arc<AppState>>, on: boo
     }
     tray::refresh(&app);
     Ok(on)
+}
+
+/// Saves which monitor the desktop dog lives on and moves an open overlay there at once.
+/// Empty means the main screen; a monitor id must be one the platform reports now.
+#[tauri::command]
+fn set_dog_monitor(app: AppHandle, state: State<'_, Arc<AppState>>, monitor: String) -> Result<String, CmdError> {
+    let monitor = monitor.trim().to_string();
+    if monitor.chars().count() > 300 {
+        return Err(CmdError::new("invalid_request"));
+    }
+    let panel = app.get_webview_window("panel");
+    let available = overlay::monitor_options(&app, panel.as_ref());
+    if !monitor.is_empty() && !available.iter().any(|choice| choice.id == monitor) {
+        return Err(CmdError::new("unknown_monitor"));
+    }
+    state.life.update_settings(|settings| settings.dog_monitor = monitor.clone()).map_err(|error| {
+        warning!("could not save the desktop dog monitor: {error:#}");
+        CmdError::new("internal")
+    })?;
+    if app.get_webview_window("overlay").is_some()
+        && let Err(error) = overlay::place(&app)
+    {
+        warning!("the overlay could not move to the chosen monitor: {error:#}");
+        return Err(CmdError::new("internal"));
+    }
+    Ok(monitor)
 }
 
 /// Signs in through the system browser and answers the account as it now stands. A refused,
@@ -448,6 +480,7 @@ pub fn run() {
             setup_info,
             set_language,
             set_show_desktop_dog,
+            set_dog_monitor,
             sign_in,
             sign_in_cancel,
             sign_out,
