@@ -38,7 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential file libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev \
-            libasound2-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libegl-dev libdbus-1-dev libxcb1-dev libxcb-randr0-dev libclang-dev
+            libgtk-layer-shell-dev libasound2-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libegl-dev libdbus-1-dev libxcb1-dev libxcb-randr0-dev libclang-dev
 
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
         with:

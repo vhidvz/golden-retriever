@@ -110,6 +110,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A helper's folder inside a linked or Windows-prefixed path is no longer refused as outside. @vhidvz
 - Moving the mouse during a desktop task stops him instead of letting him keep acting. @vhidvz
 - Settings lets you choose which screen the desktop dog lives on; a missing choice falls back to the main screen. @vhidvz
+- On Wayland, compositors that support layer-shell now place him along the bottom of the chosen screen. @vhidvz
 - Apps connected through a local MCP server now start on Windows. @vhidvz
 - His paws and his raised tail are no longer cut off at the edge of his strip, and he finishes what he began. @vhidvz
 - His last minutes are kept when you sign out, restart or shut down without choosing Quit. @vhidvz

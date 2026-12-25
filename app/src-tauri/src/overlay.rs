@@ -33,6 +33,9 @@ const BELOW_GROUND: f64 = 0.042;
 const DISPLAY_POLL: Duration = Duration::from_secs(2);
 /// Where the strip was last put, so that it moves only when the displays did.
 static PLACED: Mutex<Option<Strip>> = Mutex::new(None);
+/// Whether the overlay was prepared as a Wayland layer surface (Linux only).
+#[cfg(target_os = "linux")]
+static LAYER_SHELL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// How often the Windows interaction loop checks whether the pointer is over him.
 #[cfg(not(target_os = "linux"))]
 const POINTER_POLL: Duration = Duration::from_millis(50);
@@ -249,12 +252,28 @@ pub fn wanted(settings: &Settings) -> bool {
 /// this is never called and no window, page or drawing loop exists at all.
 pub fn spawn(app: &AppHandle) -> Result<()> {
     if app.get_webview_window("overlay").is_some() {
-        return place(app);
+        return place_inner(app, false);
     }
     let config = app.config().app.windows.iter().find(|w| w.label == "overlay").cloned().context("the overlay window is not configured")?;
     let builder = WebviewWindowBuilder::from_config(app, &config).context("the overlay window could not be created")?;
-    builder.build().context("the overlay window could not be created")?;
-    place(app)
+    let window = builder.build().context("the overlay window could not be created")?;
+    let layer = {
+        #[cfg(target_os = "linux")]
+        {
+            let active = layer_shell::prepare(&window);
+            if active {
+                LAYER_SHELL.store(true, std::sync::atomic::Ordering::Relaxed);
+                info!("overlay uses Wayland layer-shell placement");
+            }
+            active
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = &window;
+            false
+        }
+    };
+    place_inner(app, layer)
 }
 
 /// Removes the overlay window (the settings switch turned the desktop dog off).
@@ -279,10 +298,28 @@ pub struct MonitorOption {
 struct Screen {
     id: String,
     name: Option<String>,
+    /// Work area: the monitor minus taskbars and docks.
     position: PhysicalPosition<i32>,
     size: PhysicalSize<u32>,
+    /// The full monitor output; used for layer-shell margins.
+    output_position: PhysicalPosition<i32>,
+    output_size: PhysicalSize<u32>,
     scale: f64,
     primary: bool,
+}
+
+/// How far the work area sits inside the monitor output: left, right and bottom insets. A
+/// layer-shell surface anchored to the output edges uses these as margins to stay above a
+/// taskbar or beside a dock.
+fn layer_margins(screen: &Screen) -> (i32, i32, i32) {
+    let left = (screen.position.x - screen.output_position.x).max(0);
+    let right = (screen.output_position.x + i32::try_from(screen.output_size.width).unwrap_or(i32::MAX)
+        - (screen.position.x + i32::try_from(screen.size.width).unwrap_or(i32::MAX)))
+    .max(0);
+    let bottom = (screen.output_position.y + i32::try_from(screen.output_size.height).unwrap_or(i32::MAX)
+        - (screen.position.y + i32::try_from(screen.size.height).unwrap_or(i32::MAX)))
+    .max(0);
+    (left, right, bottom)
 }
 
 fn monitor_name(monitor: &Monitor) -> Option<String> {
@@ -299,7 +336,16 @@ fn monitor_id(monitor: &Monitor) -> String {
 
 fn screen_from(monitor: &Monitor, primary: bool) -> Screen {
     let area = monitor.work_area();
-    Screen { id: monitor_id(monitor), name: monitor_name(monitor), position: area.position, size: area.size, scale: monitor.scale_factor(), primary }
+    Screen {
+        id: monitor_id(monitor),
+        name: monitor_name(monitor),
+        position: area.position,
+        size: area.size,
+        output_position: *monitor.position(),
+        output_size: *monitor.size(),
+        scale: monitor.scale_factor(),
+        primary,
+    }
 }
 
 /// The monitors the app can see, with the effective main screen marked. Wayland names no
@@ -354,6 +400,112 @@ pub fn monitor_options(app: &AppHandle, window: Option<&WebviewWindow>) -> Vec<M
         .collect()
 }
 
+/// Wayland placement through the layer-shell protocol, where the compositor supports it.
+/// GNOME does not implement zwlr_layer_shell_v1, so it falls back to the compositor's own
+/// placement; X11 and Windows are unaffected. The C library is linked only on Linux.
+#[cfg(target_os = "linux")]
+mod layer_shell {
+    use super::{Screen, WebviewWindow, layer_margins};
+    use gtk::glib::object::ObjectType as _;
+    use std::ffi::{CString, c_char, c_int, c_void};
+
+    const LAYER_TOP: c_int = 2;
+    const EDGE_LEFT: c_int = 0;
+    const EDGE_RIGHT: c_int = 1;
+    const EDGE_BOTTOM: c_int = 3;
+    const KEYBOARD_NONE: c_int = 0;
+
+    #[link(name = "gtk-layer-shell")]
+    unsafe extern "C" {
+        fn gtk_layer_is_supported() -> c_int;
+        fn gtk_layer_is_layer_window(window: *mut c_void) -> c_int;
+        fn gtk_layer_init_for_window(window: *mut c_void);
+        fn gtk_layer_set_namespace(window: *mut c_void, name_space: *const c_char);
+        fn gtk_layer_set_layer(window: *mut c_void, layer: c_int);
+        fn gtk_layer_set_monitor(window: *mut c_void, monitor: *mut c_void);
+        fn gtk_layer_set_anchor(window: *mut c_void, edge: c_int, anchor: c_int);
+        fn gtk_layer_set_margin(window: *mut c_void, edge: c_int, margin: c_int);
+        fn gtk_layer_set_exclusive_zone(window: *mut c_void, zone: c_int);
+        fn gtk_layer_set_keyboard_mode(window: *mut c_void, mode: c_int);
+    }
+
+    /// Turns the overlay into a layer surface before it is realized, when the running Wayland
+    /// compositor speaks the protocol. Returns whether layer-shell placement is active.
+    pub fn prepare(window: &WebviewWindow) -> bool {
+        if unsafe { gtk_layer_is_supported() } == 0 {
+            return false;
+        }
+        let Ok(gtk_window) = window.gtk_window() else { return false };
+        let raw = gtk_window.as_ptr() as *mut c_void;
+        unsafe {
+            if gtk_layer_is_layer_window(raw) == 0 {
+                gtk_layer_init_for_window(raw);
+            }
+            let namespace = CString::new("golden-retriever").expect("a static C string");
+            gtk_layer_set_namespace(raw, namespace.as_ptr());
+            gtk_layer_set_layer(raw, LAYER_TOP);
+            gtk_layer_set_keyboard_mode(raw, KEYBOARD_NONE);
+            // The dog is decorative: he never reserves space or changes the work area.
+            gtk_layer_set_exclusive_zone(raw, 0);
+        }
+        true
+    }
+
+    /// Anchors the layer surface along the bottom of the chosen monitor's work area. Called on
+    /// the main thread, before the first show when possible and again on every display change.
+    pub fn configure(window: &WebviewWindow, screen: &Screen) {
+        let Ok(gtk_window) = window.gtk_window() else { return };
+        let raw = gtk_window.as_ptr() as *mut c_void;
+        if unsafe { gtk_layer_is_layer_window(raw) } == 0 {
+            return;
+        }
+        let monitor = matching_monitor(&gtk_window, screen);
+        let (left, right, bottom) = layer_margins(screen);
+        unsafe {
+            gtk_layer_set_anchor(raw, EDGE_LEFT, 1);
+            gtk_layer_set_anchor(raw, EDGE_RIGHT, 1);
+            gtk_layer_set_anchor(raw, EDGE_BOTTOM, 1);
+            gtk_layer_set_margin(raw, EDGE_LEFT, left);
+            gtk_layer_set_margin(raw, EDGE_RIGHT, right);
+            gtk_layer_set_margin(raw, EDGE_BOTTOM, bottom);
+            if let Some(monitor) = monitor {
+                gtk_layer_set_monitor(raw, monitor.as_ptr() as *mut c_void);
+            }
+        }
+    }
+
+    /// The GDK monitor whose physical output geometry matches the chosen screen. GDK reports
+    /// application pixels, so its geometry is scaled before comparing with Tauri's physical
+    /// monitor rectangle. Falls back to the primary monitor when the chosen screen is primary
+    /// and the match was not exact.
+    fn matching_monitor(gtk_window: &gtk::ApplicationWindow, screen: &Screen) -> Option<gtk::gdk::Monitor> {
+        use gtk::gdk::prelude::MonitorExt;
+        use gtk::prelude::WidgetExt;
+        let display = gtk_window.display();
+        let near = |a: f64, b: i32| (a - f64::from(b)).abs() <= 8.0;
+        let mut primary: Option<gtk::gdk::Monitor> = None;
+        for index in 0..display.n_monitors() {
+            let Some(monitor) = display.monitor(index) else { continue };
+            if monitor.is_primary() {
+                primary = Some(monitor.clone());
+            }
+            let geometry = monitor.geometry();
+            let scale = f64::from(monitor.scale_factor().max(1));
+            if near(f64::from(geometry.x()) * scale, screen.output_position.x)
+                && near(f64::from(geometry.y()) * scale, screen.output_position.y)
+                && near(f64::from(geometry.width()) * scale, i32::try_from(screen.output_size.width).unwrap_or(i32::MAX))
+                && near(f64::from(geometry.height()) * scale, i32::try_from(screen.output_size.height).unwrap_or(i32::MAX))
+            {
+                return Some(monitor);
+            }
+        }
+        if screen.primary {
+            return primary.or_else(|| display.primary_monitor());
+        }
+        None
+    }
+}
+
 /// The strip in physical screen pixels.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Strip {
@@ -382,7 +534,7 @@ pub async fn follow_displays(app: AppHandle) {
             continue;
         };
         // For a moment while the displays change there may be none; the next look finds them.
-        let Ok(strip) = wanted_strip(&app, &window) else { continue };
+        let Ok((strip, _screen)) = wanted_strip(&app, &window) else { continue };
         if *PLACED.lock().unwrap_or_else(PoisonError::into_inner) == Some(strip) {
             continue;
         }
@@ -393,26 +545,53 @@ pub async fn follow_displays(app: AppHandle) {
     }
 }
 
-fn wanted_strip(app: &AppHandle, window: &WebviewWindow) -> Result<Strip> {
+fn wanted_strip(app: &AppHandle, window: &WebviewWindow) -> Result<(Strip, Screen)> {
     let list = screens(app, Some(window));
     let wanted = app.state::<Arc<AppState>>().life.settings().dog_monitor;
-    let screen = choose_screen(&list, &wanted).context("no monitor to live on")?;
+    let screen = choose_screen(&list, &wanted).context("no monitor to live on")?.clone();
     let size_px = app.state::<Arc<AppState>>().life.status().state.size_px;
-    Ok(Strip::along(screen.position, screen.size, screen.scale, size_px))
+    let strip = Strip::along(screen.position, screen.size, screen.scale, size_px);
+    Ok((strip, screen))
 }
 
 pub fn place(app: &AppHandle) -> Result<()> {
+    place_inner(app, false)
+}
+
+fn place_inner(app: &AppHandle, layer_ready: bool) -> Result<()> {
     let state = Arc::clone(app.state::<Arc<AppState>>().inner());
     let window = app.get_webview_window("overlay").context("the overlay window is missing")?;
-    let strip = wanted_strip(app, &window)?;
+    let (strip, screen) = wanted_strip(app, &window)?;
     // Remembered before the attempt: one that fails is logged once, not every two seconds.
     *PLACED.lock().unwrap_or_else(PoisonError::into_inner) = Some(strip);
     // On Wayland a non-resizable toplevel carries fixed min/max hints, so the compositor
     // ignores set_size; lift them for the placement, then restore the fixed strip size.
     let _ = window.set_resizable(true);
     window.set_size(PhysicalSize::new(strip.width, strip.height))?;
-    window.set_position(PhysicalPosition::new(strip.x, strip.y))?;
+    #[cfg(target_os = "linux")]
+    let position_set = !LAYER_SHELL.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(target_os = "linux"))]
+    let position_set = true;
+    if position_set {
+        window.set_position(PhysicalPosition::new(strip.x, strip.y))?;
+    }
     let _ = window.set_resizable(false);
+    // Layer-shell placement is on the main thread; the direct path is for the first build,
+    // before the window is shown, and every later display change schedules it.
+    #[cfg(target_os = "linux")]
+    {
+        if layer_ready {
+            layer_shell::configure(&window, &screen);
+        } else {
+            let layer_window = window.clone();
+            let layer_screen = screen.clone();
+            let _ = window.run_on_main_thread(move || layer_shell::configure(&layer_window, &layer_screen));
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (layer_ready, &screen);
+    }
     // Shown first: on Linux a window that was never shown has no surface to make
     // click-through, and the windowing layer panics (found by the smoke run).
     window.show()?;
@@ -454,6 +633,8 @@ mod tests {
             name: Some(id.trim_start_matches("name:").into()),
             position: PhysicalPosition::new(x, 0),
             size: PhysicalSize::new(1920, 1080),
+            output_position: PhysicalPosition::new(x, 0),
+            output_size: PhysicalSize::new(1920, 1080),
             scale: 1.0,
             primary,
         };
@@ -464,6 +645,24 @@ mod tests {
         let no_primary = vec![screen("name:HDMI-1", 0, false), screen("name:DP-2", 1920, false)];
         assert_eq!(choose_screen(&no_primary, "").expect("first screen when Wayland names none primary").id, "name:HDMI-1");
         assert!(choose_screen(&[], "").is_none());
+    }
+
+    #[test]
+    fn layer_shell_margins_keep_the_strip_inside_the_work_area() {
+        let screen = |area: (i32, i32, u32, u32), output: (i32, i32, u32, u32)| Screen {
+            id: "name:HDMI-1".into(),
+            name: Some("HDMI-1".into()),
+            position: PhysicalPosition::new(area.0, area.1),
+            size: PhysicalSize::new(area.2, area.3),
+            output_position: PhysicalPosition::new(output.0, output.1),
+            output_size: PhysicalSize::new(output.2, output.3),
+            scale: 1.0,
+            primary: true,
+        };
+        // A bottom taskbar of 40 px and a left dock of 60 px.
+        assert_eq!(layer_margins(&screen((60, 0, 1860, 1040), (0, 0, 1920, 1080))), (60, 0, 40));
+        // A monitor to the right with no insets.
+        assert_eq!(layer_margins(&screen((1920, 0, 2560, 1440), (1920, 0, 2560, 1440))), (0, 0, 0));
     }
 
     fn state(activity: Activity, x_frac: f64) -> StateMsg {
