@@ -83,6 +83,10 @@ pub struct Connections {
     pub file_exists: bool,
     pub models: Setup,
     pub model_gateway: Option<Arc<ModelGateway>>,
+    /// The marketplace shares the model gateway's base URL (contracts/marketplace.md). Its own
+    /// setup state keeps a missing section apart from an invalid one, with the client crate's
+    /// stable reason codes.
+    pub marketplace: gateway_marketplace::Setup,
     pub payments: Setup,
     pub payment_gateway: Option<Arc<PaymentGateway>>,
     pub top_up: TopUpLimits,
@@ -133,6 +137,7 @@ impl Connections {
             file_exists: file.exists(),
             models: Setup::NotConfigured,
             model_gateway: None,
+            marketplace: gateway_marketplace::Setup::NotConfigured,
             payments: Setup::NotConfigured,
             payment_gateway: None,
             top_up: TopUpLimits::default(),
@@ -150,6 +155,7 @@ impl Connections {
                 let reason = Setup::Invalid { reason: "file".into() };
                 out.models = reason.clone();
                 out.payments = reason;
+                out.marketplace = gateway_marketplace::Setup::Invalid { reason: "file".into() };
                 return out;
             }
         };
@@ -160,10 +166,20 @@ impl Connections {
                 let reason = Setup::Invalid { reason: "file".into() };
                 out.models = reason.clone();
                 out.payments = reason;
+                out.marketplace = gateway_marketplace::Setup::Invalid { reason: "file".into() };
                 return out;
             }
         };
         if let Some(section) = parsed.model_gateway {
+            let shared = gateway_marketplace::SharedSection {
+                base_url: section.base_url.clone(),
+                contract: Some(section.contract.clone()),
+                app_url: section.app_url.clone(),
+            };
+            out.marketplace = match gateway_marketplace::MarketplaceConfig::from_section(&shared, None) {
+                Ok(_) => gateway_marketplace::Setup::Configured,
+                Err(error) => gateway_marketplace::Setup::Invalid { reason: error.code().to_owned() },
+            };
             match model_gateway(&section, token.clone()) {
                 Ok(client) => {
                     out.models = Setup::Configured;

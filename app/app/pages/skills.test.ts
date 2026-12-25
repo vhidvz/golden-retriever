@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, type VueWrapper } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
-import { formatNumber } from "~/lib/i18n";
+import { formatAmount, formatNumber } from "~/lib/i18n";
 import App from "~/app.vue";
 
 // The page reaches the shell only through `~/lib/api`; this mock stands in for the IPC bridge,
@@ -23,6 +23,11 @@ const apiMock = vi.hoisted(() => ({
   skillUndo: vi.fn(),
   helperDryRun: vi.fn(),
   helperRun: vi.fn(),
+  marketplaceState: vi.fn(),
+  marketplaceCatalog: vi.fn(),
+  marketplaceListing: vi.fn(),
+  marketplaceEntitlements: vi.fn(),
+  marketplaceGrantFree: vi.fn(),
   setupInfo: vi.fn(),
   setLanguage: vi.fn(),
 }));
@@ -45,10 +50,15 @@ vi.mock("~/lib/api", () => ({
     skillUndo: apiMock.skillUndo,
     helperDryRun: apiMock.helperDryRun,
     helperRun: apiMock.helperRun,
+    marketplaceState: apiMock.marketplaceState,
+    marketplaceCatalog: apiMock.marketplaceCatalog,
+    marketplaceListing: apiMock.marketplaceListing,
+    marketplaceEntitlements: apiMock.marketplaceEntitlements,
+    marketplaceGrantFree: apiMock.marketplaceGrantFree,
     setupInfo: apiMock.setupInfo,
     setLanguage: apiMock.setLanguage,
   },
-  errorCode: () => "internal",
+  errorCode: (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "internal"),
 }));
 
 const SETUP = {
@@ -131,6 +141,79 @@ const NOTED = {
   can_undo: true,
 };
 
+const MARKETPLACE_STATE = {
+  setup: "configured",
+  reason: null,
+  signed_in: true,
+  state: "configured",
+  catalog_available: true,
+};
+
+const FREE_ROW = {
+  id: "11111111-1111-4111-8111-111111111111",
+  skill_id: "catalog-skill",
+  title: "Catalog helper",
+  description: "A described skill",
+  publisher: { id: "22222222-2222-4222-8222-222222222222", display_name: "Official Studio", kind: "official" },
+  pricing: "free",
+  price_micro: 0,
+  currency: "EUR",
+  version: 1,
+  permissions: ["storage.read", "net.local"],
+  min_buddy_version: "",
+  changelog: "First version",
+  official: true,
+  review_status: null,
+};
+
+const PAID_ROW = {
+  id: "33333333-3333-4333-8333-333333333333",
+  skill_id: "paid-skill",
+  title: "Paid helper",
+  description: "A paid described skill",
+  publisher: { id: "44444444-4444-4444-8444-444444444444", display_name: "Independent Author", kind: "unofficial" },
+  pricing: "paid",
+  price_micro: 2_000_000,
+  currency: "EUR",
+  version: 2,
+  permissions: ["storage.read"],
+  min_buddy_version: "",
+  changelog: "Second version",
+  official: false,
+  review_status: null,
+};
+
+const GRANTED = {
+  id: "44444444-4444-4444-8444-444444444444",
+  listing_id: FREE_ROW.id,
+  skill_id: FREE_ROW.skill_id,
+  title: FREE_ROW.title,
+  version: 1,
+  kind: "free",
+  state: "granted",
+  granted_at: "2026-12-25T10:00:00+00:00",
+};
+
+const LISTING_DETAIL = {
+  listing: { ...FREE_ROW, review_status: "approved" },
+  versions: [
+    {
+      version: 1,
+      permissions: ["storage.read", "net.local"],
+      review_status: "approved",
+      changelog: "First version",
+      min_buddy_version: "",
+      published_at: "2026-12-25T10:00:00+00:00",
+      artifact_size: 142,
+    },
+  ],
+};
+
+/** The marketplace card by its heading. */
+function marketplaceCard(wrapper: VueWrapper) {
+  return card(wrapper, "Skill marketplace");
+}
+
 /** The card whose heading is `title`, by the words a person reads. */
 function card(wrapper: VueWrapper, title: string) {
   const found = wrapper.findAll("section.card").find((section) => section.find("h2").text() === title);
@@ -175,6 +258,11 @@ beforeEach(() => {
     verify: null,
   });
   apiMock.helperRun.mockResolvedValue({ state: "done", result: { ...NOTED, skill: "run_helper", code: "helper_ran", can_undo: false } });
+  apiMock.marketplaceState.mockResolvedValue(MARKETPLACE_STATE);
+  apiMock.marketplaceCatalog.mockResolvedValue([]);
+  apiMock.marketplaceListing.mockResolvedValue(LISTING_DETAIL);
+  apiMock.marketplaceEntitlements.mockResolvedValue([]);
+  apiMock.marketplaceGrantFree.mockResolvedValue(GRANTED);
   apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
@@ -556,6 +644,180 @@ describe("Skills", () => {
     expect(wrapper.text()).toContain("مهارت‌ها");
     expect(wrapper.text()).toContain("چه کاری می‌تواند بکند");
     expect(card(wrapper, "آخرین نتیجه").text()).toContain(`او ${formatNumber("fa", 2)} فایل پیدا کرد.`);
+    wrapper.unmount();
+
+    await setLanguage("English");
+  });
+
+  it("shows the marketplace loading and empty states and keeps local skills working", async () => {
+    let resolveCatalog: (rows: unknown[]) => void = () => {};
+    apiMock.marketplaceCatalog.mockReturnValue(
+      new Promise((resolve) => {
+        resolveCatalog = resolve;
+      }),
+    );
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    expect(marketplaceCard(wrapper).text()).toContain("Loading…");
+    expect(card(wrapper, "What he may do").findAll(".known li")).toHaveLength(9);
+    resolveCatalog([]);
+    await flushPromises();
+    expect(marketplaceCard(wrapper).text()).toContain("No skills in the marketplace yet.");
+    wrapper.unmount();
+  });
+
+  it("shows not set up, invalid and signed out marketplace states", async () => {
+    apiMock.marketplaceState.mockResolvedValue({
+      setup: "not_set_up",
+      reason: null,
+      signed_in: false,
+      state: "not_set_up",
+      catalog_available: null,
+    });
+    let wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    expect(marketplaceCard(wrapper).text()).toContain("The skill marketplace is not set up yet.");
+    expect(apiMock.marketplaceCatalog).not.toHaveBeenCalled();
+    expect(card(wrapper, "What he may do").text()).toContain("Find files");
+    wrapper.unmount();
+
+    apiMock.marketplaceState.mockResolvedValue({
+      setup: "invalid",
+      reason: "placeholder_host",
+      signed_in: false,
+      state: "invalid",
+      catalog_available: null,
+    });
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    expect(marketplaceCard(wrapper).text()).toContain("The skill marketplace settings are not valid.");
+    expect(marketplaceCard(wrapper).text()).toContain("placeholder, not a real server");
+    expect(apiMock.marketplaceCatalog).not.toHaveBeenCalled();
+    wrapper.unmount();
+
+    apiMock.marketplaceState.mockResolvedValue({
+      setup: "configured",
+      reason: null,
+      signed_in: false,
+      state: "signed_out",
+      catalog_available: true,
+    });
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+    const cardNow = marketplaceCard(wrapper);
+    expect(cardNow.text()).toContain("Sign in to see your skills.");
+    expect(cardNow.text()).toContain("Catalog helper");
+    expect(apiMock.marketplaceEntitlements).not.toHaveBeenCalled();
+    const signIn = cardNow.findAll("a").find((anchor) => anchor.text() === "Sign in");
+    expect(signIn).toBeDefined();
+    expect(signIn!.attributes("href")).toContain("account");
+    wrapper.unmount();
+  });
+
+  it("shows unreachable with a retry that reloads the catalog", async () => {
+    apiMock.marketplaceCatalog.mockRejectedValueOnce({ code: "unreachable" }).mockResolvedValueOnce([FREE_ROW]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    expect(marketplaceCard(wrapper).text()).toContain("The skill marketplace can't be reached right now.");
+    const retry = marketplaceCard(wrapper).findAll("button").find((button) => button.text() === "Try again")!;
+    await retry.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceState).toHaveBeenCalledTimes(2);
+    expect(marketplaceCard(wrapper).text()).toContain("Catalog helper");
+    wrapper.unmount();
+  });
+
+  it("shows both badge pairs, the price and the detail metadata before actions", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([{ ...FREE_ROW, body: "plaintext body must not show" }, PAID_ROW]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const cardNow = marketplaceCard(wrapper);
+    const rows = cardNow.findAll(".marketplace-row");
+    expect(rows).toHaveLength(2);
+    const freeRow = rows.find((row) => row.text().includes("Catalog helper"))!;
+    const paidRow = rows.find((row) => row.text().includes("Paid helper"))!;
+
+    expect(freeRow.text()).toContain("A described skill");
+    expect(freeRow.text()).toContain("Official Studio");
+    expect(freeRow.text()).toContain("Free");
+    expect(freeRow.text()).toContain("Official");
+    expect(freeRow.text()).not.toContain("plaintext body must not show");
+    expect(freeRow.text().indexOf("Catalog helper")).toBeLessThan(freeRow.text().indexOf("A described skill"));
+    expect(freeRow.text().indexOf("A described skill")).toBeLessThan(freeRow.text().indexOf("Get"));
+
+    expect(paidRow.text()).toContain("Paid");
+    expect(paidRow.text()).toContain("Unofficial");
+    expect(paidRow.text()).toContain("Price: 2.00 EUR");
+    const buy = paidRow.findAll("button").find((button) => button.text() === "Buy for 2.00 EUR")!;
+    expect(buy).toBeDefined();
+    expect((buy.element as HTMLButtonElement).disabled).toBe(true);
+    expect(paidRow.text()).toContain("Buying paid skills is not available yet.");
+    expect(paidRow.text().indexOf("Paid helper")).toBeLessThan(paidRow.text().indexOf("A paid described skill"));
+    expect(paidRow.text().indexOf("A paid described skill")).toBeLessThan(paidRow.text().indexOf("Buy for 2.00 EUR"));
+
+    await freeRow.findAll("button").find((button) => button.text() === "Details")!.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceListing).toHaveBeenCalledWith(FREE_ROW.id);
+    expect(freeRow.text()).toContain("Publisher:");
+    expect(freeRow.text()).toContain("Official Studio");
+    expect(freeRow.text()).toContain("Reviewed and approved");
+    expect(freeRow.text()).toContain("Reads his files");
+    expect(freeRow.text()).toContain("Uses local services");
+    expect(freeRow.text()).toContain("Version 1");
+    wrapper.unmount();
+  });
+
+  it("grants a free entitlement through the command and shows it included", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    const get = row.findAll("button").find((button) => button.text() === "Get")!;
+    expect(get).toBeDefined();
+    await get.trigger("click");
+    await flushPromises();
+    expect(apiMock.marketplaceGrantFree).toHaveBeenCalledWith(FREE_ROW.id);
+    expect(row.text()).toContain("Included");
+    expect(row.findAll("button").some((button) => button.text() === "Get")).toBe(false);
+    wrapper.unmount();
+  });
+
+  it("shows an unknown entitlement honestly when the personal read fails", async () => {
+    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
+    apiMock.marketplaceEntitlements.mockRejectedValue({ code: "unavailable" });
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    const row = marketplaceCard(wrapper).find(".marketplace-row");
+    expect(row.text()).toContain("Entitlement unknown");
+    expect(row.text()).not.toContain("Included");
+    expect(apiMock.marketplaceGrantFree).not.toHaveBeenCalled();
+    wrapper.unmount();
+  });
+
+  it("shows a paid skill's price with Persian digits and right-to-left layout", async () => {
+    await setLanguage("فارسی");
+    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
+    const wrapper = await mountSuspended(App, { route: "/skills" });
+    await flushPromises();
+
+    expect(document.documentElement.dir).toBe("rtl");
+    const cardNow = card(wrapper, "بازارگاه مهارت‌ها");
+    const row = cardNow.find(".marketplace-row");
+    expect(row.text()).toContain("پولی");
+    expect(row.text()).toContain("غیررسمی");
+    expect(row.text()).toContain(formatAmount("fa", 2_000_000));
+    expect(row.text()).not.toContain(formatAmount("en", 2_000_000));
+    expect(row.text()).toMatch(/[۰-۹]/);
+    const buy = row.findAll("button").find((button) => button.text().includes(formatAmount("fa", 2_000_000)))!;
+    expect(buy).toBeDefined();
+    expect((buy.element as HTMLButtonElement).disabled).toBe(true);
     wrapper.unmount();
 
     await setLanguage("English");

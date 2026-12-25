@@ -6,6 +6,10 @@ import {
   type HabitAnswerView,
   type HelperPreview,
   type HelperView,
+  type MarketplaceEntitlement,
+  type MarketplaceListing,
+  type MarketplaceRow,
+  type MarketplaceStateView,
   type PrivateSkill,
   type SkillOutcome,
   type SkillPolicy,
@@ -13,7 +17,7 @@ import {
   type SkillsState,
   type SkillView,
 } from "~/lib/api";
-import { fill, isolate, formatNumber } from "~/lib/i18n";
+import { fill, isolate, formatAmount, formatNumber } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
 type Approval = Extract<SkillOutcome, { state: "needs_approval" }>;
@@ -40,6 +44,27 @@ const helperApproval = ref<{
   cwd: string;
   sandbox: boolean;
 } | null>(null);
+
+// The marketplace shelf. Its catalog is public; entitlements need a session. Unknown stays
+// unknown, never free, and nothing here carries a plaintext skill body.
+const marketplace = ref<MarketplaceStateView | null>(null);
+const marketplaceLoading = ref(true);
+const marketplaceCatalogTried = ref(false);
+const marketplaceError = ref<string | null>(null);
+const marketplaceActionError = ref<string | null>(null);
+const marketplaceRows = ref<MarketplaceRow[]>([]);
+const entitlements = ref<MarketplaceEntitlement[]>([]);
+const entitlementsLoaded = ref(false);
+const grantedLocally = ref<Record<string, boolean>>({});
+const selectedListing = ref<MarketplaceListing | null>(null);
+const detailLoading = ref<string | null>(null);
+const detailError = ref<string | null>(null);
+const granting = ref<string | null>(null);
+
+const marketplaceInvalidReason = computed(() => {
+  const reason = marketplace.value?.reason ?? "";
+  return t.value.skills.marketplace.invalidReasons[reason] ?? t.value.skills.marketplace.invalidReasonUnknown;
+});
 
 const privateSkills = computed(() => state.value?.private_skills ?? []);
 const skillForm = reactive({ id: null as number | null, title: "", description: "", body: "" });
@@ -117,7 +142,161 @@ async function load(): Promise<void> {
   }
 }
 
-onMounted(load);
+function marketplaceErrorText(code: string): string {
+  return t.value.skills.marketplace.errors[code] ?? errorText(code);
+}
+
+function actionErrorText(code: string): string {
+  return code === "grant_failed" ? t.value.skills.marketplace.grantFailed : marketplaceErrorText(code);
+}
+
+function priceText(row: { price_micro: number; currency: string }): string {
+  const amount = formatAmount(lang.value, row.price_micro);
+  const currency = row.currency.trim().toUpperCase();
+  return currency ? `${amount} ${currency}` : amount;
+}
+
+function pricingBadge(row: MarketplaceRow): string {
+  if (row.pricing === "free") return t.value.skills.marketplace.badges.free;
+  if (row.pricing === "paid") return t.value.skills.marketplace.badges.paid;
+  return t.value.common.unknown;
+}
+
+function officialBadge(row: MarketplaceRow): string {
+  if (row.official || row.publisher.kind === "official") return t.value.skills.marketplace.badges.official;
+  if (row.publisher.kind === "unofficial") return t.value.skills.marketplace.badges.unofficial;
+  return t.value.common.unknown;
+}
+
+function publisherKindText(kind: string): string {
+  return t.value.skills.marketplace.publisherKinds[kind] ?? t.value.common.unknown;
+}
+
+function permissionText(permission: string): string {
+  return t.value.skills.marketplace.permissions[permission] ?? fill(t.value.skills.marketplace.permissionUnknown, { key: permission });
+}
+
+function reviewText(raw: string | null | undefined): string {
+  const key = (raw ?? "").trim().toLowerCase();
+  const review = t.value.skills.marketplace.review;
+  if (!key) return review.unknown ?? "";
+  return review[key] ?? review.unknown ?? "";
+}
+
+type EntitlementStatus = "granted" | "unknown" | "signed_out" | "none";
+
+function entitlementStatus(row: MarketplaceRow): EntitlementStatus {
+  if (grantedLocally.value[row.id] || entitlements.value.some((item) => item.listing_id === row.id && item.state === "granted")) {
+    return "granted";
+  }
+  if (!marketplace.value?.signed_in) return "signed_out";
+  if (!entitlementsLoaded.value) return "unknown";
+  return "none";
+}
+
+function entitlementBadge(row: MarketplaceRow): string | null {
+  const status = entitlementStatus(row);
+  if (status === "granted") return t.value.skills.marketplace.badges.included;
+  if (status === "unknown") return t.value.skills.marketplace.badges.entitlementUnknown;
+  return null;
+}
+
+async function loadMarketplace(): Promise<void> {
+  marketplaceLoading.value = true;
+  marketplaceError.value = null;
+  marketplaceActionError.value = null;
+  detailError.value = null;
+  selectedListing.value = null;
+  try {
+    const snapshot = await api.marketplaceState();
+    marketplace.value = snapshot;
+    if (snapshot.setup !== "configured") {
+      marketplaceRows.value = [];
+      marketplaceCatalogTried.value = false;
+      entitlements.value = [];
+      entitlementsLoaded.value = false;
+      return;
+    }
+    const catalogRequest = api.marketplaceCatalog();
+    const entitlementsRequest = snapshot.signed_in ? api.marketplaceEntitlements() : Promise.resolve<MarketplaceEntitlement[] | null>(null);
+    const [catalogResult, entitlementsResult] = await Promise.allSettled([catalogRequest, entitlementsRequest]);
+    marketplaceCatalogTried.value = true;
+    if (catalogResult.status === "fulfilled") {
+      marketplaceRows.value = catalogResult.value;
+    } else {
+      marketplaceRows.value = [];
+      marketplaceError.value = errorCode(catalogResult.reason);
+    }
+    if (!snapshot.signed_in) {
+      entitlements.value = [];
+      entitlementsLoaded.value = false;
+    } else if (entitlementsResult.status === "fulfilled" && entitlementsResult.value !== null) {
+      entitlements.value = entitlementsResult.value;
+      entitlementsLoaded.value = true;
+    } else {
+      entitlements.value = [];
+      entitlementsLoaded.value = false;
+      if (entitlementsResult.status === "rejected") {
+        const code = errorCode(entitlementsResult.reason);
+        if (code === "not_signed_in" || code === "unauthorized") {
+          marketplace.value = { ...snapshot, signed_in: false, state: "signed_out" };
+        }
+      }
+    }
+  } catch (e) {
+    marketplace.value = null;
+    marketplaceError.value = errorCode(e);
+    marketplaceRows.value = [];
+  } finally {
+    marketplaceLoading.value = false;
+  }
+}
+
+async function openListing(row: MarketplaceRow): Promise<void> {
+  if (selectedListing.value?.listing.id === row.id) {
+    selectedListing.value = null;
+    return;
+  }
+  detailLoading.value = row.id;
+  detailError.value = null;
+  try {
+    selectedListing.value = await api.marketplaceListing(row.id);
+  } catch (e) {
+    selectedListing.value = null;
+    detailError.value = errorCode(e);
+  } finally {
+    detailLoading.value = null;
+  }
+}
+
+async function grantFree(row: MarketplaceRow): Promise<void> {
+  if (granting.value) return;
+  granting.value = row.id;
+  marketplaceActionError.value = null;
+  try {
+    const entitlement = await api.marketplaceGrantFree(row.id);
+    if (entitlement.state === "granted") {
+      grantedLocally.value = { ...grantedLocally.value, [row.id]: true };
+      entitlements.value = [...entitlements.value.filter((item) => item.listing_id !== row.id), entitlement];
+      entitlementsLoaded.value = true;
+    } else {
+      marketplaceActionError.value = "grant_failed";
+    }
+  } catch (e) {
+    const code = errorCode(e);
+    if ((code === "not_signed_in" || code === "unauthorized") && marketplace.value) {
+      marketplace.value = { ...marketplace.value, signed_in: false, state: "signed_out" };
+    }
+    marketplaceActionError.value = code;
+  } finally {
+    granting.value = null;
+  }
+}
+
+onMounted(() => {
+  void load();
+  void loadMarketplace();
+});
 
 async function apply(work: Promise<SkillsState>): Promise<void> {
   busy.value = true;
@@ -371,6 +550,112 @@ async function confirmHelper(): Promise<void> {
 
   <template v-else>
     <p v-if="error" role="alert" class="warn">{{ error }}</p>
+
+    <section class="card marketplace">
+      <h2>{{ t.skills.marketplace.title }}</h2>
+      <p class="muted">{{ t.skills.marketplace.intro }}</p>
+
+      <p v-if="marketplaceLoading && !marketplace" class="muted">{{ t.common.loading }}</p>
+      <p v-else-if="!marketplace && marketplaceError" role="alert" class="warn">
+        {{ marketplaceErrorText(marketplaceError) }}
+        <button class="link" :disabled="marketplaceLoading" @click="loadMarketplace">{{ t.common.retry }}</button>
+      </p>
+      <template v-else-if="marketplace">
+        <p v-if="marketplace.setup === 'not_set_up'" class="muted">{{ t.skills.marketplace.states.notSetUp }}</p>
+        <template v-else-if="marketplace.setup === 'invalid'">
+          <p role="alert" class="warn">{{ t.skills.marketplace.states.invalid }}</p>
+          <p class="small muted">{{ marketplaceInvalidReason }}</p>
+        </template>
+        <template v-else>
+          <p v-if="!marketplace.signed_in" class="muted">
+            {{ t.skills.marketplace.states.signedOut }}
+            <NuxtLink to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
+          </p>
+          <p v-if="marketplaceActionError" role="alert" class="warn">{{ actionErrorText(marketplaceActionError) }}</p>
+          <p v-if="detailError" role="alert" class="warn">{{ marketplaceErrorText(detailError) }}</p>
+          <p v-if="marketplaceLoading" class="muted">{{ t.common.loading }}</p>
+          <p v-else-if="marketplaceError" role="alert" class="warn">
+            {{ marketplaceErrorText(marketplaceError) }}
+            <button class="link" :disabled="marketplaceLoading" @click="loadMarketplace">{{ t.common.retry }}</button>
+          </p>
+          <template v-else-if="marketplaceCatalogTried">
+            <p v-if="marketplaceRows.length === 0" class="muted">{{ t.skills.marketplace.states.empty }}</p>
+            <ul v-else class="known marketplace-list">
+              <li v-for="row in marketplaceRows" :key="row.id" class="marketplace-row">
+                <div class="grow">
+                  <h3 class="marketplace-title" dir="auto"><bdi>{{ row.title }}</bdi></h3>
+                  <p class="muted" dir="auto"><bdi>{{ row.description }}</bdi></p>
+                  <p class="small muted">
+                    <bdi>{{ row.publisher.display_name }}</bdi>
+                    · {{ publisherKindText(row.publisher.kind) }}
+                    · {{ t.skills.marketplace.permissionsLabel }}:
+                    <template v-if="row.permissions.length === 0">{{ t.skills.marketplace.permissionsNone }}</template>
+                    <template v-for="(permission, index) in row.permissions" :key="permission">
+                      <span v-if="index > 0">, </span>{{ permissionText(permission) }}
+                    </template>
+                  </p>
+                  <p class="marketplace-badges flex flex-wrap gap-2 text-xs">
+                    <span class="inline-flex items-center rounded-full border border-[var(--line-2)] px-2 py-0.5">{{ pricingBadge(row) }}</span>
+                    <span class="inline-flex items-center rounded-full border border-[var(--line-2)] px-2 py-0.5">{{ officialBadge(row) }}</span>
+                    <span
+                      v-if="entitlementBadge(row)"
+                      class="inline-flex items-center rounded-full border border-[var(--line-2)] px-2 py-0.5"
+                    >
+                      {{ entitlementBadge(row) }}
+                    </span>
+                  </p>
+
+                  <div v-if="selectedListing?.listing.id === row.id" class="marketplace-detail confirm">
+                    <p><strong>{{ t.skills.marketplace.publisherLabel }}:</strong> <bdi>{{ selectedListing.listing.publisher.display_name }}</bdi> · {{ publisherKindText(selectedListing.listing.publisher.kind) }}</p>
+                    <p>
+                      <strong>{{ t.skills.marketplace.permissionsLabel }}:</strong>
+                      <template v-if="selectedListing.listing.permissions.length === 0">{{ t.skills.marketplace.permissionsNone }}</template>
+                      <template v-for="(permission, index) in selectedListing.listing.permissions" :key="permission">
+                        <span v-if="index > 0">, </span>{{ permissionText(permission) }}
+                      </template>
+                    </p>
+                    <p><strong>{{ t.skills.marketplace.reviewLabel }}:</strong> {{ reviewText(selectedListing.listing.review_status) }}</p>
+                    <p class="small muted">
+                      {{ fill(t.skills.marketplace.versionLabel, { n: formatNumber(lang, selectedListing.listing.version) }) }}
+                      <span v-if="selectedListing.listing.changelog"> · <bdi>{{ selectedListing.listing.changelog }}</bdi></span>
+                    </p>
+                  </div>
+
+                  <div class="actions">
+                    <button :disabled="busy || detailLoading === row.id" @click="openListing(row)">
+                      {{ selectedListing?.listing.id === row.id ? t.skills.marketplace.hideDetail : t.skills.marketplace.detail }}
+                    </button>
+                    <template v-if="row.pricing === 'free'">
+                      <template v-if="entitlementStatus(row) === 'granted'">
+                        <span class="small muted">{{ t.skills.marketplace.badges.included }}</span>
+                      </template>
+                      <template v-else-if="!marketplace.signed_in">
+                        <NuxtLink to="/account">{{ t.skills.marketplace.signIn }}</NuxtLink>
+                      </template>
+                      <button v-else :disabled="busy || granting === row.id" @click="grantFree(row)">
+                        {{ granting === row.id ? t.skills.marketplace.granting : t.skills.marketplace.grant }}
+                      </button>
+                    </template>
+                    <template v-else-if="row.pricing === 'paid'">
+                      <span class="small muted">{{ fill(t.skills.marketplace.priceLabel, { price: priceText(row) }) }}</span>
+                      <button v-if="entitlementStatus(row) === 'granted'" disabled>{{ t.skills.marketplace.useSoon }}</button>
+                      <template v-else>
+                        <button disabled>{{ fill(t.skills.marketplace.buy, { price: priceText(row) }) }}</button>
+                        <span class="small muted">{{ t.skills.marketplace.buyUnavailable }}</span>
+                      </template>
+                    </template>
+                    <template v-else>
+                      <button disabled>{{ t.skills.marketplace.useSoon }}</button>
+                    </template>
+                  </div>
+                </div>
+              </li>
+            </ul>
+          </template>
+          <p v-else class="muted">{{ t.common.loading }}</p>
+        </template>
+      </template>
+    </section>
 
     <section class="card">
       <h2>{{ t.skills.what }}</h2>

@@ -37,6 +37,7 @@ image.workspace = true
 nokhwa.workspace = true
 xcap.workspace = true
 gateway-models.workspace = true
+gateway-marketplace.workspace = true
 gateway-payments.workspace = true
 serde.workspace = true
 serde_json.workspace = true

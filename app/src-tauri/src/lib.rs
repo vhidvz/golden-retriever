@@ -12,6 +12,7 @@ mod error;
 mod identity;
 mod life;
 mod log;
+mod marketplace;
 mod mcp;
 mod mind;
 mod models;
@@ -72,6 +73,8 @@ pub struct AppState {
     /// The skills host: the one-at-a-time run, the pending approval, the last result and the
     /// way back. The page only sends names and arguments.
     pub skills: skills::Skills,
+    /// The marketplace shelf's last reachability observation (in memory only).
+    pub marketplace: marketplace::MarketplaceHost,
     /// Desktop senses, voice capture and the vision-guided desktop agent (D-042).
     pub senses: Arc<senses::SensesHost>,
     /// Workflow recording and replay state (FR-WORK).
@@ -140,6 +143,7 @@ impl AppState {
             mcp,
             usage,
             skills,
+            marketplace: marketplace::MarketplaceHost::default(),
             senses,
             workflows: workflows::WorkflowsHost::new(),
             reflection: reflection::ReflectionHost::default(),
@@ -553,6 +557,11 @@ pub fn run() {
             skills::commands::skill_undo,
             skills::commands::helper_dry_run,
             skills::commands::helper_run,
+            marketplace::marketplace_state,
+            marketplace::marketplace_catalog,
+            marketplace::marketplace_listing,
+            marketplace::marketplace_entitlements,
+            marketplace::marketplace_grant_free,
             workflows::workflows_state,
             workflows::workflow_record_start,
             workflows::workflow_record_stop,

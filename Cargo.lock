@@ -2226,6 +2226,7 @@ dependencies = [
  "dbus",
  "enigo",
  "futures-util",
+ "gateway-marketplace",
  "gateway-models",
  "gateway-payments",
  "gateway-sim",

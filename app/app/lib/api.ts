@@ -463,6 +463,79 @@ export interface SkillsState {
   can_undo: boolean;
 }
 
+/** The marketplace's shared connection setup: not set up, invalid or configured. */
+export type MarketplaceSetupState = "not_set_up" | "invalid" | "configured";
+/** What the marketplace shelf reads now; reachability is an observation, never "connected". */
+export type MarketplaceLifecycleState = "not_set_up" | "invalid" | "configured" | "unreachable" | "signed_out";
+
+export interface MarketplaceStateView {
+  setup: MarketplaceSetupState;
+  /** A stable invalid reason code, never a raw server message. */
+  reason: string | null;
+  signed_in: boolean;
+  state: MarketplaceLifecycleState;
+  /** Null until a catalog read is attempted, then whether the last read worked. */
+  catalog_available: boolean | null;
+}
+
+export interface MarketplacePublisher {
+  id: string;
+  display_name: string;
+  kind: "official" | "unofficial" | "other";
+}
+
+/** One catalog card: public metadata only. There is no plaintext skill body field. */
+export interface MarketplaceRow {
+  id: string;
+  skill_id: string;
+  title: string;
+  description: string;
+  publisher: MarketplacePublisher;
+  pricing: "free" | "paid" | "other";
+  price_micro: number;
+  currency: string;
+  version: number;
+  permissions: string[];
+  min_buddy_version: string;
+  changelog: string;
+  official: boolean;
+  /** Known from a listing detail's version; null when the catalog row did not carry it. */
+  review_status: string | null;
+}
+
+export interface MarketplaceVersion {
+  version: number;
+  permissions: string[];
+  review_status: string | null;
+  changelog: string;
+  min_buddy_version: string;
+  published_at: string | null;
+  artifact_size: number;
+}
+
+export interface MarketplaceListing {
+  listing: MarketplaceRow;
+  versions: MarketplaceVersion[];
+}
+
+export interface MarketplaceEntitlement {
+  id: string;
+  listing_id: string;
+  skill_id: string | null;
+  title: string | null;
+  version: number | null;
+  kind: "free" | "paid" | "other";
+  state: "granted" | "revoked" | "expired" | "other";
+  granted_at: string | null;
+}
+
+export interface MarketplaceFilter {
+  buddy?: string;
+  pricing?: string;
+  publisher_kind?: string;
+  q?: string;
+}
+
 /** One typed step of a routine; the Rust enum is adjacently tagged by `kind`. */
 export type WorkflowStep =
   | { kind: "open_app"; app: string }
@@ -990,6 +1063,18 @@ export const api = {
   helperDryRun: (name: string, args: Record<string, string>) => invoke<HelperPreview>("helper_dry_run", { name, arguments: args }),
   helperRun: (name: string, args: Record<string, string>, confirmed: boolean) =>
     invoke<SkillOutcome>("helper_run", { name, arguments: args, confirmed }),
+
+  marketplaceState: () => invoke<MarketplaceStateView>("marketplace_state"),
+  marketplaceCatalog: (filter: MarketplaceFilter = {}) =>
+    invoke<MarketplaceRow[]>("marketplace_catalog", {
+      buddy: filter.buddy ?? null,
+      pricing: filter.pricing ?? null,
+      publisherKind: filter.publisher_kind ?? null,
+      q: filter.q ?? null,
+    }),
+  marketplaceListing: (listingId: string) => invoke<MarketplaceListing>("marketplace_listing", { listingId }),
+  marketplaceEntitlements: () => invoke<MarketplaceEntitlement[]>("marketplace_entitlements"),
+  marketplaceGrantFree: (listingId: string) => invoke<MarketplaceEntitlement>("marketplace_grant_free", { listingId }),
   workflowsState: () => invoke<WorkflowsView>("workflows_state"),
   workflowRecordStart: (name: string) => invoke<WorkflowsView>("workflow_record_start", { name }),
   workflowRecordStop: () => invoke<WorkflowsView>("workflow_record_stop"),
