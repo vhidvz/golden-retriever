@@ -23,14 +23,14 @@ async fn local_stub() -> http_stub::Stub {
 /// model list alone.
 async fn assert_local_chat(fixture: &Fixture, state: &testing::AppState, request: &str) {
     let before = fixture.sim.requests_served();
-    let list_before: Vec<String> = state.ai.local.models().await.expect("the local list").into_iter().map(|model| model.name).collect();
+    let list_before: Vec<String> = state.ai.local().models().await.expect("the local list").into_iter().map(|model| model.name).collect();
     let events = support::Events::default();
     support::drive(state, support::turn(request, testing::Route::Local, LOCAL_MODEL, "hi", false), &events, cancel()).await;
     assert!(events.finished(), "{request}: the local chat finished: {:?}", events.all());
     assert!(events.failed().is_empty(), "{request}: no failure reaches the person");
     assert_eq!(events.deltas(), ["woof", "!"], "{request}: the answer streamed");
     assert_eq!(fixture.sim.requests_served(), before, "{request}: zero remote requests during the local chat");
-    let list_after: Vec<String> = state.ai.local.models().await.expect("the local list").into_iter().map(|model| model.name).collect();
+    let list_after: Vec<String> = state.ai.local().models().await.expect("the local list").into_iter().map(|model| model.name).collect();
     assert_eq!(list_after, list_before, "{request}: the local model list is unchanged");
     assert_clean(&fixture.sim);
 }

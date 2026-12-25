@@ -73,7 +73,7 @@ pub struct Ai {
 impl Ai {
     /// A snapshot of the local runtime client: the configured fallback or the managed one.
     /// `LocalRuntime` is cheap to clone (a URL and an HTTP client handle).
-    pub(crate) fn local(&self) -> LocalRuntime {
+    pub fn local(&self) -> LocalRuntime {
         self.local.read().unwrap_or_else(|p| p.into_inner()).clone()
     }
 

@@ -40,7 +40,7 @@ async fn the_app_runs_without_tauri() {
 
     let state = testing::state_with(testing::paths_in(&dir.0).unwrap(), None, testing::ai_at(&runtime.base), clock.clone()).unwrap();
 
-    let models = state.ai.local.models().await.unwrap();
+    let models = state.ai.local().models().await.unwrap();
     assert_eq!(models.len(), 2);
     assert_eq!(models[0].name, "llama3.2:3b");
     assert!(!models[0].remote, "an installed model is local and free");
