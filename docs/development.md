@@ -10,7 +10,7 @@ gateway contracts are in the superrepo, under `docs/golden-retriever/`.
 | C/C++ toolchain | Visual Studio Build Tools with **Desktop development with C++** (MSVC and a Windows SDK) | `build-essential` |
 | Webview | WebView2: preinstalled on Windows 11 and current Windows 10. The installer fetches it where missing | `libwebkit2gtk-4.1-dev` |
 | Other system libraries | none (the VS C++ toolchain builds the bundled MJPEG decoder) | `libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev file libgtk-layer-shell-dev libasound2-dev libpipewire-0.3-dev libgbm-dev libdrm-dev libegl-dev libdbus-1-dev libxcb1-dev libxcb-randr0-dev libclang-dev` |
-| Rust | 1.94 or newer via rustup, with the default `x86_64-pc-windows-msvc` host | 1.94 or newer via rustup |
+| Rust | 1.97 or newer via rustup, with the default `x86_64-pc-windows-msvc` host | 1.97 or newer via rustup |
 | Node | 22.22.3 or newer (Nuxt 4.7.1's engine floor; `app/package.json` states it) | same |
 | pnpm | `corepack enable` installs the version `app/package.json` names (11.21.0) | same |
 

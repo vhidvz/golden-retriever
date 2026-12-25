@@ -22,7 +22,8 @@ resolver = "3"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-# Tauri 2.13 needs 1.92; its official plugins state 1.94. Keep the higher floor.
+# Tauri 2.13 needs 1.92; its official plugins state 1.94; the pinned Wasmtime 51.0.1
+# runtime needs 1.97. Keep the higher floor.
 rust-version = "1.97"
 repository = "https://github.com/vhidvz/golden-retriever"
 
