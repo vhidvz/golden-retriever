@@ -66,7 +66,7 @@ function digestLines(notice: Notice): string[] {
   }
   const lines: string[] = [];
   if (parts.length > 0) {
-    lines.push(fill(welcome.digest, { summary: parts.join(lang.value === "fa" ? "، " : ", ") }));
+    lines.push(fill(welcome.digest, { summary: parts.join(", ") }));
   }
   const waiting = Number(digest.waiting ?? 0);
   if (Number.isFinite(waiting) && waiting > 0) {
@@ -92,7 +92,7 @@ function workflowStepText(step: WorkflowStep): string {
 
 function workflowStoryboard(notice: Notice): string {
   const steps = Array.isArray(notice.data.steps) ? (notice.data.steps as WorkflowStep[]) : [];
-  return steps.map(workflowStepText).join(lang.value === "fa" ? "، " : ", ");
+  return steps.map(workflowStepText).join(", ");
 }
 
 function isOpen(key: string): boolean {

@@ -49,10 +49,9 @@ function trickName(id: string): string {
   return t.value.train.tricks[id] ?? t.value.common.unknown;
 }
 
-/** A list in the reader's language: commas and "and", or the Persian separator and «و». */
+/** A list in English: commas and "and". */
 function joinParts(parts: string[]): string {
   if (parts.length <= 1) return parts[0] ?? "";
-  if (lang.value === "fa") return `${parts.slice(0, -1).join("، ")} و ${parts[parts.length - 1]}`;
   return `${parts.slice(0, -1).join(", ")}, and ${parts[parts.length - 1]}`;
 }
 

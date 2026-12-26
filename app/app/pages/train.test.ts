@@ -17,7 +17,6 @@ const apiMock = vi.hoisted(() => ({
   memoriesList: vi.fn(),
   memoryForget: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -32,7 +31,6 @@ vi.mock("~/lib/api", () => ({
     memoriesList: apiMock.memoriesList,
     memoryForget: apiMock.memoryForget,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -43,7 +41,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const STATUS = {
@@ -78,17 +75,6 @@ function outcome(message: string, over: Record<string, unknown> = {}) {
   return { heard: { kind: "praise" }, trick: null, strength: null, memory: null, message, ...over };
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -101,7 +87,6 @@ beforeEach(() => {
   apiMock.trainingFeedback.mockResolvedValue(outcome("praised"));
   apiMock.memoriesList.mockResolvedValue(MEMORIES);
   apiMock.memoryForget.mockResolvedValue(true);
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Train", () => {
@@ -338,25 +323,5 @@ describe("Train", () => {
     expect(wrapper.text()).toContain("Buddy");
 
     wrapper.unmount();
-  });
-
-  it("shows the labels and digits in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-
-    const wrapper = await mountSuspended(App, { route: "/train" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const text = wrapper.text();
-    expect(text).toContain("آموزش");
-    expect(text).toContain("غلت بزن");
-    expect(text).toContain("غریزی");
-    expect(text).toContain(formatPercent("fa", 0.35));
-    expect(text).toMatch(/[۰-۹]/);
-    expect(text).not.toContain("Instinct");
-    wrapper.unmount();
-
-    await setLanguage("English");
   });
 });

@@ -38,7 +38,7 @@ Linux and Windows are both supported platforms; the Windows runtime remains unve
 ```text
 app/                 the Tauri app: Nuxt + Tailwind front end and Rust shell
   app/               the Nuxt source: pages, layouts, components, typed command wrappers,
-                     English and Persian words
+                     English interface words
   dist/              the generated static document Tauri embeds (git-ignored)
   src-tauri/         the process: life loop, commands, tray, overlay placement
 crates/

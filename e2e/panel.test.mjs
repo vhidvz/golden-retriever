@@ -1,6 +1,6 @@
-// The panel's WebDriver smoke tests (P6, task 3): every page in English and Persian, the
-// reasons on disabled Buy buttons, a local chat started and stopped, and the allowance and
-// activity views. See e2e/README.md for how they run and what they need.
+// The panel's WebDriver smoke tests (P6, task 3): every page in English, the reasons on
+// disabled Buy buttons, a local chat started and stopped, and the allowance and activity
+// views. See e2e/README.md for how they run and what they need.
 
 import assert from "node:assert/strict";
 import { mkdirSync } from "node:fs";
@@ -18,57 +18,43 @@ const capture = async (driver, name) => {
   if (screenshots) await driver.screenshot(path.join(screenshots, `${name}.png`));
 };
 
-// Every panel page and its heading in both languages. Home's heading is his own name, data
-// rather than a translated word.
+// Every panel page and its heading. Home's heading is his own name, data rather than a
+// translated word. The panel speaks English only.
 const PAGES = {
-  home: { en: "Buddy", fa: "Buddy" },
-  notices: { en: "Notices", fa: "اعلان‌ها" },
-  talk: { en: "Talk", fa: "گفتگو" },
-  train: { en: "Train", fa: "آموزش" },
-  journal: { en: "Journal", fa: "دفترچه" },
-  about: { en: "What I know about you", fa: "آنچه از تو می‌دانم" },
-  senses: { en: "Senses and control", fa: "حس‌ها و کنترل" },
-  skills: { en: "Skills", fa: "مهارت‌ها" },
-  workflows: { en: "Workflows", fa: "روال‌ها" },
-  apps: { en: "Connected apps", fa: "برنامه‌های متصل" },
-  models: { en: "Models", fa: "مدل‌ها" },
-  account: { en: "Account", fa: "حساب" },
-  settings: { en: "Settings", fa: "تنظیمات" },
+  home: "Buddy",
+  notices: "Notices",
+  talk: "Talk",
+  train: "Train",
+  journal: "Journal",
+  about: "What I know about you",
+  senses: "Senses and control",
+  skills: "Skills",
+  workflows: "Workflows",
+  apps: "Connected apps",
+  models: "Models",
+  account: "Account",
+  settings: "Settings",
 };
 
-test("every panel page opens in English and Persian", async () => {
+test("every panel page opens in English, with no language switch", async () => {
   const temp = scratch("pages");
   let app;
   try {
     app = await launchApp(temp);
-    for (const [page, titles] of Object.entries(PAGES)) {
+    for (const [page, title] of Object.entries(PAGES)) {
       await app.navigate(page);
       const heading = await app.js(`return document.querySelector("h1").innerText.trim()`);
-      assert.equal(heading, titles.en, `en ${page}: heading`);
+      assert.equal(heading, title, `${page}: heading`);
       const main = await app.js(`return (document.querySelector("main") ?? document.body).innerText.trim().length`);
-      assert.ok(main > 20, `en ${page}: the page has content`);
+      assert.ok(main > 20, `${page}: the page has content`);
       await capture(app, `en-${page}`);
     }
 
-    // Switch language through the Settings page, as a person does.
     await app.navigate("settings");
-    const switched = await app.js(
-      `const button = [...document.querySelectorAll('button[role="radio"]')].find((b) => b.textContent.trim() === "فارسی");
-       if (!button) return false;
-       button.click();
-       return true;`,
-    );
-    assert.equal(switched, true, "the Persian language button exists");
-    await app.waitFor(`return document.documentElement.lang === "fa" && document.documentElement.dir === "rtl"`, "the Persian right-to-left layout");
-
-    for (const [page, titles] of Object.entries(PAGES)) {
-      await app.navigate(page);
-      const heading = await app.js(`return document.querySelector("h1").innerText.trim()`);
-      assert.equal(heading, titles.fa, `fa ${page}: heading`);
-      const main = await app.js(`return (document.querySelector("main") ?? document.body).innerText.trim().length`);
-      assert.ok(main > 20, `fa ${page}: the page has content`);
-      await capture(app, `fa-${page}`);
-    }
+    const doc = await app.js(`return { lang: document.documentElement.lang, dir: document.documentElement.dir }`);
+    assert.deepEqual(doc, { lang: "en", dir: "ltr" }, "the document stays English and left to right");
+    const radios = await app.js(`return document.querySelectorAll('button[role="radio"]').length`);
+    assert.equal(radios, 0, "no language switch is offered");
   } finally {
     await app?.close();
     temp.cleanup();

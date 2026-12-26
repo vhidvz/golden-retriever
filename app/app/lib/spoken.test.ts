@@ -3,7 +3,6 @@ import { spokenLines, spokenName } from "./spoken";
 import { dictionaries } from "./i18n";
 
 const en = dictionaries.en.apps.approval.values;
-const fa = dictionaries.fa.apps.approval.values;
 
 describe("what another program sends, in words", () => {
   it("reads an internal name as words", () => {
@@ -25,11 +24,6 @@ describe("what another program sends, in words", () => {
     ]);
     // Only the other program's own words are marked as written by it.
     expect(lines.filter((line) => line.verbatim).map((line) => line.value)).toEqual(["Lunch"]);
-  });
-
-  it("uses the reader's words and digits", () => {
-    const lines = spokenLines({ keep: false, count: 1200 }, "fa", fa);
-    expect(lines.map((line) => line.value)).toEqual(["خیر", "۱٬۲۰۰"]);
   });
 
   it("reads a full machine date as a date and a time, with the zone it was sent in", () => {

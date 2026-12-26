@@ -204,13 +204,9 @@ pub fn day_facts(state: &AppState, now: f64) -> String {
     lines.join("\n")
 }
 
-fn language_name(code: &str) -> &'static str {
-    if code == "fa" { "Persian (فارسی)" } else { "English" }
-}
-
-/// Builds the local model's prompt from the bounded day facts and existing notes.
-pub fn reflection_prompt(facts: &str, existing: &[String], language: &str) -> String {
-    let language = language_name(language);
+/// Builds the local model's prompt from the bounded day facts and existing notes. The notes
+/// are always written in English, the panel's only language.
+pub fn reflection_prompt(facts: &str, existing: &[String]) -> String {
     let facts: String = facts.trim().chars().take(FACTS_MAX_CHARS).collect();
     let mut existing_text = String::new();
     for note in existing.iter().take(EXISTING_MAX_NOTES) {
@@ -219,7 +215,7 @@ pub fn reflection_prompt(facts: &str, existing: &[String], language: &str) -> St
         existing_text.push('\n');
     }
     format!(
-        "You are the quiet evening reflection of a desktop companion dog. Write what you have learned about the person from the structured record of their day below. You never see conversations, screen text, files or microphone audio, only these facts.\n\nWrite at most 4 short notes about the person that would help a kind, helpful assistant know them better (their rhythm, their routines, what help they accept or decline). Rules:\n- Each note is one plain, warm, factual sentence in {language}, at most 20 words; no diagnosis, no advice, no scolding, no guess beyond the facts.\n- Each note has \"evidence\": one short sentence in {language} citing the facts it came from.\n- Each note has \"confidence\": \"high\", \"medium\" or \"low\".\n- Do not repeat an existing note unless these facts reinforce it; to reinforce one, repeat its text exactly.\n- If a new note contradicts or replaces an existing note, put the old note's exact text in \"replaces\".\n- If the facts are too thin, return no notes.\n\nAnswer with ONLY one JSON object of this shape:\n{{\"notes\":[{{\"text\":\"...\",\"evidence\":\"...\",\"confidence\":\"low\",\"replaces\":\"optional exact old note text\"}}]}}\n\nFacts:\n{facts}\n\nExisting notes:\n{existing_text}\n"
+        "You are the quiet evening reflection of a desktop companion dog. Write what you have learned about the person from the structured record of their day below. You never see conversations, screen text, files or microphone audio, only these facts.\n\nWrite at most 4 short notes about the person that would help a kind, helpful assistant know them better (their rhythm, their routines, what help they accept or decline). Rules:\n- Each note is one plain, warm, factual sentence in English, at most 20 words; no diagnosis, no advice, no scolding, no guess beyond the facts.\n- Each note has \"evidence\": one short sentence in English citing the facts it came from.\n- Each note has \"confidence\": \"high\", \"medium\" or \"low\".\n- Do not repeat an existing note unless these facts reinforce it; to reinforce one, repeat its text exactly.\n- If a new note contradicts or replaces an existing note, put the old note's exact text in \"replaces\".\n- If the facts are too thin, return no notes.\n\nAnswer with ONLY one JSON object of this shape:\n{{\"notes\":[{{\"text\":\"...\",\"evidence\":\"...\",\"confidence\":\"low\",\"replaces\":\"optional exact old note text\"}}]}}\n\nFacts:\n{facts}\n\nExisting notes:\n{existing_text}\n"
     )
 }
 
@@ -270,9 +266,8 @@ async fn run_reflection(state: &AppState) -> Result<Reflection, CmdError> {
     }
     let model = view.model.ok_or(CmdError::new("local_model_missing"))?;
     let facts = day_facts(state, now);
-    let language = state.life.language().unwrap_or_else(|| "en".into());
     let existing: Vec<String> = doc.visible(now).into_iter().map(|note| note.text).collect();
-    let prompt = reflection_prompt(&facts, &existing, &language);
+    let prompt = reflection_prompt(&facts, &existing);
     let text = models::ask_local(state, &model, prompt).await.map_err(CmdError::new)?;
     let proposals = parse_notes(&text);
     let saved = state
@@ -591,22 +586,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_persian_person_gets_a_persian_prompt() {
-        let reply = notes_json(&[("صبح‌ها اول ایمیل را باز می‌کنی.", "سه روز صبح.", "medium")]);
-        let stub = Stub::start(vec![answer_with(&reply)]).await;
-        let dir = TempDir::new();
-        let state = app_state(&dir, &stub.base);
-        models::seed_local_models_for_test(&state, &["gemma4:e4b"]);
-        state.life.set_language("fa").unwrap();
-
-        let view = reflection_run_in(&state).await.unwrap();
-        assert_eq!(view.notes.len(), 1);
-        assert!(view.notes[0].text.contains("ایمیل"));
-        let body = &chat_bodies(&stub)[0];
-        assert!(body.contains("Persian"), "the prompt asks for Persian notes: {body}");
-    }
-
-    #[tokio::test]
     async fn a_malformed_model_answer_adds_nothing_and_still_marks_the_run() {
         let stub = Stub::start(vec![answer_with("I am not JSON at all.")]).await;
         let dir = TempDir::new();
@@ -715,7 +694,7 @@ mod tests {
 
     #[test]
     fn prompts_and_parsing_are_bounded_and_forgiving() {
-        let prompt = reflection_prompt(&"fact line\n".repeat(2_000), &["old note".to_string()], "en");
+        let prompt = reflection_prompt(&"fact line\n".repeat(2_000), &["old note".to_string()]);
         assert!(prompt.contains("Facts:"), "the prompt has its sections");
         assert!(prompt.len() < 12_000, "the prompt is bounded: {}", prompt.len());
         assert!(prompt.contains("English"));

@@ -16,7 +16,6 @@ const apiMock = vi.hoisted(() => ({
   reflectionForgetNote: vi.fn(),
   reflectionEditNote: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -30,7 +29,6 @@ vi.mock("~/lib/api", () => ({
     reflectionForgetNote: apiMock.reflectionForgetNote,
     reflectionEditNote: apiMock.reflectionEditNote,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -41,7 +39,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 /** Local-time Unix seconds, so the date shown is the test machine's calendar either way. */
@@ -117,17 +114,6 @@ const REFLECTION = {
 
 const NO_NOTES = { ...REFLECTION, notes: [], last_run_at: null, last_run_added: null };
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -141,7 +127,6 @@ beforeEach(() => {
   apiMock.reflectionEditNote.mockImplementation((id: number, text: string) =>
     Promise.resolve({ ...REFLECTION, notes: REFLECTION.notes.map((note) => (note.id === id ? { ...note, text } : note)) }),
   );
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("About you", () => {
@@ -371,28 +356,5 @@ describe("About you", () => {
     expect(text).not.toContain("Loading…");
 
     wrapper.unmount();
-  });
-
-  it("shows the labels and digits in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-
-    const wrapper = await mountSuspended(App, { route: "/about" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const text = wrapper.text();
-    expect(text).toContain("آنچه از تو می‌دانم");
-    expect(text).toContain("آنچه خواستید به یاد بسپارد");
-    expect(text).toContain("آنچه متوجه شده‌ام");
-    expect(text).toContain("مرور روز");
-    expect(text).toContain("روال‌هایی که متوجه شده");
-    expect(text).toContain("واژه‌هایی که یادش دادید");
-    expect(text).toContain(formatNumber("fa", 14));
-    expect(text).toMatch(/[۰-۹]/);
-    expect(text).not.toContain("What I know about you");
-    wrapper.unmount();
-
-    await setLanguage("English");
   });
 });

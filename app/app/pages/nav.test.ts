@@ -12,7 +12,6 @@ const apiMock = vi.hoisted(() => ({
   aiOverview: vi.fn(),
   noticesList: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -23,18 +22,18 @@ vi.mock("~/lib/api", () => ({
     aiOverview: apiMock.aiOverview,
     noticesList: apiMock.noticesList,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
 
+// A `language` field saved by an earlier version; the panel ignores it (D-081).
 const SETUP = {
   settings_file: "",
   settings_file_exists: false,
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
+  language: "fa",
 };
 
 const STATUS = {
@@ -84,23 +83,11 @@ function href(link: { attributes(name: string): string | undefined }): string {
   return (link.attributes("href") ?? "").replace(/\/?#(?=\/)/, "");
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
   apiMock.noticesList.mockResolvedValue({ notices: [], unread: 0, quiet: false });
-  apiMock.setLanguage.mockResolvedValue(undefined);
   // The Talk page reads the routes and models when it mounts; the sidebar test needs no more.
   apiMock.aiOverview.mockResolvedValue({
     local: { url: "", running: false, version: null, models: [] },
@@ -162,33 +149,27 @@ describe("The sidebar", () => {
     talk.unmount();
   });
 
-  it("shows the Persian labels after the language is switched", async () => {
-    await setLanguage("فارسی");
-
+  // The panel is English only. A language saved by an earlier version is ignored.
+  it("keeps the English labels and left-to-right layout when Persian was saved before", async () => {
     const wrapper = await mountSuspended(App, { route: "/" });
     await flushPromises();
     expect(sidebarLinks(wrapper).map((link) => link.text())).toEqual([
-      "خانه",
-      "اعلان‌ها",
-      "گفتگو",
-      "آموزش",
-      "دفترچه",
-      "دربارهٔ تو",
-      "حس‌ها",
-      "مهارت‌ها",
-      "روال‌ها",
-      "برنامه‌های متصل",
-      "مدل‌ها",
-      "حساب",
-      "تنظیمات",
+      "Home",
+      "Notices",
+      "Talk",
+      "Train",
+      "Journal",
+      "About you",
+      "Senses",
+      "Skills",
+      "Workflows",
+      "Connected apps",
+      "Models",
+      "Account",
+      "Settings",
     ]);
-    expect(wrapper.findAll("nav.sidebar .nav-group").map((group) => group.text())).toEqual([
-      "با او",
-      "روی رایانه",
-      "مدل‌ها و حساب",
-    ]);
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.documentElement.dir).toBe("ltr");
     wrapper.unmount();
-
-    await setLanguage("English");
   });
 });

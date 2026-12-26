@@ -34,7 +34,7 @@ function simple(value: unknown, lang: Language, words: Words): { text: string; v
   if (value === null || value === undefined || value === "") return { text: words.nothing, verbatim: false };
   if (value === true) return { text: words.yes, verbatim: false };
   if (value === false) return { text: words.no, verbatim: false };
-  if (typeof value === "number") return { text: formatNumber(lang, value, Number.isInteger(value) ? 0 : 6).replace(/([.٫]\d*?[^0۰])[0۰]+$/, "$1"), verbatim: false };
+  if (typeof value === "number") return { text: formatNumber(lang, value, Number.isInteger(value) ? 0 : 6).replace(/(\.\d*?[^0])0+$/, "$1"), verbatim: false };
   if (typeof value !== "string") return null;
   if (REFERENCE.test(value)) return { text: fill(words.reference, { id: value }), verbatim: false };
   if (MOMENT.test(value) && !Number.isNaN(Date.parse(value))) {

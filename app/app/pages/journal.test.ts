@@ -11,7 +11,6 @@ const apiMock = vi.hoisted(() => ({
   journalDaily: vi.fn(),
   exportData: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -20,7 +19,6 @@ vi.mock("~/lib/api", () => ({
     journalDaily: apiMock.journalDaily,
     exportData: apiMock.exportData,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -31,7 +29,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 /** Local-time Unix seconds, so the day grouping is the test machine's calendar either way. */
@@ -68,24 +65,12 @@ const EMPTY_DAY = {
   taught: [],
 };
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.journalList.mockResolvedValue(ROWS);
   apiMock.journalDaily.mockResolvedValue([]);
   apiMock.exportData.mockResolvedValue(EXPORTED);
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Journal", () => {
@@ -231,27 +216,6 @@ describe("Journal", () => {
 
     wrapper.unmount();
   });
-
-  it("shows the labels and digits in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-
-    const wrapper = await mountSuspended(App, { route: "/journal" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const text = wrapper.text();
-    expect(text).toContain("دفترچه");
-    expect(text).toContain("به او غذا دادید");
-    expect(text).toContain("نوازشش کردید");
-    expect(text).toContain(formatNumber("fa", 5_000));
-    expect(text).toContain("۱۴:۰۵");
-    expect(text).toMatch(/[۰-۹]/);
-    expect(text).not.toContain("You fed him");
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
   it("tells today in his own words from the day's counts and taught words", async () => {
     const today = localMidnight(0);
     const yesterday = localMidnight(1);
@@ -284,33 +248,6 @@ describe("Journal", () => {
     // The date headings use the reader's calendar.
     expect(daily.findAll("h3").map((heading) => heading.text())).toEqual([formatDate("en", today), formatDate("en", yesterday)]);
     wrapper.unmount();
-  });
-
-  it("writes the daily line in Persian with Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.journalDaily.mockResolvedValue([
-      {
-        ...EMPTY_DAY,
-        day: localMidnight(0),
-        watched: true,
-        petted: 2,
-        napped: 2,
-        taught: [{ cue: "invoice", trick: "sit" }],
-      },
-    ]);
-    const wrapper = await mountSuspended(App, { route: "/journal" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const daily = wrapper.find(".card.daily");
-    expect(daily.text()).toContain("به زبان خودش");
-    const line = daily.find(".daily-line").text();
-    expect(line).toContain("امروز کنار میزت نگهبانی دادم، ۲ چرت زدم، از تو ۲ نوازش گرفتم و یاد گرفتم که «invoice» یعنی");
-    expect(line).toMatch(/[۰-۹]/);
-    expect(line).not.toContain("Today I");
-    wrapper.unmount();
-    await setLanguage("English");
   });
 
   it("says the daily lines failed without breaking the rest of the journal", async () => {

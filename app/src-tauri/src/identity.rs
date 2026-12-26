@@ -193,16 +193,15 @@ impl Identity {
         state.reload_connections();
     }
 
-    /// The sign-in connection as configured, with the app's own language for the loopback
-    /// page (D-036). `None` when the settings have no usable identity section.
+    /// The sign-in connection as configured, with the app's English for the loopback page.
+    /// `None` when the settings have no usable identity section.
     fn config(state: &AppState) -> Result<IdentityConfig, SignInError> {
         let connections = state.connections();
         match (&connections.identity, &connections.identity_config) {
             (crate::settings::Setup::Configured, Some(config)) => {
                 let mut config = (**config).clone();
-                // The browser's Accept-Language is the fallback when the app has no known
-                // language; the app's owns this when it does.
-                config.language = state.life.language().filter(|language| language == "en" || language == "fa");
+                // The app speaks English only, so the browser's Accept-Language is not used.
+                config.language = Some("en".to_owned());
                 Ok(config)
             }
             (crate::settings::Setup::Invalid { .. }, _) => Err(SignInError::Invalid),

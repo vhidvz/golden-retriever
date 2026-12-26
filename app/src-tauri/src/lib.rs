@@ -277,7 +277,6 @@ struct SetupInfo {
     mcp: Setup,
     mcp_file: String,
     mcp_file_exists: bool,
-    language: String,
     show_desktop_dog: bool,
     dog_monitor: String,
     monitors: Vec<overlay::MonitorOption>,
@@ -298,7 +297,6 @@ fn setup_info(app: AppHandle, state: State<'_, Arc<AppState>>) -> SetupInfo {
         mcp: mcp.state,
         mcp_file: mcp.file.display().to_string(),
         mcp_file_exists: mcp.file_exists,
-        language: state.life.language().filter(|l| l == "fa" || l == "en").unwrap_or_else(|| "en".into()),
         show_desktop_dog: settings.show_desktop_dog,
         dog_monitor: settings.dog_monitor,
         monitors: overlay::monitor_options(&app, panel.as_ref()),
@@ -376,19 +374,6 @@ fn sign_in_cancel(state: State<'_, Arc<AppState>>) {
 async fn sign_out(state: State<'_, Arc<AppState>>) -> Result<account::AccountOverview, CmdError> {
     state.identity.sign_out(&state).await;
     Ok(state.account.overview(&state).await)
-}
-
-#[tauri::command]
-fn set_language(app: AppHandle, state: State<'_, Arc<AppState>>, language: String) -> Result<(), CmdError> {
-    if language != "en" && language != "fa" {
-        return Err(CmdError::new("internal"));
-    }
-    state.life.set_language(&language).map_err(|e| {
-        warning!("could not save the language: {e:#}");
-        CmdError::new("internal")
-    })?;
-    tray::refresh(&app);
-    Ok(())
 }
 
 fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
@@ -506,7 +491,6 @@ pub fn run() {
             life_action,
             life_rename,
             setup_info,
-            set_language,
             set_show_desktop_dog,
             set_dog_monitor,
             update::update_state,

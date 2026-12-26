@@ -6,7 +6,6 @@ import App from "~/app.vue";
 
 const apiMock = vi.hoisted(() => ({
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
   lifeStatus: vi.fn(),
   lifeAction: vi.fn(),
   noticesList: vi.fn(),
@@ -45,7 +44,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const STATUS = { state: { name: "Rex" }, needs: {}, asleep_by_user: false, show_desktop_dog: false, data_dir: "/tmp/buddy" };
@@ -131,20 +129,9 @@ function card(wrapper: VueWrapper, title: string) {
   return found!;
 }
 
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
-  apiMock.setLanguage.mockResolvedValue(undefined);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
   apiMock.lifeAction.mockResolvedValue(STATUS);
   apiMock.noticesList.mockResolvedValue({ notices: [], unread: 0, quiet: false });
@@ -363,25 +350,6 @@ describe("Senses", () => {
     await flushPromises();
     expect(apiMock.sensesClearObservations).toHaveBeenCalledTimes(1);
     wrapper.unmount();
-  });
-
-  it("renders Persian labels and keeps the actions localized", async () => {
-    await setLanguage("فارسی");
-    apiMock.sensesState.mockResolvedValue({
-      ...BASE,
-      senses: { ...BASE.senses, screen: true },
-      desktop_control: true,
-      state: "awaiting_approval",
-      pending: PENDING.pending,
-    });
-    const wrapper = await mountSuspended(App, { route: "/senses" });
-    await flushPromises();
-    expect(wrapper.text()).toContain("حس‌ها و کنترل");
-    expect(wrapper.text()).toContain("سیگنال‌ها و الگوهای دسکتاپ");
-    expect(wrapper.text()).toContain("کلیک چپ در ۱۰، ۲۰");
-    expect(wrapper.text()).toContain("نوشتن: hello");
-    wrapper.unmount();
-    await setLanguage("English");
   });
 
   it("shows the focused control and typing context without any text and clears the notes", async () => {

@@ -17,7 +17,6 @@ vi.mock("~/lib/api", () => ({
     lifeAction: apiMock.lifeAction,
     rename: vi.fn(),
     setupInfo: apiMock.setupInfo,
-    setLanguage: vi.fn(),
   },
   errorCode: () => "internal",
 }));

@@ -1351,8 +1351,8 @@ pub async fn mcp_set_enabled(app: tauri::AppHandle, state: State<'_, Arc<AppStat
             Transport::Http { .. } => {
                 let opener: Arc<dyn crate::ports::Opener> = Arc::new(crate::ports::AppOpener::new(app));
                 let shell = Arc::new(ShellOpener(opener));
-                let language = state.life.language().filter(|language| language == "en" || language == "fa");
-                let auth = HttpAuth::new(shell, language, MCP_SIGN_IN_TIMEOUT);
+                // The app speaks English only, so the sign-in page ignores the browser language.
+                let auth = HttpAuth::new(shell, Some("en".to_owned()), MCP_SIGN_IN_TIMEOUT);
                 state.mcp.connect_interactive(&updated, auth).await.err()
             }
             Transport::Stdio { .. } => state.mcp.connect(&updated).await.err(),

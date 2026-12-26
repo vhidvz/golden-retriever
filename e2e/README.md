@@ -7,11 +7,11 @@ themselves.
 | File | What it is |
 | --- | --- |
 | `support.mjs` | Starts the simulator (`gateway-sim --config <file>`), a local runtime stub speaking the runtime's NDJSON chat stream, and the app via `tauri-driver`; signs the sim's test account in. |
-| `panel.test.mjs` | The four smoke tests: every panel page in English and Persian; the reasons on disabled Buy buttons; a local chat started and stopped; the allowance and activity views of a paid pass. |
+| `panel.test.mjs` | The four smoke tests: every panel page in English with no language switch; the reasons on disabled Buy buttons; a local chat started and stopped; the allowance and activity views of a paid pass. |
 
 ## What the tests prove, and what they do not
 
-They prove the panel pages render in both languages and right-to-left layout, the account
+They prove the panel pages render in English and stay left to right, the account
 page words its disabled Buy reasons, a local chat streams and a Stop keeps the partial answer
 and closes the stream, and a paid pass's allowance and activity show. They run the app shell
 and the webview for real; the simulator and the local runtime are test stand-ins, so nothing

@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watchEffect } from "vue";
 import { api, type NoticesView, type PendingMcpCall } from "~/lib/api";
-import { direction, formatNumber } from "~/lib/i18n";
-import { initialize, useI18n } from "~/composables/useI18n";
+import { formatNumber } from "~/lib/i18n";
+import { useI18n } from "~/composables/useI18n";
 
 type NavItem = { to: string; label: string; badge?: number };
 type NavGroup = { label: string; items: NavItem[] };
@@ -82,12 +82,11 @@ function icon(to: string): string {
   return ICONS[to] ?? "";
 }
 
-// The document follows the interface language: right-to-left for Persian, and the app's
-// name in the window title, exactly as the React shell did.
+// The panel is English and left to right, with the app's name in the window title.
 watchEffect(() => {
   if (!import.meta.client) return;
-  document.documentElement.lang = lang.value;
-  document.documentElement.dir = direction(lang.value);
+  document.documentElement.lang = "en";
+  document.documentElement.dir = "ltr";
   document.title = t.value.appName;
 });
 
@@ -127,7 +126,6 @@ function schedulePoll(): void {
 
 onMounted(() => {
   if (!import.meta.client) return;
-  initialize();
   void loadUnread();
   void loadPendingCalls();
   schedulePoll();

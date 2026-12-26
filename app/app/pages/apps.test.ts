@@ -16,7 +16,6 @@ const apiMock = vi.hoisted(() => ({
   mcpPendingCalls: vi.fn(),
   mcpAnswerCall: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -33,7 +32,6 @@ vi.mock("~/lib/api", () => ({
     mcpPendingCalls: apiMock.mcpPendingCalls,
     mcpAnswerCall: apiMock.mcpAnswerCall,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -44,7 +42,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const VIEW = {
@@ -78,16 +75,6 @@ function serverCard(wrapper: VueWrapper, name: string) {
   return found!;
 }
 
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -101,7 +88,6 @@ beforeEach(() => {
   apiMock.mcpDisconnect.mockResolvedValue(VIEW);
   apiMock.mcpPendingCalls.mockResolvedValue([]);
   apiMock.mcpAnswerCall.mockResolvedValue([]);
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Connected apps", () => {
@@ -320,53 +306,5 @@ describe("Connected apps", () => {
     expect(apiMock.mcpAnswerCall).toHaveBeenCalledWith("call-1", true);
     expect(wrapper.find("[role='alertdialog']").exists()).toBe(false);
     wrapper.unmount();
-  });
-
-  it("shows the remote sign-in failure in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    const refused = {
-      ...VIEW,
-      servers: [{ name: "remote-one", enabled: true, transport: "remote", state: "unreachable", error: "unauthorized", tools: [] }],
-    };
-    apiMock.mcpState.mockResolvedValue(refused);
-    const wrapper = await mountSuspended(App, { route: "/apps" });
-    await flushPromises();
-
-    const card = serverCard(wrapper, "remote-one");
-    expect(card.text()).toContain("ورود به آن سرور کامل نشد. دوباره اتصال را امتحان کنید.");
-    expect(card.text()).toContain("اتصال، مرورگر را برای ورود باز می‌کند.");
-    wrapper.unmount();
-  });
-
-  it("shows the approval card in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.mcpPendingCalls.mockResolvedValue([
-      { id: "call-1", server: "calendar", tool: "search", description: null, arguments: {}, destructive: false },
-    ]);
-    const wrapper = await mountSuspended(App, { route: "/apps" });
-    await flushPromises();
-
-    const dialog = wrapper.find("[role='alertdialog']");
-    expect(dialog.text()).toContain("این کار را اجازه می‌دهید؟");
-    expect(dialog.findAll("button").map((button) => button.text())).toEqual(["فقط همین بار اجازه بده", "اجازه نده"]);
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
-
-  it("renders in Persian, right to left, with Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    const wrapper = await mountSuspended(App, { route: "/apps" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.text()).toContain("برنامه‌های متصل");
-    expect(wrapper.text()).toContain("روی این رایانه · متصل");
-    expect(wrapper.text()).toMatch(/[۰-۹]/);
-    wrapper.unmount();
-
-    await setLanguage("English");
   });
 });

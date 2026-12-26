@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
-import { formatDate, formatMicroUsd, formatPercent } from "~/lib/i18n";
+import { formatDate, formatMicroUsd } from "~/lib/i18n";
 import App from "~/app.vue";
 
 // The pages reach the Tauri commands only through `~/lib/api`; this mock stands in for the
@@ -20,7 +20,6 @@ const apiMock = vi.hoisted(() => ({
   spendingState: vi.fn(),
   spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -38,7 +37,6 @@ vi.mock("~/lib/api", () => ({
     spendingState: apiMock.spendingState,
     spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   // A command error crosses as `{ code }`, as the real bridge does.
   errorCode: (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "internal"),
@@ -60,7 +58,6 @@ const SETUP = {
   model_gateway: { state: "not_configured" },
   payment_gateway: { state: "not_configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const SIGNED_OUT = {
@@ -313,7 +310,6 @@ function installTimers() {
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
-  apiMock.setLanguage.mockResolvedValue(undefined);
   apiMock.spendingState.mockResolvedValue({
     period: "weekly",
     limit_micro: null,
@@ -556,38 +552,6 @@ describe("Account", () => {
   });
 
   // Persian: the session words are first-class and the document reads right to left.
-  it("renders the sign-in words in Persian", async () => {
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    apiMock.accountOverview.mockImplementation(respond(SIGNED_OUT));
-    apiMock.accountRefresh.mockImplementation(respond(SIGNED_OUT));
-    const wrapper = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.text()).toContain("به حساب وارد نشده‌اید.");
-    expect(wrapper.text()).toContain(
-      "نشست شما در مخزن اعتبارنامهٔ این رایانه نگه داشته می‌شود و پس از راه‌اندازی دوباره باقی می‌ماند.",
-    );
-    expect(wrapper.findAll("button").some((b) => b.text() === "ورود")).toBe(true);
-    wrapper.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
-  });
-
   it("shows the pass, balance, freshness and top-up limits from the snapshot", async () => {
     apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
     apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
@@ -639,35 +603,6 @@ describe("Account", () => {
     expect(hint.element.closest(".activity-card")).toBeNull();
     wrapper.unmount();
 
-    // Persian: the same minus and hint, with Persian digits and no Latin digits.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    const persian = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-    const faBalance = persian.findAll("p").find((p) => p.text().includes("موجودی"))!;
-    expect(faBalance.text()).toBe(`موجودی ${formatMicroUsd("fa", -2_500_000)}`);
-    expect(faBalance.text()).toMatch(/[−-]/);
-    expect(faBalance.text()).toMatch(/[۰-۹]/);
-    expect(faBalance.text()).not.toMatch(/\d/);
-    const faHint = persian.findAll("p").find((p) => p.text() === "برای استفادهٔ دوباره از این مدل‌ها، اعتبار خود را افزایش دهید")!;
-    expect(faHint).toBeDefined();
-    persian.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
-
     // Only a debt shows the hint: a positive balance, exactly zero and an unknown balance all
     // read without it. A `remaining <= 0` test or an unknown read as a debt fails here.
     for (const [snapshot, line] of [
@@ -702,43 +637,6 @@ describe("Account", () => {
     expect(line).not.toContain("$");
 
     wrapper.unmount();
-  });
-
-  it("shows the reset date in the Persian calendar and digits", async () => {
-    // The language is shared state; switch it through the Settings page, as a person would.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    apiMock.accountOverview.mockImplementation(respond(WITH_ALLOWANCE));
-    apiMock.accountRefresh.mockImplementation(respond(WITH_ALLOWANCE));
-    const wrapper = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-
-    const line = wrapper
-      .findAll("p")
-      .map((p) => p.text())
-      .find((text) => text.includes("از سهم"));
-    expect(line).toBeDefined();
-    expect(line).toContain(formatPercent("fa", 0.45));
-    expect(line).toContain(formatDate("fa", 1_800_000_000));
-    expect(line).toMatch(/[۰-۹]/);
-    expect(line).not.toMatch(/\d/);
-    expect(line).not.toContain("2027");
-    wrapper.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
   });
 
   it("renders an awaiting attempt with its reference and reopens it", async () => {
@@ -822,38 +720,6 @@ describe("Account", () => {
     expect((buy[0]!.element as HTMLButtonElement).disabled).toBe(true);
 
     wrapper.unmount();
-  });
-
-  it("shows the moved-prices reason in Persian, never the raw code", async () => {
-    apiMock.setupInfo.mockResolvedValue(SETUP);
-    apiMock.accountOverview.mockImplementation(respond(INVALID_PAYMENTS));
-    apiMock.accountRefresh.mockImplementation(respond(INVALID_PAYMENTS));
-
-    // The language is shared state; switch it through the Settings page, as a person would.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    const wrapper = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-
-    const text = wrapper.text();
-    expect(text).toContain("قیمت‌ها اکنون از درگاه پرداخت می‌آیند. `plan_prices` و `top_up_product` را از فایل تنظیمات حذف کنید.");
-    expect(text).not.toContain("prices_moved_to_gateway");
-    wrapper.unmount();
-
-    // The language is shared state; leave it as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
   });
 
   it("polls an awaiting purchase every five seconds and stops on unmount", async () => {
@@ -959,51 +825,23 @@ describe("Account", () => {
     never.unmount();
   });
 
-  // The amount is signed as the server's ledger has it: a usage day is negative, and the
-  // sign survives in both languages, with the locale's digits and minus.
-  it("shows a negative amount with its sign in both languages", async () => {
+  // The amount is signed as the server's ledger has it: a usage day is negative.
+  it("shows a negative amount with its sign", async () => {
     apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
     apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
 
     const wrapper = await mountSuspended(App, { route: "/account" });
     await flushPromises();
 
-    const english = wrapper.findAll(".activity .amount")[0]!;
-    expect(english.text()).toBe(formatMicroUsd("en", -1_500_000));
-    expect(english.text()).toMatch(/^-/);
+    const amount = wrapper.findAll(".activity .amount")[0]!;
+    expect(amount.text()).toBe(formatMicroUsd("en", -1_500_000));
+    expect(amount.text()).toMatch(/^-/);
     wrapper.unmount();
-
-    // The language is shared state; switch it through the Settings page, as a person would.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    const persian = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-    const amount = persian.findAll(".activity .amount")[0]!;
-    expect(amount.text()).toBe(formatMicroUsd("fa", -1_500_000));
-    expect(amount.text()).toMatch(/[−-]/);
-    expect(amount.text()).toMatch(/[۰-۹]/);
-    expect(amount.text()).not.toMatch(/\d/);
-    persian.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
   });
 
   // T2.3 covered usage days and top-ups; a reversal row (SC-13, SC-14) renders with its kind
   // in words and the server's sign: the refund and the lost dispute debit, the won dispute
-  // restores. The same words and signs in Persian.
+  // restores.
   it("renders reversal rows with their kind words and signs", async () => {
     apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
     apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
@@ -1023,89 +861,10 @@ describe("Account", () => {
     expect(rows[2]!.text()).toContain("Dispute reinstated");
     expect(rows[2]!.find(".amount").text()).toBe(formatMicroUsd("en", 5_000_000));
     wrapper.unmount();
-
-    // The language is shared state; switch it through the Settings page, as a person would.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    const persian = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-    const faRows = persian.findAll(".activity li");
-    expect(faRows).toHaveLength(3);
-    expect(faRows[0]!.text()).toContain("بازپرداخت");
-    expect(faRows[0]!.find(".amount").text()).toBe(formatMicroUsd("fa", -2_500_000));
-    expect(faRows[0]!.find(".amount").text()).toMatch(/[−-]/);
-    expect(faRows[0]!.find(".amount").text()).toMatch(/[۰-۹]/);
-    expect(faRows[0]!.find(".amount").text()).not.toMatch(/\d/);
-    expect(faRows[1]!.text()).toContain("برداشت وجه در پی اختلاف");
-    expect(faRows[1]!.find(".amount").text()).toBe(formatMicroUsd("fa", -5_000_000));
-    expect(faRows[1]!.find(".amount").text()).toMatch(/[−-]/);
-    expect(faRows[1]!.find(".amount").text()).toMatch(/[۰-۹]/);
-    expect(faRows[1]!.find(".amount").text()).not.toMatch(/\d/);
-    // The won dispute restores: its Persian word, and an amount with no minus.
-    expect(faRows[2]!.text()).toContain("بازگرداندن وجه اختلاف");
-    expect(faRows[2]!.find(".amount").text()).toBe(formatMicroUsd("fa", 5_000_000));
-    expect(faRows[2]!.find(".amount").text()).not.toMatch(/[−-]/);
-    expect(faRows[2]!.find(".amount").text()).toMatch(/[۰-۹]/);
-    expect(faRows[2]!.find(".amount").text()).not.toMatch(/\d/);
-    persian.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
   });
 
   // The list follows the document's right-to-left direction in Persian, with Persian words
   // and digits. The document is the closest direction ancestor: the list itself adds none.
-  it("renders the activity list right to left in Persian", async () => {
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
-    apiMock.accountRefresh.mockImplementation(respond(SIGNED_IN));
-
-    const wrapper = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-
-    // The panel sets the document direction from the language; the list adds no direction
-    // of its own, so it inherits the right-to-left layout.
-    expect(document.documentElement.dir).toBe("rtl");
-    const list = wrapper.find("ul.activity");
-    expect(list.exists()).toBe(true);
-    expect(list.attributes("dir")).toBeUndefined();
-
-    const text = list.text();
-    expect(text).toContain("مصرف روزانه");
-    expect(text).toContain("شارژ اعتبار");
-    expect(wrapper.findAll(".activity .when")[0]!.text()).toMatch(/[۰-۹]/);
-    expect(wrapper.findAll(".activity .amount")[0]!.text()).not.toMatch(/\d/);
-    wrapper.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
-  });
-
   // The fixture's cursor pages older rows: "Load more" asks with it and appends, newest first.
   it("loads the older page with the cursor and appends it", async () => {
     apiMock.accountOverview.mockImplementation(respond(SIGNED_IN));
@@ -1182,7 +941,7 @@ describe("Account", () => {
   });
 
   // A failed first page reports the last successful read's age as it is now, not the age it
-  // had when the response arrived. The same age is in Persian digits in Persian.
+  // had when the response arrived.
   it("ages the last successful read when a refresh's activity read rejects", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     try {
@@ -1206,38 +965,6 @@ describe("Account", () => {
       expect(wrapper.text()).toContain("as of 2 min ago");
       expect(wrapper.find("ul.activity").exists()).toBe(false);
       wrapper.unmount();
-
-      // The same in Persian, with Persian digits.
-      const settings = await mountSuspended(App, { route: "/settings" });
-      await flushPromises();
-      const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-      expect(fa).toBeDefined();
-      await fa!.trigger("click");
-      await flushPromises();
-      settings.unmount();
-
-      vi.setSystemTime(start);
-      apiMock.accountActivity.mockImplementationOnce(respond(ACTIVITY_PAGE)).mockRejectedValueOnce({ code: "unreachable" });
-      const persian = await mountSuspended(App, { route: "/account" });
-      await flushPromises();
-
-      vi.setSystemTime(new Date(start.getTime() + 120_000));
-      await persian.findAll("button").find((b) => b.text() === "به‌روزرسانی")!.trigger("click");
-      await flushPromises();
-
-      const text = persian.text();
-      expect(text).toContain("فعالیت نامعلوم");
-      expect(text).toContain("مربوط به ۲ دقیقه پیش");
-      persian.unmount();
-
-      // Leave the language as the rest of this file expects it.
-      const restore = await mountSuspended(App, { route: "/settings" });
-      await flushPromises();
-      const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-      expect(en).toBeDefined();
-      await en!.trigger("click");
-      await flushPromises();
-      restore.unmount();
     } finally {
       vi.useRealTimers();
     }
@@ -1273,38 +1000,6 @@ describe("Account", () => {
       expect(wrapper.text()).toContain("as of 0 s ago");
       expect(wrapper.text()).not.toContain("as of -");
       wrapper.unmount();
-
-      // The same in Persian: zero, not a negative age, in Persian digits.
-      const settings = await mountSuspended(App, { route: "/settings" });
-      await flushPromises();
-      const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-      await fa!.trigger("click");
-      await flushPromises();
-      settings.unmount();
-
-      vi.setSystemTime(start);
-      apiMock.accountActivity.mockImplementationOnce(respond(ACTIVITY_PAGE)).mockRejectedValueOnce({ code: "unreachable" });
-      const persian = await mountSuspended(App, { route: "/account" });
-      await flushPromises();
-
-      vi.setSystemTime(new Date(start.getTime() + 1_000));
-      persian.findAll("button").find((b) => b.text() === "به‌روزرسانی")!.element.dispatchEvent(new MouseEvent("click"));
-      vi.setSystemTime(new Date(start.getTime() - 3_600_000));
-      await flushPromises();
-
-      const card = persian.find(".activity-card").text();
-      expect(card).toContain("فعالیت نامعلوم");
-      expect(card).toContain("مربوط به ۰ ثانیه پیش");
-      expect(card).not.toMatch(/[-−]\s?[۰-۹]/);
-      persian.unmount();
-
-      // Leave the language as the rest of this file expects it.
-      const restore = await mountSuspended(App, { route: "/settings" });
-      await flushPromises();
-      const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-      await en!.trigger("click");
-      await flushPromises();
-      restore.unmount();
     } finally {
       vi.useRealTimers();
     }
@@ -1417,8 +1112,7 @@ describe("Account", () => {
   });
 
   // SC-65: a paid route's sales switched off reads "not offered yet" on its plans (inactive
-  // or missing price); any other not-offered reason keeps the plain "not offered". The same
-  // distinction is rendered in Persian, with Persian words.
+  // or missing price); any other not-offered reason keeps the plain "not offered".
   it("plans_of_a_route_with_sales_off_read_not_offered", async () => {
     apiMock.accountOverview.mockImplementation(respond(SALES_OFF));
     apiMock.accountRefresh.mockImplementation(respond(SALES_OFF));
@@ -1433,35 +1127,6 @@ describe("Account", () => {
       "Not offered",
     ]);
     wrapper.unmount();
-
-    // The language is shared state; switch it through the Settings page, as a person would.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const fa = settings.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-    settings.unmount();
-
-    const persian = await mountSuspended(App, { route: "/account" });
-    await flushPromises();
-    expect(persian.findAll(".plan button").map((button) => button.text())).toEqual([
-      "هنوز ارائه نمی‌شود",
-      "هنوز ارائه نمی‌شود",
-      "ارائه نمی‌شود",
-      "ارائه نمی‌شود",
-      "ارائه نمی‌شود",
-    ]);
-    persian.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    const restore = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = restore.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
-    await flushPromises();
-    restore.unmount();
   });
 
   it("says that the first read failed, and reads again when asked", async () => {
@@ -1487,17 +1152,14 @@ describe("Account", () => {
     wrapper.unmount();
   });
 
-  it("shows the ceiling in the reader's digits", async () => {
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
+  it("shows the ceiling in English digits", async () => {
+    apiMock.setupInfo.mockResolvedValue(SETUP);
     apiMock.spendingState.mockResolvedValue({
       period: "weekly", limit_micro: 12_500_000, spent_micro: 0, spend_known: true, unknown_count: 0, resets_at: 1_798_000_000,
     });
     const wrapper = await mountSuspended(App, { route: "/account" });
-    useState<string>("lang").value = "fa";
     await flushPromises();
-    expect((wrapper.find(".spending-card input").element as HTMLInputElement).value).toBe("۱۲٫۵۰");
-    useState<string>("lang").value = "en";
-    await flushPromises();
+    expect((wrapper.find(".spending-card input").element as HTMLInputElement).value).toBe("12.50");
     wrapper.unmount();
   });
 });

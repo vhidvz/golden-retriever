@@ -17,7 +17,6 @@ const apiMock = vi.hoisted(() => ({
   spendingQuote: vi.fn(),
   spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -32,7 +31,6 @@ vi.mock("~/lib/api", () => ({
     spendingQuote: apiMock.spendingQuote,
     spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -43,7 +41,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const OVERVIEW = {
@@ -75,17 +72,6 @@ const OVERVIEW = {
 /** What the core understood, in the shape the command returns. */
 function heard(message: string, over: Record<string, unknown> = {}) {
   return { heard: { kind: "unknown" }, trick: null, strength: null, memory: null, message, ...over };
-}
-
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
 }
 
 async function send(wrapper: Awaited<ReturnType<typeof mountSuspended>>, text: string): Promise<void> {
@@ -123,7 +109,6 @@ beforeEach(() => {
     window_start: 1_799_000_000,
     resets_at: 1_800_000_000,
   });
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Talk", () => {
@@ -419,50 +404,6 @@ describe("Talk", () => {
     expect(wrapper.find(".strip").text()).toContain("He did it.");
 
     wrapper.unmount();
-  });
-
-  it("shows the labels and strength in Persian, right to left", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.talk.mockResolvedValue({
-      heard: heard("obeyed", { heard: { kind: "cue", detail: "بشین" }, trick: "sit", strength: 0.4 }),
-      answer: null,
-    });
-
-    const wrapper = await mountSuspended(App, { route: "/talk" });
-    await flushPromises();
-    await send(wrapper, "بشین");
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const text = wrapper.text();
-    expect(text).toContain("گفتگو");
-    expect(text).toContain("انجامش داد.");
-    expect(text).toContain(formatPercent("fa", 0.4));
-    expect(text).not.toContain("He did it.");
-    expect(text).toMatch(/[۰-۹]/);
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
-
-  it("shows a built-in cue by its Persian name, never its internal token", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.talk.mockResolvedValue({
-      heard: heard("obeyed", { heard: { kind: "cue", detail: "roll_over" }, trick: "roll_over", strength: 0.45 }),
-      answer: null,
-    });
-
-    const wrapper = await mountSuspended(App, { route: "/talk" });
-    await flushPromises();
-    await send(wrapper, "غلت بزن");
-
-    const strip = wrapper.find(".strip").text();
-    expect(strip).toContain("غلت بزن");
-    expect(strip).not.toContain("roll_over");
-    wrapper.unmount();
-
-    await setLanguage("English");
   });
 
   it("says a spoken request is waiting and links to the notices", async () => {

@@ -8,7 +8,6 @@ const apiMock = vi.hoisted(() => ({
   lifeStatus: vi.fn(),
   noticesList: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
   workflowsState: vi.fn(),
   workflowRecordStart: vi.fn(),
   workflowRecordStop: vi.fn(),
@@ -28,7 +27,6 @@ vi.mock("~/lib/api", () => ({
     lifeStatus: apiMock.lifeStatus,
     noticesList: apiMock.noticesList,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
     workflowsState: apiMock.workflowsState,
     workflowRecordStart: apiMock.workflowRecordStart,
     workflowRecordStop: apiMock.workflowRecordStop,
@@ -52,7 +50,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const STATUS = {
@@ -141,7 +138,6 @@ beforeEach(() => {
   apiMock.setupInfo.mockResolvedValue(SETUP);
   apiMock.lifeStatus.mockResolvedValue(STATUS);
   apiMock.noticesList.mockResolvedValue({ notices: [], unread: 0, quiet: false });
-  apiMock.setLanguage.mockResolvedValue(undefined);
   apiMock.workflowsState.mockResolvedValue(VIEW);
   apiMock.workflowRecordStart.mockResolvedValue({ ...VIEW, recording: { name: "Morning", apps: 0 } });
   apiMock.workflowRecordStop.mockResolvedValue(VIEW);

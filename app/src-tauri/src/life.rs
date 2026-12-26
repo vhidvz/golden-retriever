@@ -829,14 +829,6 @@ impl Life {
         }
     }
 
-    pub fn language(&self) -> Option<String> {
-        self.lock().store.load::<String>("ui_language").ok().flatten()
-    }
-
-    pub fn set_language(&self, language: &str) -> Result<()> {
-        self.lock().store.save("ui_language", &language, now() as i64)
-    }
-
     /// The mind as the panel reads it: a copy of the training under the lock, so no guard
     /// outlives the call and the simulation keeps ticking.
     pub fn training(&self) -> Training {

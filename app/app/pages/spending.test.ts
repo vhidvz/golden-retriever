@@ -31,7 +31,6 @@ const apiMock = vi.hoisted(() => ({
   spendingSetCeiling: vi.fn(),
   spendingQuote: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -60,7 +59,6 @@ vi.mock("~/lib/api", () => ({
     spendingSetCeiling: apiMock.spendingSetCeiling,
     spendingQuote: apiMock.spendingQuote,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "internal"),
 }));
@@ -71,7 +69,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const OVERVIEW = {
@@ -156,21 +153,9 @@ function heard(message: string, over: Record<string, unknown> = {}) {
   return { heard: { kind: "unknown" }, trick: null, strength: null, memory: null, message, ...over };
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
-  apiMock.setLanguage.mockResolvedValue(undefined);
   apiMock.accountOverview.mockResolvedValue(ACCOUNT);
   apiMock.accountRefresh.mockResolvedValue(ACCOUNT);
   apiMock.accountActivity.mockResolvedValue({ state: "known", entries: [], next_cursor: null, age_secs: 0 });
@@ -335,26 +320,6 @@ describe("Pocket money", () => {
 
     expect(wrapper.find(".spending-block").exists()).toBe(true);
     wrapper.unmount();
-  });
-
-  it("words the blocked sentence in Persian with the locale's digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.talk.mockRejectedValueOnce({ code: "spending_ceiling" });
-    apiMock.spendingQuote.mockResolvedValueOnce(blockedQuote());
-    const wrapper = await mountSuspended(App, { route: "/talk" });
-    await flushPromises();
-
-    await wrapper.find("select").setValue("remote:metered-x");
-    await wrapper.find("textarea").setValue("سلام");
-    await wrapper.findAll(".actions button")[0]!.trigger("click");
-    await flushPromises();
-
-    const panel = wrapper.find(".spending-block");
-    expect(panel.text()).toContain("سقف هفتگی");
-    expect(panel.text()).toContain(formatMicroUsd("fa", 600_000));
-    expect(panel.text()).toContain("استفاده از مدل محلی رایگان");
-    wrapper.unmount();
-    await setLanguage("English");
   });
 
   it("says spending is unknown on the Account page when the usage store is unavailable", async () => {

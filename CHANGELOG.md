@@ -108,6 +108,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Scratching folds the hind leg to reach the shoulder; sitting, lying and standing keep ground contact. @vhidvz
 - The Senses page loads without waiting on slow camera probes and fetches model capabilities at once. @vhidvz
 - Model messages can carry inline images; local transcription posts WAV to the local runtime. @vhidvz
+- The panel, tray and sign-in pages now speak only English; Persian input and memories still work. @vhidvz
 
 ### Removed
 

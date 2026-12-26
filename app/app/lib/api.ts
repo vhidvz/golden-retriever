@@ -1240,14 +1240,14 @@ export interface SetupInfo {
   mcp?: Setup;
   mcp_file?: string;
   mcp_file_exists?: boolean;
-  language: Language;
   show_desktop_dog: boolean;
   /** The monitor id he lives on; empty is the main screen. */
   dog_monitor?: string;
   monitors?: MonitorOption[];
 }
 
-export type Language = "en" | "fa";
+/** The panel speaks English only; the formatters keep the language parameter. */
+export type Language = "en";
 
 /** Errors from commands arrive as `{ code }`; the interface words them. */
 export interface CommandError {
@@ -1438,7 +1438,6 @@ export const api = {
   resumePurchase: (attemptId: string) => invoke<Attempt>("purchase_resume", { attemptId }),
 
   setupInfo: () => invoke<SetupInfo>("setup_info"),
-  setLanguage: (language: Language) => invoke<void>("set_language", { language }),
   setShowDesktopDog: (on: boolean) => invoke<boolean>("set_show_desktop_dog", { on }),
   setDogMonitor: (monitor: string) => invoke<string>("set_dog_monitor", { monitor }),
   updateState: () => invoke<UpdateView>("update_state"),

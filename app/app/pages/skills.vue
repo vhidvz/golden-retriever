@@ -236,7 +236,7 @@ function preparedText(): string {
 
 function pickLocalized(text: MarketplaceLocalizedText | null | undefined): string {
   if (!text) return "";
-  return lang.value === "fa" ? text.fa : text.en;
+  return text.en;
 }
 
 function runFormKey(row: MarketplaceRow): string {

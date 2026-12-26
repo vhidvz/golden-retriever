@@ -1,14 +1,12 @@
 import { describe, expect, it, vi } from "vitest";
 import { flushPromises } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
-import { api } from "~/lib/api";
 import App from "~/app.vue";
 
 // The panel talks to the Tauri commands only through `~/lib/api`; the pages under test get
 // this mock instead of the real IPC bridge.
 const apiMock = vi.hoisted(() => ({
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
   setShowDesktopDog: vi.fn(),
   setDogMonitor: vi.fn(),
   updateState: vi.fn(),
@@ -23,7 +21,6 @@ vi.mock("~/lib/api", () => ({
     lifeAction: vi.fn(),
     rename: vi.fn(),
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
     setShowDesktopDog: apiMock.setShowDesktopDog,
     setDogMonitor: apiMock.setDogMonitor,
     updateState: apiMock.updateState,
@@ -35,35 +32,33 @@ vi.mock("~/lib/api", () => ({
 }));
 
 describe("Settings", () => {
-  it("switches to Persian and the document follows", async () => {
+  // The panel speaks English only (owner directive, 2026-12-26). A language saved by an
+  // earlier version must not bring Persian back.
+  it("offers no language switch and keeps the document in English", async () => {
     apiMock.setupInfo.mockResolvedValue({
       settings_file: "/home/owner/.config/buddy/settings.json",
       settings_file_exists: false,
       model_gateway: { state: "configured" },
       payment_gateway: { state: "not_configured" },
       identity: { state: "configured" },
-      language: "en",
+      language: "fa",
       show_desktop_dog: true,
     });
-    apiMock.setLanguage.mockResolvedValue(undefined);
 
     const wrapper = await mountSuspended(App, { route: "/settings" });
+    await flushPromises();
 
-    const radios = wrapper.findAll("button[role='radio']");
-    expect(radios.map((r) => r.text())).toEqual(["English", "فارسی"]);
-
-    const fa = radios.find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-
-    expect(api.setLanguage).toHaveBeenCalledWith("fa");
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(document.documentElement.lang).toBe("fa");
+    expect(wrapper.findAll("button[role='radio']")).toHaveLength(0);
+    expect(wrapper.text()).toContain("Settings");
+    expect(wrapper.text()).not.toContain("فارسی");
+    expect(document.documentElement.lang).toBe("en");
+    expect(document.documentElement.dir).toBe("ltr");
+    wrapper.unmount();
   });
 
-  // Review Focus 4: the person reads which settings keys moved and what to do, in both
-  // languages; the shell's reason code stays out of the interface.
-  it("names the removed price keys in both languages, never the raw reason", async () => {
+  // Review Focus 4: the person reads which settings keys moved and what to do; the shell's
+  // reason code stays out of the interface.
+  it("names the removed price keys, never the raw reason", async () => {
     apiMock.setupInfo.mockResolvedValue({
       settings_file: "/home/owner/.config/buddy/settings.json",
       settings_file_exists: true,
@@ -73,16 +68,8 @@ describe("Settings", () => {
       language: "en",
       show_desktop_dog: false,
     });
-    apiMock.setLanguage.mockResolvedValue(undefined);
 
     const wrapper = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-
-    // The language is shared state; the previous test leaves it on Persian, so choose
-    // English explicitly before reading the English sentence.
-    const en = wrapper.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
     await flushPromises();
 
     expect(wrapper.text()).toContain(
@@ -92,14 +79,6 @@ describe("Settings", () => {
     // T4.2: the sign-in connection has its own row, and its invalid state is named.
     expect(wrapper.text()).toContain("Sign-in service");
     expect(wrapper.text()).toContain("Invalid settings");
-
-    const fa = wrapper.findAll("button[role='radio']").find((r) => r.text() === "فارسی");
-    expect(fa).toBeDefined();
-    await fa!.trigger("click");
-    await flushPromises();
-
-    expect(wrapper.text()).toContain("قیمت‌ها اکنون از درگاه پرداخت می‌آیند. `plan_prices` و `top_up_product` را از فایل تنظیمات حذف کنید.");
-    expect(wrapper.text()).not.toContain("prices_moved_to_gateway");
 
     wrapper.unmount();
   });
@@ -114,7 +93,6 @@ describe("Settings", () => {
       language: "en",
       show_desktop_dog: true,
     });
-    apiMock.setLanguage.mockResolvedValue(undefined);
     apiMock.setShowDesktopDog.mockResolvedValue(false);
     const wrapper = await mountSuspended(App, { route: "/settings" });
     await flushPromises();
@@ -144,13 +122,8 @@ describe("Settings", () => {
         { id: "name:DP-2", name: "DP-2", width: 2560, height: 1440, primary: false },
       ],
     });
-    apiMock.setLanguage.mockResolvedValue(undefined);
     apiMock.setDogMonitor.mockResolvedValue("name:DP-2");
     const wrapper = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = wrapper.findAll("button[role='radio']").find((r) => r.text() === "English");
-    expect(en).toBeDefined();
-    await en!.trigger("click");
     await flushPromises();
 
     const select = wrapper.find("select");
@@ -196,9 +169,6 @@ describe("Settings", () => {
     apiMock.updateDownload.mockResolvedValue({ ...idle, state: "downloaded", installer_path: "/tmp/update.deb" });
     apiMock.updateOpenInstaller.mockResolvedValue({ ...idle, state: "downloaded", installer_path: "/tmp/update.deb" });
     const wrapper = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const en = wrapper.findAll("button[role='radio']").find((r) => r.text() === "English");
-    await en!.trigger("click");
     await flushPromises();
 
     expect(apiMock.updateCheck).not.toHaveBeenCalled();

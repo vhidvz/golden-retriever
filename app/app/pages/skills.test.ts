@@ -42,7 +42,6 @@ const apiMock = vi.hoisted(() => ({
   marketplaceRun: vi.fn(),
   marketplaceRunStop: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -82,7 +81,6 @@ vi.mock("~/lib/api", () => ({
     marketplaceRun: apiMock.marketplaceRun,
     marketplaceRunStop: apiMock.marketplaceRunStop,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: (e: unknown) => (e && typeof e === "object" && "code" in e ? (e as { code: string }).code : "internal"),
 }));
@@ -93,7 +91,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const STATUS = {
@@ -443,17 +440,6 @@ function card(wrapper: VueWrapper, title: string) {
   return found!;
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -512,7 +498,6 @@ beforeEach(() => {
   apiMock.marketplaceRunPlan.mockResolvedValue(RUN_PLAN);
   apiMock.marketplaceRun.mockResolvedValue({ state: "done", result: RUN_RESULT });
   apiMock.marketplaceRunStop.mockResolvedValue(true);
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Skills", () => {
@@ -882,22 +867,6 @@ describe("Skills", () => {
     wrapper.unmount();
   });
 
-  it("renders in Persian, right to left, with Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.skillsState.mockResolvedValue({ ...STATE, last: FOUND });
-    const wrapper = await mountSuspended(App, { route: "/skills" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.text()).toContain("مهارت‌ها");
-    expect(wrapper.text()).toContain("چه کاری می‌تواند بکند");
-    expect(card(wrapper, "آخرین نتیجه").text()).toContain(`او ${formatNumber("fa", 2)} فایل پیدا کرد.`);
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
-
   it("shows the marketplace loading and empty states and keeps local skills working", async () => {
     let resolveCatalog: (rows: unknown[]) => void = () => {};
     apiMock.marketplaceCatalog.mockReturnValue(
@@ -1119,29 +1088,6 @@ describe("Skills", () => {
     expect(row.text()).not.toContain("Included");
     expect(apiMock.marketplaceGrantFree).not.toHaveBeenCalled();
     wrapper.unmount();
-  });
-
-  it("shows a paid skill's price with Persian digits and right-to-left layout", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.marketplaceCatalog.mockResolvedValue([PAID_ROW]);
-    const wrapper = await mountSuspended(App, { route: "/skills" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const cardNow = card(wrapper, "بازارگاه مهارت‌ها");
-    const row = cardNow.find(".marketplace-row");
-    expect(row.text()).toContain("پولی");
-    expect(row.text()).toContain("غیررسمی");
-    expect(row.text()).toContain(formatAmount("fa", 2_000_000));
-    expect(row.text()).not.toContain(formatAmount("en", 2_000_000));
-    expect(row.text()).toMatch(/[۰-۹]/);
-    const buy = row.findAll("button").find((button) => button.text().includes(formatAmount("fa", 2_000_000)))!;
-    expect(buy).toBeDefined();
-    expect((buy.element as HTMLButtonElement).disabled).toBe(false);
-    wrapper.unmount();
-
-    await setLanguage("English");
   });
 
   it("buys a paid skill through checkout and shows awaiting, resume and check states", async () => {
@@ -1610,52 +1556,6 @@ describe("Skills", () => {
     wrapper.unmount();
   });
 
-  it("renders publication and earnings in Persian with Persian digits and no local arithmetic", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.skillsState.mockResolvedValue({
-      ...STATE,
-      private_skills: [PRIVATE_SKILL, { ...PRIVATE_SKILL, id: 2, title: "Published skill", body: "B" }],
-    });
-    apiMock.marketplacePublisherApplications.mockResolvedValue([
-      {
-        ...PENDING_APPLICATION,
-        id: "66666666-6666-4666-8666-666666666667",
-        skill_id: "private-skill-2",
-        title: "Published skill",
-        status: "approved",
-        kyc_status: "approved",
-        pricing: "paid",
-        approved_price_min_micro: 1_500_000,
-        approved_price_max_micro: 1_500_000,
-        decision_reason: "تأیید شد",
-      },
-    ]);
-    apiMock.marketplacePublisherEarnings.mockResolvedValue(EARNINGS);
-    const wrapper = await mountSuspended(App, { route: "/skills" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const privateCard = card(wrapper, "مهارت‌های خصوصی");
-    expect(privateCard.text()).toContain("منتشرشده · غیررسمی");
-    expect(privateCard.text()).toContain(formatAmount("fa", 1_500_000));
-    expect(privateCard.text()).toMatch(/[۰-۹]/);
-
-    const earningsCard = card(wrapper, "درآمد سازنده");
-    expect(earningsCard.text()).toContain(formatAmount("fa", 750_000));
-    expect(earningsCard.text()).toContain(formatAmount("fa", 150_000));
-    expect(earningsCard.text()).toContain(formatAmount("fa", 1_250_000));
-    expect(earningsCard.text()).toContain(formatAmount("fa", 300_000));
-    expect(earningsCard.text()).toContain(`${formatNumber("fa", 8100)} واحد پایه`);
-    expect(earningsCard.text()).toContain(`${formatNumber("fa", 1900)} واحد پایه`);
-    expect(earningsCard.text()).toContain("سن نامعلوم");
-    expect(earningsCard.text()).not.toContain(formatAmount("en", 750_000));
-    expect(earningsCard.text()).toMatch(/[۰-۹]/);
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
-
   it("runs a verified prepared skill from the Run form and never renders plaintext or commands", async () => {
     apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
     apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
@@ -1937,92 +1837,5 @@ describe("Skills", () => {
     await flushPromises();
     expect(row.text()).toContain("This skill can't run: its file is not valid for this app.");
     wrapper.unmount();
-  });
-
-  it("shows executable approval reasons and localizes stop and error codes in Persian", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
-    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
-    apiMock.marketplaceRunPlan.mockResolvedValue(EXECUTABLE_PLAN);
-    const arguments_ = { listing_id: FREE_ROW.id, version: 1, action_id: "summarize", artifact_hash: "hash", values_fingerprint: "fp" };
-    apiMock.marketplaceRun.mockResolvedValueOnce({
-      state: "needs_approval",
-      skill: "marketplace_run",
-      arguments: arguments_,
-      code: "would_marketplace_run",
-      details: {
-        listing_id: FREE_ROW.id,
-        version: 1,
-        action_id: "summarize",
-        label: { en: "Summarize a file", fa: "خلاصه کردن یک فایل" },
-        permissions: ["files.read", "notify"],
-        reasons: ["executable_run"],
-      },
-      can_remember: false,
-    });
-    const wrapper = await mountSuspended(App, { route: "/skills" });
-    await flushPromises();
-    const row = card(wrapper, "بازارگاه مهارت‌ها").find(".marketplace-row");
-    await row.findAll("button").find((button) => button.text() === "دریافت مهارت رمزگذاری‌شده")!.trigger("click");
-    await flushPromises();
-    await row.findAll("button").find((button) => button.text() === "اجرا")!.trigger("click");
-    await flushPromises();
-    expect(row.text()).toContain("محدودیت‌ها:");
-    expect(row.text()).toContain("مهلت:");
-    expect(row.text()).toMatch(/[۰-۹]/);
-    await row.find("form input").setValue("یادداشت");
-    await row.find("form").trigger("submit");
-    await flushPromises();
-    expect(row.text()).toContain("مهارت اجرایی پیش از نخستین اجرا همیشه دسترسی‌ها و محدودیت‌هایش را نشان می‌دهد.");
-    expect(row.text()).not.toContain("یادداشت");
-    apiMock.marketplaceRun.mockResolvedValueOnce({
-      state: "done",
-      result: {
-        listing_id: FREE_ROW.id,
-        version: 1,
-        action_id: "summarize",
-        ok: false,
-        code: "stopped_by_person",
-        steps: [],
-        notices: [],
-        done: null,
-      },
-    });
-    await row.findAll("button").find((button) => button.text() === "بله، اجرا کن")!.trigger("click");
-    await flushPromises();
-    expect(apiMock.marketplaceRun).toHaveBeenLastCalledWith(FREE_ROW.id, 1, "summarize", { path: "یادداشت", mode: "" }, true);
-    expect(row.text()).toContain("توسط شما متوقف شد.");
-    wrapper.unmount();
-    await setLanguage("English");
-  });
-
-  it("renders the Run form in Persian with right-to-left layout", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.marketplaceCatalog.mockResolvedValue([FREE_ROW]);
-    apiMock.marketplaceEntitlements.mockResolvedValue([GRANTED]);
-    const wrapper = await mountSuspended(App, { route: "/skills" });
-    await flushPromises();
-    expect(document.documentElement.dir).toBe("rtl");
-    const row = card(wrapper, "بازارگاه مهارت‌ها").find(".marketplace-row");
-    await row.findAll("button").find((button) => button.text() === "دریافت مهارت رمزگذاری‌شده")!.trigger("click");
-    await flushPromises();
-    await row.findAll("button").find((button) => button.text() === "اجرا")!.trigger("click");
-    await flushPromises();
-    expect(apiMock.marketplaceRunPlan).toHaveBeenCalledWith(FREE_ROW.id, FREE_ROW.version);
-    const form = row.find("form");
-    expect(form.text()).toContain("کنش");
-    expect(form.text()).toContain("دسترسی‌ها");
-    expect(form.text()).toContain("دسترسی‌ها: برنامه‌ها را باز می‌کند, پیام نشان می‌دهد");
-    const options = form.find("select").findAll("option").map((option) => option.text());
-    expect(options).toContain("بازکردن یادداشت‌ها");
-    await form.find("select").setValue("type-note");
-    await flushPromises();
-    expect(row.find("form").text()).toContain("مقدار برای");
-    expect(row.find("form").text()).toContain("Title");
-    expect(row.find("form").text()).toContain("این مقدار را برای همین اجرا اینجا می‌نویسید؛ ذخیره نمی‌شود.");
-    wrapper.unmount();
-    await setLanguage("English");
   });
 });

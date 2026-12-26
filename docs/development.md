@@ -60,7 +60,7 @@ server runs inside the app. The source is `app/app/` (`pages/`, `layouts/`, `com
 | `pnpm dev` | Nuxt dev server on port 3000, pinned with `--strictPort` |
 | `pnpm generate` | Writes the static app to `app/dist/` (git-ignored) — the files Tauri embeds |
 | `pnpm typecheck` | Nuxt's `vue-tsc` type check |
-| `pnpm test` | Vitest: dictionary parity, Persian digits, the frame math and the page tests |
+| `pnpm test` | Vitest: English dictionary strings, number formatting, the frame math and the page tests |
 | `pnpm tauri dev` / `pnpm tauri build` | Runs or bundles the app; `build` runs `pnpm generate` first |
 
 `pnpm generate` writes one Nuxt app as two documents: `index.html` for the panel and

@@ -1,4 +1,4 @@
-// English interface text. Every key here must exist in fa.ts (the type enforces it).
+// English interface text; the panel speaks English only.
 // No payment or model-vendor brand names: the interface speaks of "payment" and "providers".
 
 export const en = {
@@ -166,7 +166,7 @@ export const en = {
     counts: "{rewards} rewards · {corrections} corrections",
     forget: "Forget",
     // The source of a pairing, and the friendly names of the sixteen tricks. The internal
-    // snake_case id is never shown; every trick has a name in both languages.
+    // snake_case id is never shown.
     sources: { instinct: "Instinct", taught: "Taught", learned: "Learned" } as Record<string, string>,
     tricks: {
       come: "Come", sit: "Sit", down: "Down", stand: "Stand", stay: "Stay", sleep: "Sleep",
@@ -189,6 +189,7 @@ export const en = {
     memoriesFailed: "His memories could not be read. Try again in a moment.",
     noMemories: "Nothing to remember yet. Say “remember that …” in Talk.",
     memoryMeta: "{age} old · {language} · {source}",
+    // Stored memories keep the language they were said in (dog comprehension stays bilingual).
     languages: { en: "English", fa: "Persian" } as Record<string, string>,
     memorySources: { told: "told to him" } as Record<string, string>,
   },
@@ -535,7 +536,6 @@ export const en = {
   },
   settings: {
     title: "Settings",
-    language: "Language",
     desktopDog: "Desktop dog",
     desktopDogShow: "Show him on the desktop",
     desktopDogHint: "He appears along the bottom of the screen above the taskbar, without taking focus. Turn this off to keep him only in the panel.",

@@ -1,7 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { flushPromises, type VueWrapper } from "@vue/test-utils";
 import { mountSuspended } from "@nuxt/test-utils/runtime";
-import { formatNumber } from "~/lib/i18n";
 import App from "~/app.vue";
 
 // The pages reach the Tauri commands only through `~/lib/api`; this mock stands in for the
@@ -15,7 +14,6 @@ const apiMock = vi.hoisted(() => ({
   spendingQuote: vi.fn(),
   spendingSetCeiling: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -28,7 +26,6 @@ vi.mock("~/lib/api", () => ({
     spendingQuote: apiMock.spendingQuote,
     spendingSetCeiling: apiMock.spendingSetCeiling,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -39,7 +36,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const OVERVIEW = {
@@ -99,17 +95,6 @@ function usageLine(wrapper: VueWrapper): string | undefined {
     .find((text) => text.includes("tokens") && !text.includes("per million"));
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -138,7 +123,6 @@ beforeEach(() => {
     window_start: 1_799_000_000,
     resets_at: 1_800_000_000,
   });
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Models", () => {
@@ -450,56 +434,10 @@ describe("Models", () => {
     wrapper.unmount();
   });
 
-  it("Persian digits in token counts in fa", async () => {
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.usageRecent.mockResolvedValue([
-      {
-        id: "u-fa",
-        request_id: "r-fa",
-        round: 0,
-        route: "local",
-        requested_model: "llama3:8b",
-        served_model: "llama3:8b",
-        prompt_tokens: 1234,
-        completion_tokens: 567,
-        reported_cost_micro: null,
-        server_cost_micro: null,
-        request_state: "completed",
-        settlement: "not_applicable",
-        started_at: 100,
-        ended_at: 101,
-        finish_reason: "stop",
-      },
-    ]);
-
-    // Language is shared panel state; switching it on the Settings page makes this test
-    // independent of the mount order, and setupInfo covers a fresh Nuxt app.
-    const settings = await mountSuspended(App, { route: "/settings" });
-    await flushPromises();
-    const persian = settings.findAll("button[role='radio']").find((radio) => radio.text() === "فارسی");
-    expect(persian).toBeDefined();
-    await persian!.trigger("click");
-    settings.unmount();
-
-    const wrapper = await mountSuspended(App, { route: "/models" });
-    await flushPromises();
-
-    const text = wrapper.text();
-    expect(text).toContain("استفادهٔ اخیر");
-    expect(text).toContain(formatNumber("fa", 1234));
-    expect(text).toContain(formatNumber("fa", 567));
-    expect(text).toMatch(/[۰-۹]/);
-    expect(text).not.toContain("1234");
-    expect(text).not.toContain("567");
-
-    wrapper.unmount();
-  });
-
   // SC-66: a chat that answers 404 is a gone model. The shell refreshed the list before the
   // failure arrived, so the page re-reads the cached overview: the model leaves the sections
   // and the choices, and the person reads why.
   it("shows a gone model as no longer offered and removes it from the list", async () => {
-    await setLanguage("English");
     const withoutMetered = {
       ...OVERVIEW,
       gateway: { ...OVERVIEW.gateway, models: OVERVIEW.gateway.models.filter((m) => m.id !== "metered-x") },
@@ -536,39 +474,6 @@ describe("Models", () => {
 
   // SC-66 in Persian: the person reads the Persian words, and the page keeps its
   // right-to-left direction.
-  it("says a model is no longer offered in Persian", async () => {
-    await setLanguage("فارسی");
-    const withoutMetered = {
-      ...OVERVIEW,
-      gateway: { ...OVERVIEW.gateway, models: OVERVIEW.gateway.models.filter((m) => m.id !== "metered-x") },
-    };
-    apiMock.aiOverview.mockResolvedValueOnce(OVERVIEW).mockResolvedValue(withoutMetered);
-    apiMock.aiRefresh.mockResolvedValue(OVERVIEW);
-    apiMock.aiChat.mockImplementation((_target: unknown, _prompt: unknown, onEvent: (e: unknown) => void) => {
-      onEvent({ type: "failed", code: "model_gone", required_micro_usd: null });
-      return Promise.resolve("request-gone");
-    });
-
-    const wrapper = await mountSuspended(App, { route: "/models" });
-    await flushPromises();
-
-    await wrapper.find("select").setValue("remote:metered-x");
-    await wrapper.find("textarea").setValue("سلام");
-    await wrapper.findAll(".actions button")[0]!.trigger("click");
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.find("[role='alert']").text()).toBe(
-      "این مدل دیگر ارائه نمی‌شود. اگر نشانی اتصال را تغییر داده‌اید، آن را در تنظیمات بررسی کنید.",
-    );
-    expect(wrapper.text()).not.toContain("This model is no longer offered");
-    expect(wrapper.text()).not.toContain("Metered X");
-    wrapper.unmount();
-
-    // Leave the language as the rest of this file expects it.
-    await setLanguage("English");
-  });
-
   it("says that the first read failed, and reads again when asked", async () => {
     apiMock.aiOverview.mockRejectedValue(new Error("no answer"));
     apiMock.aiRefresh.mockRejectedValue(new Error("no answer"));

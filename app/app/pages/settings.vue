@@ -1,15 +1,10 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
-import { api, errorCode, type Language, type MonitorOption, type SetupInfo, type UpdateView } from "~/lib/api";
+import { api, errorCode, type MonitorOption, type SetupInfo, type UpdateView } from "~/lib/api";
 import { fill, formatNumber, isolate } from "~/lib/i18n";
 import { useI18n } from "~/composables/useI18n";
 
-const LANGUAGES: Array<{ code: Language; label: string }> = [
-  { code: "en", label: "English" },
-  { code: "fa", label: "فارسی" },
-];
-
-const { lang, t, setLanguage } = useI18n();
+const { lang, t } = useI18n();
 const info = ref<SetupInfo | null>(null);
 const dogError = ref(false);
 const monitorError = ref(false);
@@ -126,22 +121,6 @@ onMounted(() => {
   <header class="page-head">
     <h1>{{ t.settings.title }}</h1>
   </header>
-
-  <section class="card">
-    <h2>{{ t.settings.language }}</h2>
-    <div class="actions" role="radiogroup" :aria-label="t.settings.language">
-      <button
-        v-for="language in LANGUAGES"
-        :key="language.code"
-        role="radio"
-        :aria-checked="language.code === lang"
-        :class="{ active: language.code === lang }"
-        @click="setLanguage(language.code)"
-      >
-        {{ language.label }}
-      </button>
-    </div>
-  </section>
 
   <section v-if="info" class="card">
     <h2>{{ t.settings.desktopDog }}</h2>

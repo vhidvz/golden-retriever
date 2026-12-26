@@ -190,11 +190,6 @@ function ceilingText(value: SpendingStateView): string {
   return value.limit_micro === null ? "" : formatAmount(lang.value, value.limit_micro);
 }
 
-// The saved language can arrive after the ceiling did.
-watch(lang, () => {
-  if (spending.value && !spendingTouched.value) spendingAmount.value = ceilingText(spending.value);
-});
-
 function loadSpending(): void {
   api
     .spendingState()

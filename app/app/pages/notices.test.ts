@@ -9,7 +9,6 @@ const apiMock = vi.hoisted(() => ({
   noticesSeen: vi.fn(),
   noticesAction: vi.fn(),
   setupInfo: vi.fn(),
-  setLanguage: vi.fn(),
 }));
 
 vi.mock("~/lib/api", () => ({
@@ -19,7 +18,6 @@ vi.mock("~/lib/api", () => ({
     noticesSeen: apiMock.noticesSeen,
     noticesAction: apiMock.noticesAction,
     setupInfo: apiMock.setupInfo,
-    setLanguage: apiMock.setLanguage,
   },
   errorCode: () => "internal",
 }));
@@ -30,7 +28,6 @@ const SETUP = {
   model_gateway: { state: "configured" },
   payment_gateway: { state: "configured" },
   identity: { state: "configured" },
-  language: "en",
 };
 
 const STATUS = {
@@ -115,17 +112,6 @@ function notice(wrapper: VueWrapper, title: string) {
   return found!;
 }
 
-/** Sets the shared language through the Settings page, as a person would. */
-async function setLanguage(label: "English" | "فارسی"): Promise<void> {
-  const settings = await mountSuspended(App, { route: "/settings" });
-  await flushPromises();
-  const radio = settings.findAll("button[role='radio']").find((r) => r.text() === label);
-  expect(radio).toBeDefined();
-  await radio!.trigger("click");
-  await flushPromises();
-  settings.unmount();
-}
-
 beforeEach(() => {
   vi.clearAllMocks();
   apiMock.setupInfo.mockResolvedValue(SETUP);
@@ -133,7 +119,6 @@ beforeEach(() => {
   apiMock.noticesList.mockResolvedValue(view([]));
   apiMock.noticesSeen.mockResolvedValue(view([]));
   apiMock.noticesAction.mockResolvedValue(view([]));
-  apiMock.setLanguage.mockResolvedValue(undefined);
 });
 
 describe("Notices", () => {
@@ -241,24 +226,6 @@ describe("Notices", () => {
     expect(noticelink.text()).toContain("2");
     wrapper.unmount();
   });
-
-  it("renders in Persian, right to left, with Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.noticesList.mockResolvedValue(view([NEED]));
-    apiMock.noticesSeen.mockResolvedValue(view([NEED]));
-    const wrapper = await mountSuspended(App, { route: "/notices" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    expect(wrapper.text()).toContain("اعلان‌ها");
-    expect(wrapper.text()).toContain("کاسه‌ام خالی به نظر می‌رسد");
-    expect(wrapper.text()).toMatch(/[۰-۹]/);
-    expect(wrapper.text()).not.toContain("My bowl is looking empty");
-    wrapper.unmount();
-
-    await setLanguage("English");
-  });
   it("summarizes what waited while you were away in one welcome-back digest card", async () => {
     apiMock.noticesList.mockResolvedValue(view([WELCOME]));
     apiMock.noticesSeen.mockResolvedValue(view([WELCOME]));
@@ -289,28 +256,6 @@ describe("Notices", () => {
     wrapper.unmount();
   });
 
-  it("shows the welcome-back digest in Persian with Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    const faWelcome = {
-      ...WELCOME,
-      data: { digest: { need: 2, offer: 1, proposal: 0, result: 0, error: 0, total: 3, waiting: 3 } },
-    };
-    apiMock.noticesList.mockResolvedValue(view([faWelcome]));
-    apiMock.noticesSeen.mockResolvedValue(view([faWelcome]));
-    const wrapper = await mountSuspended(App, { route: "/notices" });
-    await flushPromises();
-
-    expect(document.documentElement.dir).toBe("rtl");
-    const card = notice(wrapper, "برگشتید");
-    expect(card.text()).toContain("جایتان را گرم نگه داشتم.");
-    expect(card.text()).toContain("در مدتی که نبودید: ۲ یادآوری مراقبت، ۱ ایده.");
-    expect(card.text()).toContain("در انتظار شما: ۳.");
-    expect(card.text()).not.toContain("While you were out");
-    wrapper.unmount();
-    await setLanguage("English");
-  });
-
   it("shows a workflow-draft offer as a plain storyboard and sends each answer", async () => {
     apiMock.noticesList.mockResolvedValue(view([WORKFLOW_OFFER]));
     apiMock.noticesSeen.mockResolvedValue(view([WORKFLOW_OFFER]));
@@ -330,27 +275,6 @@ describe("Notices", () => {
     await flushPromises();
     expect(apiMock.noticesAction).toHaveBeenCalledWith("workflow-offer-42", "yes");
     wrapper.unmount();
-  });
-
-  it("shows the workflow-draft offer in Persian", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    apiMock.noticesList.mockResolvedValue(view([WORKFLOW_OFFER]));
-    apiMock.noticesSeen.mockResolvedValue(view([WORKFLOW_OFFER]));
-    const wrapper = await mountSuspended(App, { route: "/notices" });
-    await flushPromises();
-    expect(document.documentElement.dir).toBe("rtl");
-    const card = notice(wrapper, "یک روال دیدم");
-    expect(card.text()).toContain("این کار را زیاد انجام می‌دهید:");
-    expect(card.findAll("button").map((button) => button.text())).toEqual([
-      "یک پیش‌نویس آماده کن",
-      "همیشه آماده کن",
-      "الان نه",
-      "دیگر نپرس",
-      "چرا؟",
-    ]);
-    wrapper.unmount();
-    await setLanguage("English");
   });
 
   it("shows the observations behind an offer and sends Don't offer this here", async () => {
@@ -441,23 +365,6 @@ describe("Notices", () => {
     await flushPromises();
     expect(apiMock.noticesAction).toHaveBeenCalledWith("workflow-offer-42", "dont_offer_here");
     wrapper.unmount();
-  });
-
-  it("shows the why counts in Persian digits", async () => {
-    await setLanguage("فارسی");
-    apiMock.setupInfo.mockResolvedValue({ ...SETUP, language: "fa" });
-    const whyOffer = { ...OFFER, data: { ...OFFER.data, why: { times: 6, days: 3, accepted: 2, declined: 0 } } };
-    apiMock.noticesList.mockResolvedValue(view([whyOffer]));
-    apiMock.noticesSeen.mockResolvedValue(view([whyOffer]));
-    const wrapper = await mountSuspended(App, { route: "/notices" });
-    await flushPromises();
-
-    const card = notice(wrapper, "یک فکر دارم");
-    await card.findAll("button").find((button) => button.text() === "چرا؟")!.trigger("click");
-    expect(card.find(".why").text()).toContain("این ترتیب را ۶ بار در ۳ روز انجام دادید.");
-    expect(card.find(".why").text()).toContain("۲ بار بله گفتید.");
-    wrapper.unmount();
-    await setLanguage("English");
   });
 
 });

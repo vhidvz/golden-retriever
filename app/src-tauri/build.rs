@@ -5,7 +5,6 @@ const COMMANDS: &[&str] = &[
     "life_action",
     "life_rename",
     "setup_info",
-    "set_language",
     "set_show_desktop_dog",
     "set_dog_monitor",
     "update_state",

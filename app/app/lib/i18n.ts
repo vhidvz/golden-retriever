@@ -1,17 +1,12 @@
-// Language, direction and number formatting. Persian is a first-class language: right to
-// left, Persian digits, and its own number formatting, never English with Persian words.
+// Interface text and number formatting. The panel speaks English only; what the person says
+// to him in Persian is still understood by the core (buddy_core::language).
 
 import type { Language } from "./api";
 import { en, type Dictionary } from "./locales/en";
-import { fa } from "./locales/fa";
 
-export const dictionaries: Record<Language, Dictionary> = { en, fa };
+export const dictionaries: Record<Language, Dictionary> = { en };
 
-export function direction(lang: Language): "ltr" | "rtl" {
-  return lang === "fa" ? "rtl" : "ltr";
-}
-
-const locales: Record<Language, string> = { en: "en-US", fa: "fa-IR" };
+const locales: Record<Language, string> = { en: "en-US" };
 
 /** Replaces `{name}` placeholders. Unknown placeholders are left visible, not dropped. */
 export function fill(template: string, values: Record<string, string | number>): string {
@@ -27,17 +22,17 @@ export function formatNumber(lang: Language, value: number, fractionDigits = 0):
   return new Intl.NumberFormat(locales[lang], { minimumFractionDigits: fractionDigits, maximumFractionDigits: fractionDigits }).format(value);
 }
 
-/** A 0..1 fraction as a whole percentage, with the locale's digits and percent sign: `45%` or `۴۵٪`. */
+/** A 0..1 fraction as a whole percentage: `45%`. */
 export function formatPercent(lang: Language, fraction: number): string {
   return new Intl.NumberFormat(locales[lang], { style: "percent", maximumFractionDigits: 0 }).format(fraction);
 }
 
-/** US dollars from cents, in the reader's digits: `$12.50` or `‎$۱۲٫۵۰`. */
+/** US dollars from cents: `$12.50`. */
 export function formatCents(lang: Language, cents: number): string {
   return new Intl.NumberFormat(locales[lang], { style: "currency", currency: "USD" }).format(cents / 100);
 }
 
-/** An amount as the person would type it, in their digits and decimal mark and without a currency. */
+/** An amount as the person would type it, without a currency. */
 export function formatAmount(lang: Language, micro: number): string {
   return new Intl.NumberFormat(locales[lang], { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false }).format(micro / 1_000_000);
 }
@@ -48,12 +43,12 @@ export function formatMicroUsd(lang: Language, micro: number): string {
   return new Intl.NumberFormat(locales[lang], { style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: digits }).format(micro / 1_000_000);
 }
 
-/** A Unix time in seconds as a long date in the reader's calendar and digits. */
+/** A Unix time in seconds as a long date. */
 export function formatDate(lang: Language, unixSeconds: number): string {
   return new Intl.DateTimeFormat(locales[lang], { dateStyle: "long" }).format(new Date(unixSeconds * 1000));
 }
 
-/** A Unix time in seconds as the time of day in the reader's digits: `14:05` or `۱۴:۰۵`. */
+/** A Unix time in seconds as the time of day: `14:05`. */
 export function formatTime(lang: Language, unixSeconds: number): string {
   const at = new Date(unixSeconds * 1000);
   // Integer digits, not fraction digits: the minutes keep their leading zero.
@@ -61,7 +56,7 @@ export function formatTime(lang: Language, unixSeconds: number): string {
   return `${part(at.getHours())}:${part(at.getMinutes())}`;
 }
 
-/** A Unix time in seconds as a date and time on this computer's clock, in the reader's calendar. */
+/** A Unix time in seconds as a date and time on this computer's clock. */
 export function formatDateTime(lang: Language, unixSeconds: number): string {
   return new Intl.DateTimeFormat(locales[lang], { dateStyle: "long", timeStyle: "short" }).format(new Date(unixSeconds * 1000));
 }
