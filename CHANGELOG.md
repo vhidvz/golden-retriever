@@ -115,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- On Windows the desktop dog draws the baked pictures instead of the drawn fallback body. @vhidvz
 - Apps whose own name is Persian are found by that word, not only by its English alias. @vhidvz
 - A helper's folder inside a linked or Windows-prefixed path is no longer refused as outside. @vhidvz
 - Moving the mouse during a desktop task stops him instead of letting him keep acting. @vhidvz
